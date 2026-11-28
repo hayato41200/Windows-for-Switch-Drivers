@@ -1,0 +1,39 @@
+# Mesa NVK を Windows ARM64（switchgpu）で動かすための作業場所
+
+H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設定をここに置きます。Mesa 本体（大きいので）はこのリポジトリには入れず、**パッチ**として持ちます。
+
+- `patches/` … Mesa `mesa-26.3.1` に当てるパッチ（`git apply` で当てる）。中身は次のとおり。
+  - `src/nouveau/vulkan/nvkmd/swgpu/` … NVK のカーネル層の switchgpu 版（新規、MIT）。switchgpu の IOCTL（`drivers/SwitchGpu/src/swgpu-uapi.h` と同じ内容の `swgpu_uapi.h`）を使う。
+  - Windows で通すための小さな修正: `mesa_clc` の SPIR-V をバイナリで書く（`"wb"`）、nouveau の winsys（Linux の drm）を Windows では外す、`sys/mman.h` などの Linux ヘッダー、`FALSE` マクロの衝突、ELF の build-id の代わり、DRM modifier のフィールド、`vk_drm_syncobj_copy_payloads`、DLL の書き出し（`.def`）。
+  - Windows でのデバイスの見つけ方（`nvk_instance.c` の enumerate）。
+- `buildenv/` … ビルド環境の設定。
+  - `env.ps1` … dot-source して使う（PATH、Rust、`PYTHONUTF8=1` など）。
+  - `cross-arm64.ini` / `native.ini` … meson のクロス設定（llvm-mingw、aarch64-w64-mingw32、`-mno-ms-bitfields`）。
+  - `build-host.sh` … MSYS2 mingw64 でホスト用の `mesa_clc` / `vtn_bindgen2` を作る。
+  - `deps/` … `sys/ioccom.h` の互換ヘッダー、bindgen 用の `endian.h`、libelf の `.pc`。
+  - `package.ps1` … 出来上がった `vulkan_nouveau.dll`、Khronos の `vulkan-1.dll`、`vulkaninfo.exe` を `build\Vulkan-arm64` に集める。`drivers\SwitchGpu\build.ps1` は、このフォルダーがあればキットの `vulkan` フォルダーに入れる。
+
+## ビルドの手順（この PC で確かめた手順）
+
+1. 道具（すべて `D:\Codex\h3` の中。システムの PATH は変えない）
+   - llvm-mingw 20261117（ucrt-x86_64）、Rust 1.100（ホスト `x86_64-pc-windows-gnullvm`、ターゲット `aarch64-pc-windows-gnullvm`、`--no-modify-path`）、`cargo install bindgen-cli cbindgen`、`rustup component add rustfmt`、Python の venv（meson、ninja、mako、pyyaml、packaging）。
+   - MSYS2: mingw64 の llvm/clang 22、libclc、spirv-llvm-translator、spirv-tools、cmake、pkgconf、msys の bison/flex、clangarm64 の libelf（`deps\libelf` にコピーして使う）。
+2. Mesa の取得とパッチ: `git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git` → `git apply <このフォルダー>\patches\*.patch`
+3. ホスト用の道具: `bash build-host.sh`（MSYS2 の bash で）。できた exe の横に、MSYS2 mingw64 の DLL をコピーする（`ldd` で調べる）。
+4. ARM64 の NVK: `. env.ps1` のあと `meson setup ..\build-arm64 --cross-file cross-arm64.ini --native-file native.ini -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dplatforms=windows -Dbuildtype=release -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dzstd=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dbuild-tests=false` → `ninja`。結果は `src\nouveau\vulkan\vulkan_nouveau.dll`。
+5. Khronos の loader と vulkaninfo: `vulkan-sdk-1.4.363.0` の Vulkan-Headers / Vulkan-Loader / Vulkan-Tools を、同じ llvm-mingw の CMake ツールチェーンでビルドする。
+6. `package.ps1` → `drivers\SwitchGpu\build.ps1` → `publish-share.ps1`。
+
+## はまったところ
+
+- **日本語のコードページ（cp932）**: Mesa の生成スクリプトが © を rustfmt に渡すところで失敗し、rustfmt が入力待ちのまま止まる。`PYTHONUTF8=1` で直る。
+- **rustup の中継プログラム**が、ninja から同時に 10 個起動されると固まる。ツールチェーンの rustc / rustfmt を直接 PATH に置く。
+- meson の `--reconfigure` では、クロスファイルの `c_args` は読み直されない。クロスファイルを変えたら `--wipe` する。
+- MSYS2 clangarm64 の include を丸ごと入れると、llvm-mingw の Windows ヘッダーとぶつかる（pragma pack のエラー）。libelf だけを別のフォルダーに置く。
+- NVK はそのままでは Tegra を断る。Switch では `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1` が必要（`Vk.cmd` が設定する）。
+
+## ライセンス
+
+- Mesa（NVK、nvkmd/swgpu を含む）: MIT。
+- Khronos Vulkan-Loader / Vulkan-Tools: Apache-2.0（キットに入れるバイナリだけ。ソースはここに入れない）。
+- NVIDIA のファームウェアは今後も配布しない（利用者が linux-firmware から取り込む）。

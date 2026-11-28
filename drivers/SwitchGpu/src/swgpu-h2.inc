@@ -85,6 +85,12 @@ typedef struct _H2_CHANNEL {
 
 static H2_CHANNEL *g_H2Chan[H1_SLOTS];
 
+/* 0.19.0: H3 contexts share the runlist, the culprit search and recovery. */
+static ULONG H3RunlistAppend(PULONG Runlist, ULONG N);
+static ULONG H3CulpritFromInst(ULONG Inst);
+static BOOLEAN H3IsChid(ULONG Id);
+static VOID H3MarkFaulted(ULONG Id);
+
 static ULONGLONG H2Pte(ULONG IovaUntagged, BOOLEAN Priv)
 {
     return (((ULONGLONG)IovaUntagged | ACR_GM20B_IOMMU_TAG) >> 8) | 1ull | (Priv ? PTE_PRIV : 0ull);
@@ -145,6 +151,7 @@ static BOOLEAN H2UpdateRunlist(PSWGPU_DEVICE Dev, PULONG Count, PULONG Polls)
         H2_CHANNEL *c = g_H2Chan[s];
         if (c != NULL && c->InRunlist) { runlist[n * 2u] = c->Chid; runlist[n * 2u + 1u] = 0u; ++n; }
     }
+    n = H3RunlistAppend(runlist, n);
     KeMemoryBarrier();
     /* D2's choice: the resident instance target and the tagged runlist page. */
     base = (((Rd(b, 0x00800000u + Dev->ResidentChannelId * 8u) >> 28) & 3u) << 28) |
@@ -451,16 +458,19 @@ static ULONG H2Culprit(PSWGPU_DEVICE Dev, ULONG Hint)
     if (mmu != 0u && inst != 0u) {
         for (s = 0u; s < H1_SLOTS; ++s)
             if (g_H2Chan[s] != NULL && (inst & 0x0FFFFFFFu) == H2InstPage(g_H2Chan[s])) return g_H2Chan[s]->Chid;
+        if ((id = H3CulpritFromInst(inst)) != 0u) return id;
         return 0u;                             /* the kernel channel itself */
     }
     if (eng & 0x80000000u) {                   /* engine busy: id, or next id while loading */
         id = ((eng >> 13) & 7u) == 5u ? (eng >> 16) & 0xFFFu : eng & 0xFFFu;
         if (id >= 1u && id <= H1_SLOTS && g_H2Chan[id - 1u] != NULL) return id;
+        if (H3IsChid(id)) return id;
     }
     /* The channel loaded on the PBDMA (e.g. stuck in a semaphore acquire), if it
      * still has unfinished work: a waiter that notices the hang first may be
      * an innocent one. */
     id = pbch & 0xFFFu;
+    if (H3IsChid(id)) return id;
     if (id >= 1u && id <= H1_SLOTS && g_H2Chan[id - 1u] != NULL &&
         (LONG)(g_H2Chan[id - 1u]->Fence - H2Fence(g_H2Chan[id - 1u])[0]) > 0) return id;
     /* Else the channel that has been stuck the longest with unfinished work. */
@@ -539,6 +549,7 @@ static BOOLEAN H2RecoverGpu(PSWGPU_DEVICE Dev, ULONG HintChid, ULONG Reason)
     culprit = H2Culprit(Dev, HintChid);
     if (culprit >= 1u && culprit <= H1_SLOTS && g_H2Chan[culprit - 1u] != NULL)
         g_H2Chan[culprit - 1u]->Faulted = TRUE;
+    H3MarkFaulted(culprit);
     if (Dev->ResidentActive) (VOID)B3eResidentShutdown(Dev, TRUE);
     Dev->AbortValid = FALSE;
     status = Dev->BlitUnsafe ? SWGPU_BLIT_DMA_UNSAFE : B3eStartOnline(Dev, FALSE, FALSE);
@@ -756,63 +767,4 @@ static VOID H2CleanupFile(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F)
     H1Unlock();
     if (gate) InterlockedExchange(&Dev->BlitGate, 0);
     Trace(L"H2Cleanups", ReadParam(L"H2Cleanups", 0u) + 1u);
-}
-
-/* (moved from swgpu-h1.inc in 0.17.0) ALLOC / FREE / INFO / H2 WAIT run in the
- * caller's process (user mappings, long waits); COPY goes
- * through the power-managed sequential queue like the other GPU IOCTLs. */
-static VOID H1EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
-{
-    PSWGPU_DEVICE dev = SwGpuGetDevice(Device);
-    WDF_REQUEST_PARAMETERS params;
-    PSWGPU_H1_FILE f;
-    PVOID in = NULL, out = NULL;
-    NTSTATUS status;
-    ULONG code;
-    WDF_REQUEST_PARAMETERS_INIT(&params);
-    WdfRequestGetParameters(Request, &params);
-    code = params.Type == WdfRequestTypeDeviceControl ? params.Parameters.DeviceIoControl.IoControlCode : 0u;
-    if (code != IOCTL_SWGPU_H1_ALLOC && code != IOCTL_SWGPU_H1_FREE && code != IOCTL_SWGPU_H1_INFO &&
-        code != IOCTL_SWGPU_H2_WAIT) {
-        status = WdfDeviceEnqueueRequest(Device, Request);
-        if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
-        return;
-    }
-    if (WdfRequestGetRequestorMode(Request) != UserMode || WdfRequestGetFileObject(Request) == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
-        return;
-    }
-    f = SwGpuH1File(WdfRequestGetFileObject(Request));
-    if (code == IOCTL_SWGPU_H1_ALLOC) {
-        SWGPU_H1_ALLOC_IN copyIn;
-        status = WdfRequestRetrieveInputBuffer(Request, sizeof(SWGPU_H1_ALLOC_IN), &in, NULL);
-        if (NT_SUCCESS(status))
-            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(SWGPU_H1_ALLOC_OUT), &out, NULL);
-        if (!NT_SUCCESS(status)) { WdfRequestComplete(Request, status); return; }
-        copyIn = *(SWGPU_H1_ALLOC_IN *)in;        /* in and out share the system buffer */
-        status = H1Alloc(f, &copyIn, (SWGPU_H1_ALLOC_OUT *)out);
-        WdfRequestCompleteWithInformation(Request, status,
-            NT_SUCCESS(status) ? sizeof(SWGPU_H1_ALLOC_OUT) : 0u);
-    } else if (code == IOCTL_SWGPU_H2_WAIT) {
-        SWGPU_H2_WAIT_IN waitIn;
-        status = WdfRequestRetrieveInputBuffer(Request, sizeof(SWGPU_H2_WAIT_IN), &in, NULL);
-        if (NT_SUCCESS(status))
-            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(SWGPU_H2_WAIT_OUT), &out, NULL);
-        if (!NT_SUCCESS(status)) { WdfRequestComplete(Request, status); return; }
-        waitIn = *(SWGPU_H2_WAIT_IN *)in;
-        RtlZeroMemory(out, sizeof(SWGPU_H2_WAIT_OUT));
-        ((SWGPU_H2_WAIT_OUT *)out)->Version = SWGPU_VERSION;
-        (VOID)H2Wait(dev, f, &waitIn, (SWGPU_H2_WAIT_OUT *)out);
-        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(SWGPU_H2_WAIT_OUT));
-    } else if (code == IOCTL_SWGPU_H1_FREE) {
-        status = WdfRequestRetrieveInputBuffer(Request, sizeof(SWGPU_H1_FREE_IN), &in, NULL);
-        if (NT_SUCCESS(status)) status = H1Free(dev, f, (const SWGPU_H1_FREE_IN *)in);
-        WdfRequestComplete(Request, status);
-    } else {
-        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(SWGPU_H1_INFO_OUT), &out, NULL);
-        if (NT_SUCCESS(status)) H1Info(dev, f, (SWGPU_H1_INFO_OUT *)out);
-        WdfRequestCompleteWithInformation(Request, status,
-            NT_SUCCESS(status) ? sizeof(SWGPU_H1_INFO_OUT) : 0u);
-    }
 }

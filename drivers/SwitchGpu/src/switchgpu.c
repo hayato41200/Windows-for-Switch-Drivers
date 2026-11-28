@@ -38,8 +38,9 @@
 #include <wdf.h>
 #include <spb.h>
 #include "swgpu-blit.h"
+#include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001200u   /* 0.18.0 */
+#define SWGPU_VERSION      0x00001301u   /* 0.19.1 */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u
@@ -8236,6 +8237,7 @@ static ULONG B3eResidentShutdown(PSWGPU_DEVICE Dev, BOOLEAN DrainIsrs)
 #include "swgpu-idle.inc"
 #include "swgpu-h1.inc"
 #include "swgpu-h2.inc"
+#include "swgpu-h3.inc"
 
 static VOID B3eResidentStatus(PSWGPU_DEVICE Dev, PSWGPU_RESIDENT_STATUS Out)
 {
@@ -8296,6 +8298,9 @@ static VOID SwGpuDispatchIoctl(WDFQUEUE Queue, WDFREQUEST Request,
     PSWGPU_E3_RESULT e3Out = NULL;
     NTSTATUS status;
     UNREFERENCED_PARAMETER(InputBufferLength);
+    /* Claude 0.19.0: H3 handlers cope with a reset GPU themselves and report
+     * LOST/NOT_READY in their result field. */
+    if (H3Queue(Dev, Request, IoControlCode)) return;
     if (Dev->BlitReset && IoControlCode != IOCTL_SWGPU_RESIDENT_STATUS &&
         IoControlCode != IOCTL_SWGPU_RESIDENT_STOP) {
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
@@ -8834,6 +8839,8 @@ NTSTATUS SwGpuEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     Status = WdfDeviceCreate(&DeviceInit, &Attributes, &Device);
     if (!NT_SUCCESS(Status)) return Status;
     SwGpuGetDevice(Device)->Device = Device;
+    H3InitGlobals(SwGpuGetDevice(Device));      /* Claude 0.19.0 (H3a) */
+    H3RegisterProcessNotify(FALSE);
     G1CreateObjects(SwGpuGetDevice(Device));
     KeInitializeEvent(&SwGpuGetDevice(Device)->E3Event, SynchronizationEvent, FALSE);
     Status = WdfDeviceCreateDeviceInterface(Device, &SwGpuBlitDeviceInterface, NULL);
@@ -8852,6 +8859,12 @@ NTSTATUS SwGpuEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     return STATUS_SUCCESS;
 }
 
+static VOID SwGpuEvtDriverUnload(WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    H3RegisterProcessNotify(TRUE);
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG Config;
@@ -8866,5 +8879,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         SwGpuParamsPath[0] = L'\0';
     }
     WDF_DRIVER_CONFIG_INIT(&Config, SwGpuEvtDeviceAdd);
+    Config.EvtDriverUnload = SwGpuEvtDriverUnload;
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

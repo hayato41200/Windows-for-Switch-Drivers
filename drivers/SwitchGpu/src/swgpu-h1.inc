@@ -86,6 +86,8 @@ typedef struct _H1_ALLOC {
 struct _H2_CHANNEL;
 typedef struct _SWGPU_H1_FILE {
     struct _H2_CHANNEL *Channel;   /* H2: at most one channel per handle */
+    struct _H3_VM *H3Vm;           /* H3 (0.19.0): this handle's VM for NVK */
+    BOOLEAN H3Closing;             /* cleanup started: no new VM */
     BOOLEAN HasSlot;
     ULONG Slot;
     PEPROCESS Process;          /* referenced while the handle has a slot */
@@ -94,6 +96,7 @@ typedef struct _SWGPU_H1_FILE {
 } SWGPU_H1_FILE, *PSWGPU_H1_FILE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWGPU_H1_FILE, SwGpuH1File)
 static VOID H2CleanupFile(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F);   /* swgpu-h2.inc */
+static VOID H3CleanupFile(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F);   /* swgpu-h3.inc */
 struct _H1_ALLOC;
 
 typedef struct _H1_SLOT {
@@ -645,7 +648,9 @@ static VOID H1EvtFileCleanup(WDFFILEOBJECT FileObject)
     DECLSPEC_ALIGN(16) ULONGLONG apc[8];
     BOOLEAN attached = FALSE;
     ULONG k;
-    if (!g_H1.LockReady || !f->HasSlot) return;
+    if (!g_H1.LockReady) return;
+    H3CleanupFile(SwGpuGetDevice(WdfFileObjectGetDevice(FileObject)), f);
+    if (!f->HasSlot) return;
     /* H2: stop the channel before its memory goes. */
     H2CleanupFile(SwGpuGetDevice(WdfFileObjectGetDevice(FileObject)), f);
     if (f->Process != PsGetCurrentProcess()) {

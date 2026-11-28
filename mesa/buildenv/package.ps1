@@ -1,0 +1,33 @@
+<#
+.SYNOPSIS
+  H3: collect the ARM64 Vulkan pieces for the Switch test kit into
+  <repo>\build\Vulkan-arm64 (build\ is not in git). drivers\SwitchGpu\build.ps1
+  copies that folder into the kit as "vulkan" when it exists.
+
+  - vulkan_nouveau.dll + nouveau_icd.json : Mesa NVK with nvkmd/swgpu (MIT)
+  - vulkan-1.dll                          : Khronos Vulkan loader (Apache-2.0)
+  - vulkaninfo.exe                        : Khronos Vulkan-Tools (Apache-2.0)
+#>
+param(
+  [string]$MesaBuild = 'D:\Codex\h3\build-arm64',
+  [string]$VkBuild = 'D:\Codex\h3\vk'
+)
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$out = Join-Path $Root 'build\Vulkan-arm64'
+if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+New-Item -ItemType Directory -Force $out | Out-Null
+Copy-Item (Join-Path $MesaBuild 'src\nouveau\vulkan\vulkan_nouveau.dll') $out
+Copy-Item (Join-Path $VkBuild 'b-loader\loader\vulkan-1.dll') $out
+Copy-Item (Join-Path $VkBuild 'b-tools\vulkaninfo\vulkaninfo.exe') $out
+# Relative library path: the loader resolves it next to the JSON file.
+$icd = '{ "file_format_version": "1.0.1", "ICD": { "library_path": ".\\vulkan_nouveau.dll", "api_version": "1.4.363", "library_arch": "64" } }'
+Set-Content -Path (Join-Path $out 'nouveau_icd.json') -Value $icd -Encoding ascii
+$lic = @(
+  'vulkan_nouveau.dll: Mesa 26.3.1 NVK (MIT) with the switchgpu nvkmd backend, see mesa\patches in Windows-for-Switch-Drivers.',
+  'vulkan-1.dll: Khronos Vulkan-Loader vulkan-sdk-1.4.363.0 (Apache-2.0).',
+  'vulkaninfo.exe: Khronos Vulkan-Tools vulkan-sdk-1.4.363.0 (Apache-2.0).',
+  'Built with llvm-mingw 20261117 and Rust 1.100 (aarch64-pc-windows-gnullvm).'
+)
+Set-Content -Path (Join-Path $out 'NOTICE-vulkan.txt') -Value $lic -Encoding ascii
+Get-ChildItem $out | ForEach-Object { '{0,-22} {1,10}  {2}' -f $_.Name, $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
