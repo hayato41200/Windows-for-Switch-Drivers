@@ -302,10 +302,20 @@ namespace SwitchCenter
             Control c = e.Control;
             if (c is Label l) { l.AutoSize = false; l.MaximumSize = Size.Empty; }
             UiLayout.OwnVisibilityChanged(c);
-            c.TextChanged += ChildChanged;
+            c.TextChanged += ChildTextChanged;
             c.VisibleChanged += ChildVisibleChanged;
             c.FontChanged += ChildChanged;
             ChildChanged(this, EventArgs.Empty);
+        }
+
+        /// <summary>A label whose new text still fits its height (a value while a slider is dragged,
+        /// the 2 s refresh) is only repainted: nothing moves, so nothing is laid out.</summary>
+        void ChildTextChanged(object sender, EventArgs e)
+        {
+            if (sender is Label l && l.Width > 0 && !string.IsNullOrEmpty(l.Text) && l.Height > 0 &&
+                UiLayout.HeightFor(l, l.Width) == l.Height)
+                return;
+            ChildChanged(sender, e);
         }
 
         void ChildVisibleChanged(object sender, EventArgs e)
@@ -316,7 +326,7 @@ namespace SwitchCenter
         protected override void OnControlRemoved(ControlEventArgs e)
         {
             base.OnControlRemoved(e);
-            e.Control.TextChanged -= ChildChanged;
+            e.Control.TextChanged -= ChildTextChanged;
             e.Control.VisibleChanged -= ChildVisibleChanged;
             e.Control.FontChanged -= ChildChanged;
             ChildChanged(this, EventArgs.Empty);
@@ -811,8 +821,13 @@ namespace SwitchCenter
         {
             if (Right0 <= Left0) return;
             float f = Math.Clamp((x - Left0) / (float)(Right0 - Left0), 0f, 1f);
+            dragFraction = f;
             Value = minimum + (int)Math.Round(f * (maximum - minimum));
+            Invalidate();
         }
+
+        // While a finger drags, the thumb stays right under it (the value moves in whole steps).
+        float? dragFraction;
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
@@ -833,6 +848,8 @@ namespace SwitchCenter
         {
             base.OnMouseUp(e);
             Capture = false;
+            dragFraction = null;
+            Invalidate();
         }
 
         protected override bool IsInputKey(Keys keyData) =>
@@ -864,7 +881,8 @@ namespace SwitchCenter
             g.Clear(Theme.BackOf(this));
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float cy = Height / 2f, t = Theme.Px(4);
-            float f = maximum > minimum ? (value - minimum) / (float)(maximum - minimum) : 0f;
+            float f = Capture && dragFraction is float d ? d
+                    : maximum > minimum ? (value - minimum) / (float)(maximum - minimum) : 0f;
             float x = Left0 + f * (Right0 - Left0);
             Color on = Enabled ? Theme.Accent : Theme.TextDisabled;
             using (GraphicsPath rest = Theme.Round(new RectangleF(Left0, cy - t / 2, Math.Max(1, Right0 - Left0), t), t / 2))

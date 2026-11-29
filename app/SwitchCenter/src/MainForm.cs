@@ -79,14 +79,14 @@ namespace SwitchCenter
         readonly Label fanLabel = new Label { Font = Theme.BodyBold };
         readonly Slider fanBar = new Slider { Minimum = 0, Maximum = 100, LargeChange = 10, SmallChange = 5 };
         readonly Label fanState = new Label();
-        readonly Timer fanApply = new Timer { Interval = 150 };
+        readonly Timer fanApply = new Timer { Interval = 100 };
         bool updatingFan;
 
         // Display
         readonly Slider brightnessBar = new Slider { Minimum = 3, Maximum = 100, LargeChange = 10, SmallChange = 5 };
         readonly Label brightnessLabel = new Label { Font = Theme.BodyBold };
         readonly Label displayState = new Label();
-        readonly Timer brightnessApply = new Timer { Interval = 150 };
+        readonly Timer brightnessApply = new Timer { Interval = 100 };
         readonly ToggleSwitch autoBright = new ToggleSwitch();
         readonly ToggleSwitch autoRotate = new ToggleSwitch();
         readonly ToggleSwitch rotateReverse = new ToggleSwitch();
@@ -266,8 +266,13 @@ namespace SwitchCenter
             int width = overviewPage.ClientSize.Width - 2 * pad;
             if (width <= 0) return;
             bool wide = width >= Theme.Px(700) && overviewPage.ClientSize.Width > overviewPage.ClientSize.Height;
-            int left = wide ? Math.Max(Theme.Px(360), width * 45 / 100) : width;
             int gridHeight = 3 * Theme.Px(96);
+            // A short window scrolls: leave room for the vertical scroll bar now, or the cards end up
+            // a bar too wide and a horizontal scroll bar appears as well.
+            if (!wide && !overviewPage.VerticalScroll.Visible &&
+                pad + gridHeight + gap + overviewDetails.HeightFor(width) + gap + Theme.Px(240) + pad > overviewPage.ClientSize.Height)
+                width -= SystemInformation.VerticalScrollBarWidth;
+            int left = wide ? Math.Max(Theme.Px(360), width * 45 / 100) : width;
             int y0 = overviewPage.AutoScrollPosition.Y;
             overviewGrid.SetBounds(pad - tileMargin, pad - tileMargin + y0, left + 2 * tileMargin, gridHeight + 2 * tileMargin);
             int dy = pad + gridHeight + gap;
@@ -328,7 +333,7 @@ namespace SwitchCenter
             fanBar.ValueChanged += (_, _) =>
             {
                 fanLabel.Text = T("手動の強さ: ", "Manual speed: ") + $"{fanBar.Value}%";
-                if (!updatingFan && fanManual.Checked) { fanApply.Stop(); fanApply.Start(); }
+                if (!updatingFan && fanManual.Checked && !fanApply.Enabled) fanApply.Start();     // at most every 100 ms while dragging
             };
             fanApply.Tick += (_, _) => { fanApply.Stop(); ApplyFan(); };
             box.Controls.Add(fanManual);
@@ -402,7 +407,7 @@ namespace SwitchCenter
             brightnessBar.ValueChanged += (_, _) =>
             {
                 brightnessLabel.Text = T("明るさ: ", "Brightness: ") + $"{brightnessBar.Value}%";
-                if (!updatingBar) { brightnessApply.Stop(); brightnessApply.Start(); }
+                if (!updatingBar && !brightnessApply.Enabled) brightnessApply.Start();     // follows the finger, at most every 100 ms
             };
             Label note = Theme.Note(T("・Windows が画面を暗くすると 1/3 に、画面を消すとバックライトも消します。\n" +
                                       "・選んだ明るさは、次に起動したときにも戻ります。\n" +
