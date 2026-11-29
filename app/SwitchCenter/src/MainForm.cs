@@ -54,6 +54,8 @@ namespace SwitchCenter
         readonly Panel header = new Panel { Dock = DockStyle.Top, BackColor = Theme.Background };
         readonly Label pageTitle = new Label { Dock = DockStyle.Fill, Font = Theme.PageTitle, ForeColor = Theme.Text, TextAlign = ContentAlignment.MiddleLeft };
         readonly Label versionLabel = new Label { Dock = DockStyle.Right, Font = Theme.Small, ForeColor = Theme.TextSecondary, TextAlign = ContentAlignment.MiddleRight };
+        // Top right: switches the language (the tray rebuilds this window, like its Language menu).
+        readonly UiButton languageButton = new UiButton { Glyph = "\uE774", Dock = DockStyle.Right };
         readonly List<PageView> pages = new List<PageView>();
 
         // Overview
@@ -97,7 +99,7 @@ namespace SwitchCenter
         /// <summary>This control center's version, e.g. 0.5.3 (shown in the title and on the Drivers tab).</summary>
         static string AppVersion => Application.ProductVersion.Split('+')[0];
 
-        public MainForm(Func<int, bool> chooseProfile, SystemUsage usage, AutoScreen auto)
+        public MainForm(Func<int, bool> chooseProfile, SystemUsage usage, AutoScreen auto, Action<bool> changeLanguage = null)
         {
             this.chooseProfile = chooseProfile;
             this.usage = usage;
@@ -131,6 +133,15 @@ namespace SwitchCenter
             versionLabel.Width = Theme.Px(80);
             header.Controls.Add(pageTitle);
             header.Controls.Add(versionLabel);
+            if (changeLanguage != null)
+            {
+                languageButton.Text = English ? "日本語" : "English";
+                languageButton.Width = Theme.Px(130);
+                // After this click returns: the change disposes this window.
+                languageButton.Click += (_, _) => BeginInvoke(new Action(() => changeLanguage(!English)));
+                header.Controls.Add(languageButton);
+                header.Padding = new Padding(Theme.Px(20), Theme.Px(7), Theme.Px(16), Theme.Px(3));
+            }
             Controls.Add(content);     // Fill: added first so it is docked last
             Controls.Add(header);
             Controls.Add(nav);

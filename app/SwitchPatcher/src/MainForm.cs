@@ -1,6 +1,8 @@
-// One window as a wizard: 1 SD card, 2 what to do, 3 what to add, 4 hekate,
-// 5 check and start (with the log). The steps on the left can be opened in any
-// order; "Next" checks only what that step needs. Light theme: Shared\Ui.cs.
+// One window as a wizard: 1 notice (agreed once), 2 SD card, 3 what to do,
+// 4 what to add, 5 hekate, 6 check and start (with the log). The steps on the
+// left can be opened in any order once the notice is agreed; "Next" checks only
+// what that step needs. The language button (top right) rebuilds the window in
+// the other language, keeping the choices (State). Light theme: Shared\Ui.cs.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -9,6 +11,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using SwitchCenter;
 using static SwitchCenter.Lang;
 
@@ -16,6 +19,26 @@ namespace SwitchPatcher
 {
     sealed class MainForm : Form
     {
+        const int StepNotice = 0, StepSd = 1, StepWhat = 2, StepAdd = 3, StepHekate = 4;
+        const string Key = @"Software\SwitchWOA\SwitchPatcher";
+
+        /// <summary>The choices carried over when the window is rebuilt in the other language.</summary>
+        public sealed class State
+        {
+            public int Step, Mode;
+            public bool Drivers, TestMode, ControlCenter, HekateBoot, HekateInstall;
+            public string Image, Firmware, Bl31, Bl33;
+            public object[] Editions;
+            public int Edition;
+        }
+
+        /// <summary>Set when the language button closed the window: Program opens it again in that language.</summary>
+        public bool? SwitchToEnglish { get; private set; }
+        /// <summary>The choices at that moment.</summary>
+        public State Saved { get; private set; }
+
+        readonly ToggleSwitch noticeAgree = new ToggleSwitch();
+        readonly UiButton language = new UiButton { Glyph = "\uE774" };     // Globe
         readonly ComboBox diskBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         readonly ComboBox partBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         readonly Label diskNote = new Label { ForeColor = Theme.Warning };
@@ -54,7 +77,7 @@ namespace SwitchPatcher
         int current = -1;
         bool running;
 
-        public MainForm()
+        public MainForm(State state = null)
         {
             Text = "SwitchPatcher " + Application.ProductVersion.Split('+')[0];
             Theme.StyleForm(this);
@@ -102,7 +125,32 @@ namespace SwitchPatcher
             foreach (TextBox t in new[] { imagePath, firmwarePath, bl31Path, bl33Path }) { t.Font = Theme.Body; t.BackColor = Theme.SurfaceAlt; }
             Theme.StyleLog(logBox);
 
-            // 1. SD card
+            // 1. Notice: read once, agreed with a switch (remembered per user).
+            var notice = new StackPanel();
+            var noticeCard = new Card { Title = T("使う前に読んでください", "Please read before use") };
+            noticeCard.Controls.Add(new Label { Text = T(
+                "・SD カードの中身が消えることがあります。「Windows のイメージを入れる」は Windows の区画を、「新しい SD に Windows を入れる」は SD 全体を消します。大事なデータは先にバックアップしてください。\n\n" +
+                "・このツールとドライバーは無保証です（GNU GPL v2）。Switch や SD カード、データに問題が起きても責任を負えません。自分の責任で使ってください。\n\n" +
+                "・Windows のイメージとライセンスは含まれていません。自分で用意してください。\n\n" +
+                "・Wi-Fi・Bluetooth・USB・GPU のファームウェアと bl31.bin は配布していません。自分の Switchroot Linux などから用意したものを使ってください。\n\n" +
+                "・hekate は、公式の最新リリースを GitHub から取ってきて入れます。hekate は hekate のライセンスに従います。\n\n" +
+                "・これは個人の非公式プロジェクトです。任天堂、Microsoft、NVIDIA とは関係ありません。",
+                "- The SD card can be erased. \"Install a Windows image\" erases the Windows partition and \"Install Windows on a new SD\" erases the whole SD. Back up anything important first.\n\n" +
+                "- This tool and the drivers come with no warranty (GNU GPL v2). We cannot be responsible for problems with your Switch, SD card or data. Use them at your own risk.\n\n" +
+                "- No Windows image or licence is included. Bring your own.\n\n" +
+                "- Firmware for Wi-Fi, Bluetooth, USB and the GPU, and bl31.bin, are not distributed. Use your own copies, e.g. from your Switchroot Linux.\n\n" +
+                "- hekate is downloaded from its latest official release on GitHub and stays under its own licence.\n\n" +
+                "- This is an unofficial personal project, not affiliated with Nintendo, Microsoft or NVIDIA.") });
+            var agreeCard = new Card();
+            noticeAgree.Text = T("内容を理解しました", "I have read and understood this");
+            noticeAgree.Checked = NoticeAccepted;
+            noticeAgree.CheckedChanged += (_, _) => { NoticeAccepted = noticeAgree.Checked; UpdateButtons(); };
+            agreeCard.Controls.Add(noticeAgree);
+            notice.Controls.Add(noticeCard);
+            notice.Controls.Add(agreeCard);
+            AddStep(notice, T("はじめに", "Before you start"), T("SwitchPatcher で何が起きるかと、注意することです。", "What SwitchPatcher does, and what to watch out for."));
+
+            // 2. SD card
             var sd = new StackPanel();
             var sdCard = new Card { Title = T("SD カード", "SD card") };
             sdCard.Controls.Add(new FieldRow(diskBox, refresh));
@@ -114,7 +162,7 @@ namespace SwitchPatcher
             sd.Controls.Add(partCard);
             AddStep(sd, T("SD カード", "SD card"), T("Switch の SD カードを PC に挿して、選んでください。", "Insert the Switch's SD card into this PC and choose it."));
 
-            // 2. What to do
+            // 3. What to do
             var what = new StackPanel();
             var whatCard = new Card { Title = T("すること", "What to do"), Gap = Theme.Px(8) };
             whatCard.Controls.Add(patchRadio);
@@ -128,7 +176,7 @@ namespace SwitchPatcher
             what.Controls.Add(imageCard);
             AddStep(what, T("すること", "What to do"), T("SD の Windows に、何をするかを選んでください。", "Choose what to do with the Windows on the SD."));
 
-            // 3. What to add
+            // 4. What to add
             var add = new StackPanel();
             var addCard = new Card { Title = T("入れるもの", "What to add") };
             addCard.Controls.Add(drivers);
@@ -141,7 +189,7 @@ namespace SwitchPatcher
             add.Controls.Add(fwCard);
             AddStep(add, T("入れるもの", "What to add"), T("SD の Windows に入れるものを選んでください。", "Choose what to add to the Windows on the SD."));
 
-            // 4. hekate
+            // 5. hekate
             var hek = new StackPanel();
             var hekCard = new Card { Title = "hekate" };
             hekCard.Controls.Add(hekateBoot);
@@ -156,7 +204,7 @@ namespace SwitchPatcher
             AddStep(hek, "hekate", T("hekate から Windows を起動するときに使います。使わないなら、オフのままで次へ進んでください。",
                                      "For booting Windows from hekate. If you do not use it, leave it off and go next."));
 
-            // 5. Check and start
+            // 6. Check and start
             var run = new Panel { BackColor = Theme.Background, Padding = new Padding(Theme.Px(16)) };
             var summaryCard = new Card { Title = T("これから行うこと", "What will be done"), Dock = DockStyle.Top };
             summaryCard.Controls.Add(summary);
@@ -186,6 +234,21 @@ namespace SwitchPatcher
             stepHint.Height = Theme.Px(38);
             head.Controls.Add(stepHint);
             head.Controls.Add(stepTitle);
+            language.Text = English ? "日本語" : "English";
+            language.Click += (_, _) =>
+            {
+                if (running) return;
+                Saved = Save();
+                SwitchToEnglish = !English;
+                Close();
+            };
+            head.Controls.Add(language);
+            language.BringToFront();
+            head.Layout += (_, _) =>
+            {
+                int w = Math.Max(Theme.Px(130), language.GetPreferredSize(Size.Empty).Width);
+                language.SetBounds(head.ClientSize.Width - Theme.Px(20) - w, Theme.Px(16), w, Theme.Px(44));
+            };
             var bar = new BottomBar { Dock = DockStyle.Bottom, Height = Theme.Px(76) };
             back.Text = T("戻る", "Back");
             back.Click += (_, _) => { if (current > 0) Go(current - 1); };
@@ -205,12 +268,13 @@ namespace SwitchPatcher
             stepList.Width = Theme.Px(250);
             stepList.AppTitle = "SwitchPatcher";
             stepList.AppVersion = Application.ProductVersion.Split('+')[0];
-            stepList.StepClicked += (_, i) => { if (!running) Go(i); };
+            stepList.StepClicked += (_, i) => { if (!running && (i == StepNotice || NoticeAccepted)) Go(i); };
             Controls.Add(right);
             Controls.Add(stepList);
 
+            if (state != null) Restore(state);
             UpdateEnabled();
-            Go(0);
+            Go(state?.Step ?? (NoticeAccepted ? StepSd : StepNotice));
             Shown += async (_, _) => await LoadDisks();
             FormClosing += (_, e) =>
             {
@@ -219,6 +283,50 @@ namespace SwitchPatcher
                                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                     e.Cancel = true;
             };
+        }
+
+        /// <summary>The notice was agreed once on this PC user (HKCU).</summary>
+        static bool NoticeAccepted
+        {
+            get
+            {
+                using RegistryKey k = Registry.CurrentUser.OpenSubKey(Key);
+                return k?.GetValue("NoticeAccepted") is int v && v == 1;
+            }
+            set
+            {
+                using RegistryKey k = Registry.CurrentUser.CreateSubKey(Key);
+                k.SetValue("NoticeAccepted", value ? 1 : 0, RegistryValueKind.DWord);
+            }
+        }
+
+        public State Save() => new State
+        {
+            Step = current, Mode = patchRadio.Checked ? 0 : installRadio.Checked ? 1 : 2,
+            Drivers = drivers.Checked, TestMode = testMode.Checked, ControlCenter = controlCenter.Checked,
+            HekateBoot = hekateBoot.Checked, HekateInstall = hekateInstall.Checked,
+            Image = imagePath.Text, Firmware = firmwarePath.Text, Bl31 = bl31Path.Text, Bl33 = bl33Path.Text,
+            Editions = editionBox.Items.Cast<object>().ToArray(), Edition = editionBox.SelectedIndex,
+        };
+
+        void Restore(State s)
+        {
+            (s.Mode == 1 ? installRadio : s.Mode == 2 ? newSdRadio : patchRadio).Checked = true;
+            drivers.Checked = s.Drivers;
+            testMode.Checked = s.TestMode;
+            controlCenter.Checked = s.ControlCenter;
+            hekateBoot.Checked = s.HekateBoot;
+            hekateInstall.Checked = s.HekateInstall;
+            imagePath.Text = s.Image;
+            bl31Path.Text = s.Bl31;
+            bl33Path.Text = s.Bl33;
+            editionBox.Items.AddRange(s.Editions);
+            if (s.Edition >= 0 && s.Edition < editionBox.Items.Count) editionBox.SelectedIndex = s.Edition;
+            if (!string.IsNullOrEmpty(s.Firmware))
+            {
+                firmwarePath.Text = s.Firmware;
+                firmwareNote.Text = string.Join(T("、", ", "), SwitchFirmware.Describe(SwitchFirmware.Find(s.Firmware), true));
+            }
         }
 
         void AddStep(Control page, string title, string hint)
@@ -245,8 +353,9 @@ namespace SwitchPatcher
             back.Enabled = !running && current > 0;
             next.Text = last ? T("開始", "Start") : T("次へ", "Next");
             next.Glyph = last ? null : Glyphs.Forward;
-            next.Enabled = !running;
+            next.Enabled = !running && (current != StepNotice || NoticeAccepted);
             next.Invalidate();
+            language.Enabled = !running;
             stepList.Locked = running;
         }
 
@@ -254,12 +363,12 @@ namespace SwitchPatcher
         async Task NextOrStart()
         {
             if (current == steps.Count - 1) { await Run(); return; }
-            if (current == 0 && diskBox.SelectedItem is not DiskInfo)
+            if (current == StepSd && diskBox.SelectedItem is not DiskInfo)
             {
                 MessageBox.Show(this, T("SD カードを選んでください。", "Choose the SD card."), Text);
                 return;
             }
-            if (current == 1 && !patchRadio.Checked && editionBox.SelectedItem is not ImageEdition)
+            if (current == StepWhat && !patchRadio.Checked && editionBox.SelectedItem is not ImageEdition)
             {
                 MessageBox.Show(this, T("Windows のイメージと、ARM64 のエディションを選んでください。", "Choose a Windows image and an ARM64 edition."), Text);
                 return;
@@ -403,7 +512,7 @@ namespace SwitchPatcher
         {
             o = null;
             problem = null;
-            step = 0;
+            step = StepSd;
             bool newSd = newSdRadio.Checked;
             disk = diskBox.SelectedItem as DiskInfo;
             part = partBox.SelectedItem as PartInfo;
@@ -424,7 +533,7 @@ namespace SwitchPatcher
             if (o.HekateBoot && o.Bl31 == null && (newSd || disk.Esp == null))
             {
                 problem = T("新しい SD には bl31.bin がないので、bl31.bin（自分で用意したもの）を選んでください。", "A new SD has no bl31.bin: choose your own bl31.bin.");
-                step = 3;
+                step = StepHekate;
                 return false;
             }
             if (o.InstallImage)
@@ -432,7 +541,7 @@ namespace SwitchPatcher
                 if (editionBox.SelectedItem is not ImageEdition e)
                 {
                     problem = T("Windows のイメージと、ARM64 のエディションを選んでください。", "Choose a Windows image and an ARM64 edition.");
-                    step = 1;
+                    step = StepWhat;
                     return false;
                 }
                 o.ImagePath = imagePath.Text;
@@ -489,6 +598,7 @@ namespace SwitchPatcher
 
         async Task Run()
         {
+            if (!NoticeAccepted) { Go(StepNotice); return; }
             if (!TryOptions(out PatchOptions o, out DiskInfo disk, out PartInfo part, out string problem, out int step))
             {
                 MessageBox.Show(this, problem, Text);
