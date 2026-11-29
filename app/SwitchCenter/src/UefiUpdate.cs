@@ -190,20 +190,25 @@ namespace SwitchCenter
     sealed class UefiUpdateForm : Form
     {
         readonly TextBox logBox = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical };
-        readonly Button close = new Button { Dock = DockStyle.Bottom, Height = 48, Enabled = false };
+        readonly UiButton close = new UiButton { Dock = DockStyle.Bottom, Primary = true, Enabled = false };
         public int Result { get; private set; } = UefiUpdate.ExitFailed;
 
         public UefiUpdateForm(string tag)
         {
             Text = T("UEFI の更新（hekate）", "UEFI update (hekate)");
-            Font = new System.Drawing.Font("Yu Gothic UI", 10f);
-            AutoScaleMode = AutoScaleMode.Dpi;
+            Theme.StyleForm(this);
+            Theme.StyleLog(logBox);
+            Padding = new Padding(Theme.Px(16));
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new System.Drawing.Size(560, 480);
+            ClientSize = new System.Drawing.Size(Theme.Px(560), Theme.Px(520));
             close.Text = T("閉じる", "Close");
             close.Click += (_, _) => Close();
-            Controls.Add(logBox);
+            var logCard = new Card { Dock = DockStyle.Fill, FillLast = true };
+            logCard.Controls.Add(logBox);
+            Controls.Add(logCard);
+            Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = Theme.Px(12) });
             Controls.Add(close);
+            close.Height = Theme.Px(48);
             FormClosing += (_, e) => { if (!close.Enabled && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
             Shown += async (_, _) =>
             {

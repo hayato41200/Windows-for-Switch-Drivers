@@ -1,8 +1,10 @@
-// Control center window (stage 2): Overview, Performance and Display tabs.
-// Refreshes every 2 s while visible; closing only hides it (the tray icon
-// keeps running). Laid out for the Switch's 720 x 1280 portrait screen and
-// for touch: big tiles, big radio buttons and a wide slider. Texts follow
-// Lang (the tray rebuilds this window when the language changes).
+// Control center window: Overview, Performance, Display, Power, Drivers and
+// Logs pages. Refreshes every 2 s while visible; closing only hides it (the
+// tray icon keeps running). Laid out for the Switch's 720 x 1280 portrait touch
+// screen: a light theme with white cards (Shared\Ui.cs), a bar of big page
+// buttons at the bottom (on the left in landscape), big switches, choices and
+// sliders. Texts follow Lang (the tray rebuilds this window when the language
+// changes).
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -14,96 +16,175 @@ using static SwitchCenter.Lang;
 
 namespace SwitchCenter
 {
+    /// <summary>One page of the window, with the title and icon shown for it.</summary>
+    sealed class PageView : Panel
+    {
+        public string Title { get; }
+        public string Glyph { get; }
+
+        public PageView(string title, string glyph)
+        {
+            Title = title;
+            Glyph = glyph;
+            Dock = DockStyle.Fill;
+            BackColor = Theme.Background;
+            Visible = false;
+        }
+
+        /// <summary>A scrolling column of cards filling the page.</summary>
+        public StackPanel AddStack()
+        {
+            var stack = new StackPanel { Dock = DockStyle.Fill };
+            Controls.Add(stack);
+            return stack;
+        }
+    }
+
     sealed class MainForm : Form
     {
         readonly Func<int, bool> chooseProfile;          // TrayApp.ChooseProfile (asks for experimental profiles)
         readonly SystemUsage usage;                      // sampled by the tray every 2 s
         readonly AutoScreen auto;                        // automatic brightness and rotation (owned by the tray)
         readonly Timer timer = new Timer { Interval = 2000 };
-        readonly Font tileValueFont = new Font("Segoe UI", 22f, FontStyle.Bold);
-        readonly Font tileTitleFont = new Font("Yu Gothic UI", 10f);
-        readonly Font bodyFont = new Font("Yu Gothic UI", 11f);
-        readonly Font bodyBoldFont = new Font("Yu Gothic UI", 11f, FontStyle.Bold);
+        readonly Font bodyFont = Theme.Body;
+        readonly Font bodyBoldFont = Theme.BodyBold;
+
+        // Window chrome: page title on top, page buttons at the bottom (left in landscape).
+        readonly NavBar nav = new NavBar();
+        readonly Panel header = new Panel { Dock = DockStyle.Top, BackColor = Theme.Background };
+        readonly Label pageTitle = new Label { Dock = DockStyle.Fill, Font = Theme.PageTitle, ForeColor = Theme.Text, TextAlign = ContentAlignment.MiddleLeft };
+        readonly Label versionLabel = new Label { Dock = DockStyle.Right, Font = Theme.Small, ForeColor = Theme.TextSecondary, TextAlign = ContentAlignment.MiddleRight };
+        // Top right: switches the language (the tray rebuilds this window, like its Language menu).
+        readonly UiButton languageButton = new UiButton { Glyph = "\uE774", Dock = DockStyle.Right };
+        readonly List<PageView> pages = new List<PageView>();
 
         // Overview
-        readonly Label cpuValue = new Label(), tempValue = new Label(), batteryValue = new Label(), brightValue = new Label();
-        readonly Label loadValue = new Label(), memoryValue = new Label();
-        readonly Label details = new Label { AutoSize = false, Dock = DockStyle.Fill };
-        readonly HistoryChart chart = new HistoryChart { Dock = DockStyle.Fill };
-        // 0.6.3: the overview stacks tiles, details and chart when the window is tall,
+        readonly Tile cpuValue = new Tile(), tempValue = new Tile(), batteryValue = new Tile(), brightValue = new Tile();
+        readonly Tile loadValue = new Tile(), memoryValue = new Tile();
+        readonly Label details = new Label { Font = Theme.Small, ForeColor = Theme.Text };
+        readonly HistoryChart chart = new HistoryChart();
+        // The overview stacks tiles, details and chart when the window is tall,
         // and puts the chart beside them when it is wide (landscape), so it stays visible.
-        TabPage overviewPage;
+        PageView overviewPage;
         TableLayoutPanel overviewGrid;
-        GroupBox overviewDetails, overviewChart;
-        readonly Panel overviewLeft = new Panel { Dock = DockStyle.Left };
-        bool? overviewWide;
+        Card overviewDetails, overviewChart;
 
         // Performance
-        readonly FlowLayoutPanel profilePanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-        readonly Label perfStatus = new Label { Dock = DockStyle.Top, Height = 56 };
+        readonly VBox profilePanel = new VBox { Gap = Theme.Px(8) };
+        readonly Label perfStatus = new Label { Font = Theme.BodyBold };
         readonly List<RadioButton> profileButtons = new List<RadioButton>();
         bool updatingRadios;
         // 0.9.2: manual fan (switchfan 1.0.0.3). The driver keeps it until the next boot only.
-        readonly CheckBox fanManual = new CheckBox { Dock = DockStyle.Top, Height = 40 };
-        readonly Label fanLabel = new Label { Dock = DockStyle.Top, Height = 30 };
-        readonly TrackBar fanBar = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, LargeChange = 10, SmallChange = 5, Dock = DockStyle.Top, Height = 50 };
-        readonly Label fanState = new Label { Dock = DockStyle.Top, Height = 30 };
-        readonly Timer fanApply = new Timer { Interval = 150 };
+        readonly ToggleSwitch fanManual = new ToggleSwitch();
+        readonly Label fanLabel = new Label { Font = Theme.BodyBold };
+        readonly Slider fanBar = new Slider { Minimum = 0, Maximum = 100, LargeChange = 10, SmallChange = 5 };
+        readonly Label fanState = new Label();
+        readonly Timer fanApply = new Timer { Interval = 100 };
         bool updatingFan;
 
         // Display
-        readonly TrackBar brightnessBar = new TrackBar { Minimum = 3, Maximum = 100, TickFrequency = 10, LargeChange = 10, SmallChange = 5, Dock = DockStyle.Top, Height = 60 };
-        readonly Label brightnessLabel = new Label { Dock = DockStyle.Top, Height = 48 };
-        readonly Label displayState = new Label { Dock = DockStyle.Top, Height = 40 };
-        readonly Timer brightnessApply = new Timer { Interval = 150 };
-        readonly CheckBox autoBright = new CheckBox { Dock = DockStyle.Top, Height = 40 };
-        readonly CheckBox autoRotate = new CheckBox { Dock = DockStyle.Top, Height = 40 };
-        readonly CheckBox rotateReverse = new CheckBox { Dock = DockStyle.Top, Height = 40 };
-        readonly Button rotateBase = new Button { Dock = DockStyle.Top, Height = 44 };
-        readonly Button rotateTurn = new Button { Dock = DockStyle.Top, Height = 44 };
-        readonly Label sensorValues = new Label { Dock = DockStyle.Top, Height = 72 };
+        readonly Slider brightnessBar = new Slider { Minimum = 3, Maximum = 100, LargeChange = 10, SmallChange = 5 };
+        readonly Label brightnessLabel = new Label { Font = Theme.BodyBold };
+        readonly Label displayState = new Label();
+        readonly Timer brightnessApply = new Timer { Interval = 100 };
+        readonly ToggleSwitch autoBright = new ToggleSwitch();
+        readonly ToggleSwitch autoRotate = new ToggleSwitch();
+        readonly ToggleSwitch rotateReverse = new ToggleSwitch();
+        readonly UiButton rotateBase = new UiButton { Glyph = Glyphs.Check };
+        readonly UiButton rotateTurn = new UiButton { Glyph = Glyphs.Rotate };
+        readonly Label sensorValues = Theme.Note("");
         readonly Timer sensorTimer = new Timer { Interval = 500 };
         bool updatingBar;
 
         /// <summary>This control center's version, e.g. 0.5.3 (shown in the title and on the Drivers tab).</summary>
         static string AppVersion => Application.ProductVersion.Split('+')[0];
 
-        public MainForm(Func<int, bool> chooseProfile, SystemUsage usage, AutoScreen auto)
+        public MainForm(Func<int, bool> chooseProfile, SystemUsage usage, AutoScreen auto, Action<bool> changeLanguage = null)
         {
             this.chooseProfile = chooseProfile;
             this.usage = usage;
             this.auto = auto;
             Text = T("Switch コントロールセンター", "Switch Control Center") + " " + AppVersion;
-            Font = bodyFont;
-            AutoScaleMode = AutoScaleMode.Dpi;
+            Theme.StyleForm(this);
             StartPosition = FormStartPosition.CenterScreen;
             Rectangle area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 720, 1280);
             ClientSize = area.Width > area.Height
-                ? new Size(Math.Min(1000, area.Width - 40), Math.Min(820, area.Height - 60))   // landscape: wide window
-                : new Size(560, Math.Min(820, area.Height - 60));
-            MinimumSize = new Size(420, 420);
+                ? new Size(Math.Min(Theme.Px(1000), area.Width - 40), Math.Min(Theme.Px(760), area.Height - 60))   // landscape: wide window
+                : new Size(Math.Min(Theme.Px(580), area.Width - 40), Math.Min(Theme.Px(1000), area.Height - 60));
+            MinimumSize = new Size(Theme.Px(420), Theme.Px(480));
 
-            var tabs = new TabControl { Dock = DockStyle.Fill, ItemSize = new Size(88, 40), SizeMode = TabSizeMode.Fixed };
-            tabs.TabPages.Add(BuildOverview());
-            tabs.TabPages.Add(BuildPerformance());
-            tabs.TabPages.Add(BuildDisplay());
-            TabPage power = BuildPower(), drivers = BuildDrivers(), logs = BuildLogs();
-            tabs.TabPages.Add(power);
-            tabs.TabPages.Add(drivers);
-            tabs.TabPages.Add(logs);
-            tabs.SelectedIndexChanged += (_, _) =>
+            pages.Add(BuildOverview());
+            pages.Add(BuildPerformance());
+            pages.Add(BuildDisplay());
+            PageView power = BuildPower(), drivers = BuildDrivers(), logs = BuildLogs();
+            pages.Add(power);
+            pages.Add(drivers);
+            pages.Add(logs);
+
+            var content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Background };
+            foreach (PageView p in pages)
             {
-                if (tabs.SelectedTab == power) LoadPower();
-                else if (tabs.SelectedTab == drivers) LoadDrivers();
-                else if (tabs.SelectedTab == logs) LoadReport();
+                content.Controls.Add(p);
+                nav.Add(p.Glyph, p.Title);
+            }
+            header.Padding = new Padding(Theme.Px(20), Theme.Px(6), Theme.Px(20), 0);
+            header.Height = Theme.Px(58);
+            versionLabel.Text = AppVersion;
+            versionLabel.Width = Theme.Px(80);
+            header.Controls.Add(pageTitle);
+            header.Controls.Add(versionLabel);
+            if (changeLanguage != null)
+            {
+                languageButton.Text = English ? "日本語" : "English";
+                languageButton.Width = Theme.Px(130);
+                // After this click returns: the change disposes this window.
+                languageButton.Click += (_, _) => BeginInvoke(new Action(() => changeLanguage(!English)));
+                header.Controls.Add(languageButton);
+                header.Padding = new Padding(Theme.Px(20), Theme.Px(7), Theme.Px(16), Theme.Px(3));
+            }
+            Controls.Add(content);     // Fill: added first so it is docked last
+            Controls.Add(header);
+            Controls.Add(nav);
+
+            nav.SelectedIndexChanged += (_, _) =>
+            {
+                if (nav.IsHandleCreated) nav.Update();     // the tapped button lights up at once
+                PageView shown = pages[nav.SelectedIndex];
+                // One repaint for the whole switch instead of control by control.
+                SetRedraw(content, false);
+                try
+                {
+                    shown.Visible = true;
+                    shown.BringToFront();
+                    foreach (PageView p in pages) if (p != shown) p.Visible = false;
+                    pageTitle.Text = shown.Title;
+                }
+                finally
+                {
+                    SetRedraw(content, true);
+                    content.Invalidate(true);
+                    if (content.IsHandleCreated) content.Update();     // painted before the slow reads below
+                }
+                // Slow reads (devices, power plan, report) after the page is on screen.
+                if (shown == power || shown == drivers || shown == logs)
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (nav.SelectedIndex < 0 || pages[nav.SelectedIndex] != shown) return;
+                        if (shown == power) LoadPower();
+                        else if (shown == drivers) LoadDrivers();
+                        else LoadReport();
+                    }));
             };
-            Controls.Add(tabs);
-            Resize += (_, _) => LayoutOverview();
-            LayoutOverview();
+            nav.SelectedIndex = 0;
+            Resize += (_, _) => LayoutChrome();
+            LayoutChrome();
 
             timer.Tick += (_, _) => RefreshAll();
             brightnessApply.Tick += (_, _) => { brightnessApply.Stop(); ApplyBrightness(); };
             sensorTimer.Tick += (_, _) => RefreshSensors();
+            // The first time the window is shown, make the windows of the other pages while idle,
+            // so that the first switch to each page does not have to.
+            Shown += (_, _) => BeginInvoke(new Action(() => { foreach (PageView p in pages) CreateHandles(p); }));
             VisibleChanged += (_, _) =>
             {
                 auto.Watching = Visible;
@@ -115,18 +196,42 @@ namespace SwitchCenter
             };
         }
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        static void SetRedraw(Control c, bool on)
+        {
+            if (c.IsHandleCreated) SendMessage(c.Handle, 0x000B, (IntPtr)(on ? 1 : 0), IntPtr.Zero);     // WM_SETREDRAW
+        }
+
+        static void CreateHandles(Control c)
+        {
+            if (c.IsDisposed) return;
+            if (!c.IsHandleCreated) _ = c.Handle;
+            foreach (Control child in c.Controls) CreateHandles(child);
+        }
+
+        /// <summary>Portrait: page buttons along the bottom, where a thumb reaches. Landscape: down the left side.</summary>
+        void LayoutChrome()
+        {
+            bool wide = ClientSize.Width >= Theme.Px(760) && ClientSize.Width > ClientSize.Height;
+            nav.Vertical = wide;
+            nav.Dock = wide ? DockStyle.Left : DockStyle.Bottom;
+            if (wide) nav.Width = nav.BarSize; else nav.Height = nav.BarSize;
+        }
+
         /// <summary>Called by the tray every 2 s even while hidden, so the chart has history.</summary>
         public void AddSample(CpuClock.Status s) => chart.Add(s.TempValid ? s.TempSoC : (int?)null, s.Khz / 1000, usage.Total);
 
         /// <summary>Keep the chart when the window is rebuilt for another language.</summary>
         public void CopyHistoryFrom(MainForm other) => chart.CopyFrom(other.chart);
 
-        // ---------------------------------------------------------------- tabs
+        // ---------------------------------------------------------------- pages
 
-        TabPage BuildOverview()
+        PageView BuildOverview()
         {
-            var page = new TabPage(T("概要", "Overview")) { Padding = new Padding(10) };
-            var grid = new TableLayoutPanel { Dock = DockStyle.Top, Height = 330, ColumnCount = 2, RowCount = 3 };
+            var page = new PageView(T("概要", "Overview"), Glyphs.Home) { AutoScroll = true };
+            var grid = new TableLayoutPanel { ColumnCount = 2, RowCount = 3, BackColor = Theme.Background, Margin = Padding.Empty, Padding = Padding.Empty };
             overviewPage = page;
             overviewGrid = grid;
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
@@ -139,16 +244,16 @@ namespace SwitchCenter
             grid.Controls.Add(Tile(T("バッテリー", "Battery"), batteryValue), 0, 2);
             grid.Controls.Add(Tile(T("画面の明るさ", "Brightness"), brightValue), 1, 2);
 
-            var detailBox = new GroupBox { Text = T("詳しい状態", "Details"), Dock = DockStyle.Top, Height = 215, Padding = new Padding(10) };
-            detailBox.Controls.Add(details);
-            var chartBox = new GroupBox
-            {
-                Text = T("直近 5 分（赤: 温度、青: クロック、緑: 使用率 0〜100%）", "Last 5 min (red: temperature, blue: clock, green: usage 0-100%)"),
-                Dock = DockStyle.Fill, Padding = new Padding(6),
-            };
-            chartBox.Controls.Add(chart);
-            overviewDetails = detailBox;
-            overviewChart = chartBox;
+            overviewDetails = new Card { Title = T("詳しい状態", "Details") };
+            overviewDetails.Controls.Add(details);
+            overviewChart = new Card { Title = T("直近 5 分", "Last 5 minutes"), FillLast = true };
+            chart.Height = Theme.Px(160);
+            overviewChart.Controls.Add(chart);
+            page.Controls.Add(grid);
+            page.Controls.Add(overviewDetails);
+            page.Controls.Add(overviewChart);
+            page.Layout += (_, _) => LayoutOverview();
+            details.TextChanged += (_, _) => LayoutOverview();
             return page;
         }
 
@@ -157,76 +262,66 @@ namespace SwitchCenter
         void LayoutOverview()
         {
             if (overviewPage == null) return;
-            bool wide = ClientSize.Width >= 760 && ClientSize.Width > ClientSize.Height;
-            if (wide) overviewLeft.Width = Math.Max(380, ClientSize.Width * 45 / 100);
-            if (overviewWide == wide) return;
-            overviewWide = wide;
-            overviewPage.SuspendLayout();
-            overviewPage.Controls.Clear();
-            overviewLeft.Controls.Clear();
+            int pad = Theme.Px(16), gap = Theme.Px(12), tileMargin = Theme.Px(6);
+            int width = overviewPage.ClientSize.Width - 2 * pad;
+            if (width <= 0) return;
+            bool wide = width >= Theme.Px(700) && overviewPage.ClientSize.Width > overviewPage.ClientSize.Height;
+            int gridHeight = 3 * Theme.Px(96);
+            // A short window scrolls: leave room for the vertical scroll bar now, or the cards end up
+            // a bar too wide and a horizontal scroll bar appears as well.
+            if (!wide && !overviewPage.VerticalScroll.Visible &&
+                pad + gridHeight + gap + overviewDetails.HeightFor(width) + gap + Theme.Px(240) + pad > overviewPage.ClientSize.Height)
+                width -= SystemInformation.VerticalScrollBarWidth;
+            int left = wide ? Math.Max(Theme.Px(360), width * 45 / 100) : width;
+            int y0 = overviewPage.AutoScrollPosition.Y;
+            overviewGrid.SetBounds(pad - tileMargin, pad - tileMargin + y0, left + 2 * tileMargin, gridHeight + 2 * tileMargin);
+            int dy = pad + gridHeight + gap;
+            int dh = overviewDetails.HeightFor(left);
+            overviewDetails.SetBounds(pad, dy + y0, left, dh);
             if (wide)
             {
-                overviewDetails.Dock = DockStyle.Fill;
-                overviewLeft.Controls.Add(overviewDetails);
-                overviewLeft.Controls.Add(overviewGrid);         // Top, above the details
-                overviewPage.Controls.Add(overviewChart);        // Fill, the rest on the right
-                overviewPage.Controls.Add(overviewLeft);
+                int h = Math.Max(Theme.Px(240), overviewPage.ClientSize.Height - 2 * pad);
+                overviewChart.SetBounds(pad + left + gap, pad + y0, width - left - gap, h);
+                overviewPage.AutoScrollMinSize = new Size(0, Math.Max(h, dy + dh) + 2 * pad);
             }
             else
             {
-                overviewDetails.Dock = DockStyle.Top;
-                overviewPage.Controls.Add(overviewChart);
-                overviewPage.Controls.Add(overviewDetails);
-                overviewPage.Controls.Add(overviewGrid);
+                int cy = dy + dh + gap;
+                int h = Math.Max(Theme.Px(240), overviewPage.ClientSize.Height - pad - cy);
+                overviewChart.SetBounds(pad, cy + y0, left, h);
+                overviewPage.AutoScrollMinSize = new Size(0, cy + h + pad);
             }
-            overviewPage.ResumeLayout();
         }
 
-        Control Tile(string title, Label value)
+        static Control Tile(string title, Tile value)
         {
-            var panel = new Panel { Dock = DockStyle.Fill, Margin = new Padding(6), BackColor = Color.FromArgb(32, 40, 72) };
+            value.Title = title;
             value.Dock = DockStyle.Fill;
-            value.Font = tileValueFont;
-            value.ForeColor = Color.White;
-            value.TextAlign = ContentAlignment.MiddleCenter;
-            value.Text = "—";
-            var caption = new Label { Text = title, Dock = DockStyle.Top, Height = 28, Font = tileTitleFont, ForeColor = Color.FromArgb(184, 196, 224), TextAlign = ContentAlignment.MiddleCenter };
-            panel.Controls.Add(value);
-            panel.Controls.Add(caption);
-            return panel;
+            value.Margin = new Padding(Theme.Px(6));
+            return value;
         }
 
-        TabPage BuildPerformance()
+        PageView BuildPerformance()
         {
-            var page = new TabPage(T("パフォーマンス", "Performance")) { Padding = new Padding(10) };
-            var note = new Label
-            {
-                Dock = DockStyle.Bottom, Height = 90,
-                Text = T("・SoC が 80℃ 以上になると、自動で標準に下げます（70℃ 未満で戻ります）。\n" +
-                         "・ログインしたとき、前回のプロファイルに戻します。\n" +
-                         "・タスクマネージャーの「速度」は変わりません。ここの値が実際のクロックです。",
-                         "- At 80℃ or more the SoC is held at the standard profile (released below 70℃).\n" +
-                         "- At login the last profile is restored.\n" +
-                         "- Task Manager keeps showing the boot speed; the clock shown here is the real one."),
-            };
-            page.Controls.Add(profilePanel);
-            page.Controls.Add(perfStatus);
-            page.Controls.Add(BuildFanBox());
-            page.Controls.Add(note);
+            var page = new PageView(T("パフォーマンス", "Performance"), Glyphs.Speed);
+            StackPanel stack = page.AddStack();
+            var cpu = new Card { Title = T("CPU のプロファイル", "CPU profile") };
+            cpu.Controls.Add(perfStatus);
+            cpu.Controls.Add(profilePanel);
+            cpu.Controls.Add(Theme.Note(T("・SoC が 80℃ 以上になると、自動で標準に下げます（70℃ 未満で戻ります）。\n" +
+                                          "・ログインしたとき、前回のプロファイルに戻します。\n" +
+                                          "・タスクマネージャーの「速度」は変わりません。ここの値が実際のクロックです。",
+                                          "- At 80℃ or more the SoC is held at the standard profile (released below 70℃).\n" +
+                                          "- At login the last profile is restored.\n" +
+                                          "- Task Manager keeps showing the boot speed; the clock shown here is the real one.")));
+            stack.Controls.Add(cpu);
+            stack.Controls.Add(BuildFanBox());
             return page;
         }
 
-        GroupBox BuildFanBox()
+        Card BuildFanBox()
         {
-            var box = new GroupBox { Text = T("ファン", "Fan"), Dock = DockStyle.Bottom, Height = 250, Padding = new Padding(10) };
-            var fanNote = new Label
-            {
-                Dock = DockStyle.Top, Height = 60,
-                Text = T("・68℃ 以上になると、手動でもファンを 100% にします（65℃ 未満で戻ります）。\n" +
-                         "・Windows を再起動すると、自動に戻ります。",
-                         "- At 68℃ or more the fan runs at 100% even when manual (released below 65℃).\n" +
-                         "- Restarting Windows goes back to automatic."),
-            };
+            var box = new Card { Title = T("ファン", "Fan") };
             fanManual.Text = T("ファンの強さを手動で決める", "Set the fan speed by hand");
             fanBar.Enabled = false;
             fanLabel.Text = T("手動の強さ: ", "Manual speed: ") + $"{fanBar.Value}%";
@@ -238,14 +333,17 @@ namespace SwitchCenter
             fanBar.ValueChanged += (_, _) =>
             {
                 fanLabel.Text = T("手動の強さ: ", "Manual speed: ") + $"{fanBar.Value}%";
-                if (!updatingFan && fanManual.Checked) { fanApply.Stop(); fanApply.Start(); }
+                if (!updatingFan && fanManual.Checked && !fanApply.Enabled) fanApply.Start();     // at most every 100 ms while dragging
             };
             fanApply.Tick += (_, _) => { fanApply.Stop(); ApplyFan(); };
-            box.Controls.Add(fanNote);
-            box.Controls.Add(fanState);
-            box.Controls.Add(fanBar);
-            box.Controls.Add(fanLabel);
             box.Controls.Add(fanManual);
+            box.Controls.Add(fanLabel);
+            box.Controls.Add(fanBar);
+            box.Controls.Add(fanState);
+            box.Controls.Add(Theme.Note(T("・68℃ 以上になると、手動でもファンを 100% にします（65℃ 未満で戻ります）。\n" +
+                                          "・Windows を再起動すると、自動に戻ります。",
+                                          "- At 68℃ or more the fan runs at 100% even when manual (released below 65℃).\n" +
+                                          "- Restarting Windows goes back to automatic.")));
             return box;
         }
 
@@ -290,13 +388,7 @@ namespace SwitchCenter
             profileButtons.Clear();
             foreach (CpuClock.Profile p in profiles)
             {
-                var radio = new RadioButton
-                {
-                    Text = label(p), Tag = p.Index, AutoSize = false, Width = 500, Height = 48,
-                    Appearance = Appearance.Button, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(10, 0, 0, 0),
-                    Margin = new Padding(0, 0, 0, 6), FlatStyle = FlatStyle.Flat,
-                    BackColor = p.Experimental ? Color.FromArgb(255, 246, 214) : SystemColors.Window,
-                };
+                var radio = new ChoiceButton { Text = label(p), Tag = p.Index, Highlight = p.Experimental };
                 radio.CheckedChanged += (sender, _) =>
                 {
                     var r = (RadioButton)sender;
@@ -308,24 +400,21 @@ namespace SwitchCenter
             }
         }
 
-        TabPage BuildDisplay()
+        PageView BuildDisplay()
         {
-            var page = new TabPage(T("画面", "Display")) { Padding = new Padding(16), AutoScroll = true };
+            var page = new PageView(T("画面", "Display"), Glyphs.Display);
+            StackPanel stack = page.AddStack();
             brightnessBar.ValueChanged += (_, _) =>
             {
                 brightnessLabel.Text = T("明るさ: ", "Brightness: ") + $"{brightnessBar.Value}%";
-                if (!updatingBar) { brightnessApply.Stop(); brightnessApply.Start(); }
+                if (!updatingBar && !brightnessApply.Enabled) brightnessApply.Start();     // follows the finger, at most every 100 ms
             };
-            var note = new Label
-            {
-                Dock = DockStyle.Top, Height = 120,
-                Text = T("・Windows が画面を暗くすると 1/3 に、画面を消すとバックライトも消します。\n" +
-                         "・選んだ明るさは、次に起動したときにも戻ります。\n" +
-                         "・Windows 標準の明るさの設定は、今の画面ドライバーでは使えません。",
-                         "- When Windows dims the display the backlight goes to 1/3; when it turns the display off, so does the backlight.\n" +
-                         "- The brightness you choose is restored at the next boot.\n" +
-                         "- The Windows brightness setting does not work with the current display driver."),
-            };
+            Label note = Theme.Note(T("・Windows が画面を暗くすると 1/3 に、画面を消すとバックライトも消します。\n" +
+                                      "・選んだ明るさは、次に起動したときにも戻ります。\n" +
+                                      "・Windows 標準の明るさの設定は、今の画面ドライバーでは使えません。",
+                                      "- When Windows dims the display the backlight goes to 1/3; when it turns the display off, so does the backlight.\n" +
+                                      "- The brightness you choose is restored at the next boot.\n" +
+                                      "- The Windows brightness setting does not work with the current display driver."));
             autoBright.Text = T("明るさを自動で調整する（明るさセンサー）", "Adjust the brightness automatically (light sensor)");
             autoRotate.Text = T("画面を自動で回転する（傾きセンサー）", "Rotate the screen automatically (tilt sensor)");
             rotateReverse.Text = T("回転の向きを逆にする（横と縦の両方を覚えたら不要）", "Reverse the rotation (not needed once landscape and portrait are remembered)");
@@ -346,38 +435,38 @@ namespace SwitchCenter
                 RefreshSensors();
             };
             rotateTurn.Click += (_, _) => { AutoScreen.TurnScreen(); RefreshSensors(); };
-            page.Controls.Add(BuildGpuBox());
-            page.Controls.Add(sensorValues);
-            page.Controls.Add(rotateBase);
-            page.Controls.Add(rotateTurn);
-            page.Controls.Add(rotateReverse);
-            page.Controls.Add(autoRotate);
-            page.Controls.Add(note);
-            page.Controls.Add(displayState);
-            page.Controls.Add(autoBright);
-            page.Controls.Add(brightnessBar);
-            page.Controls.Add(brightnessLabel);
+            var light = new Card { Title = T("明るさ", "Brightness") };
+            light.Controls.Add(brightnessLabel);
+            light.Controls.Add(brightnessBar);
+            light.Controls.Add(autoBright);
+            light.Controls.Add(displayState);
+            light.Controls.Add(note);
+            var turn = new Card { Title = T("画面の向き", "Orientation") };
+            turn.Controls.Add(autoRotate);
+            turn.Controls.Add(rotateReverse);
+            turn.Controls.Add(rotateTurn);
+            turn.Controls.Add(rotateBase);
+            turn.Controls.Add(sensorValues);
+            stack.Controls.Add(light);
+            stack.Controls.Add(turn);
+            stack.Controls.Add(BuildGpuBox());
             return page;
         }
 
         // 0.10.0: GPU drawing (switchgpu + switchdisplay GpuPresent/DoubleBuffer), from the next restart.
-        readonly CheckBox gpuOn = new CheckBox { Dock = DockStyle.Top, Height = 40 };
-        readonly Label gpuState = new Label { Dock = DockStyle.Top, Height = 64 };
+        readonly ToggleSwitch gpuOn = new ToggleSwitch();
+        readonly Label gpuState = new Label();
         bool updatingGpu, gpuBusy;
 
-        GroupBox BuildGpuBox()
+        Card BuildGpuBox()
         {
-            var box = new GroupBox { Text = T("GPU（実験的）", "GPU (experimental)"), Dock = DockStyle.Top, Height = 230, Padding = new Padding(10) };
-            var gpuNote = new Label
-            {
-                Dock = DockStyle.Top, Height = 90,
-                Text = T("・画面の書き換えを GPU で行い、ちらつきを減らします（アプリの 3D 描画は速くなりません）。\n" +
-                         "・自分で用意した GPU のファームウェア（nvidia\\gm20b）が必要です。\n" +
-                         "・切り替えは Windows の再起動から有効です。",
-                         "- Screen updates are drawn by the GPU, with less tearing (apps' 3D drawing is not faster).\n" +
-                         "- Needs your own GPU firmware (nvidia\\gm20b).\n" +
-                         "- Changes apply from the next Windows restart."),
-            };
+            var box = new Card { Title = T("GPU（実験的）", "GPU (experimental)") };
+            Label gpuNote = Theme.Note(T("・画面の書き換えを GPU で行い、ちらつきを減らします（アプリの 3D 描画は速くなりません）。\n" +
+                                         "・自分で用意した GPU のファームウェア（nvidia\\gm20b）が必要です。\n" +
+                                         "・切り替えは Windows の再起動から有効です。",
+                                         "- Screen updates are drawn by the GPU, with less tearing (apps' 3D drawing is not faster).\n" +
+                                         "- Needs your own GPU firmware (nvidia\\gm20b).\n" +
+                                         "- Changes apply from the next Windows restart."));
             gpuOn.Text = T("GPU で画面を描く", "Draw the screen with the GPU");
             gpuOn.CheckedChanged += async (_, _) =>
             {
@@ -390,9 +479,9 @@ namespace SwitchCenter
                 if (r == null) gpuState.Text = T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled.");
                 RefreshGpu();
             };
-            box.Controls.Add(gpuNote);
-            box.Controls.Add(gpuState);
             box.Controls.Add(gpuOn);
+            box.Controls.Add(gpuState);
+            box.Controls.Add(gpuNote);
             RefreshGpu();
             return box;
         }
@@ -413,18 +502,19 @@ namespace SwitchCenter
 
         // ------------------------------------------------------- stage 3 tabs
 
-        readonly ComboBox buttonAction = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-        readonly ComboBox displayOff = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-        readonly ComboBox criticalAction = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-        readonly NumericUpDown criticalLevel = new NumericUpDown { Minimum = 1, Maximum = 50, Width = 80 };
-        readonly Label powerResult = new Label { AutoSize = true, ForeColor = Color.DarkGreen };
-        readonly Label powerWindowsInfo = new Label { AutoSize = true };
+        readonly ComboBox buttonAction = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        readonly ComboBox displayOff = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        readonly ComboBox criticalAction = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        readonly Stepper criticalLevel = new Stepper { Minimum = 1, Maximum = 50, Suffix = "%" };
+        readonly Label powerResult = new Label { Font = Theme.BodyBold, ForeColor = Theme.Success };
+        readonly Label powerWindowsInfo = new Label();
         static readonly uint[] DisplayOffChoices = { 60, 120, 300, 600, 900, 1800, 0 };
         bool loadingPower;
 
-        TabPage BuildPower()
+        PageView BuildPower()
         {
-            var page = new TabPage(T("電源", "Power")) { Padding = new Padding(16) };
+            var page = new PageView(T("電源", "Power"), Glyphs.Power);
+            StackPanel stack = page.AddStack();
             buttonAction.Items.AddRange(new object[]
             {
                 T("何もしない", "Do nothing"), T("スリープ（未確認）", "Sleep (untested)"), T("休止状態（未確認）", "Hibernate (untested)"),
@@ -439,37 +529,35 @@ namespace SwitchCenter
             {
                 T("何もしない", "Do nothing"), T("スリープ（未確認）", "Sleep (untested)"), T("休止状態（未確認）", "Hibernate (untested)"), T("シャットダウン", "Shut down"),
             });
+            Theme.StyleCombo(buttonAction);
+            Theme.StyleCombo(displayOff);
+            Theme.StyleCombo(criticalAction);
             buttonAction.SelectionChangeCommitted += (_, _) => WritePower(PowerSettings.SubButtons, PowerSettings.PowerButtonAction, (uint)buttonAction.SelectedIndex);
             displayOff.SelectionChangeCommitted += (_, _) => WritePower(PowerSettings.SubVideo, PowerSettings.DisplayOffSeconds, DisplayOffChoices[displayOff.SelectedIndex]);
             criticalAction.SelectionChangeCommitted += (_, _) => WritePower(PowerSettings.SubBattery, PowerSettings.CriticalAction, (uint)criticalAction.SelectedIndex);
             criticalLevel.ValueChanged += (_, _) => { if (!loadingPower) WritePower(PowerSettings.SubBattery, PowerSettings.CriticalLevel, (uint)criticalLevel.Value); };
 
-            var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-            flow.Controls.Add(new Label { Text = T("電源ボタンを押したとき", "When the power button is pressed"), AutoSize = true, Margin = new Padding(0, 0, 0, 4) });
-            flow.Controls.Add(buttonAction);
-            flow.Controls.Add(new Label { Text = T("画面を消すまでの時間（操作しないとき）", "Turn off the display after (when idle)"), AutoSize = true, Margin = new Padding(0, 18, 0, 4) });
-            flow.Controls.Add(displayOff);
-            flow.Controls.Add(new Label { Text = T("電池が少なくなったとき", "When the battery is critically low"), AutoSize = true, Margin = new Padding(0, 18, 0, 4) });
-            flow.Controls.Add(criticalAction);
-            var levelRow = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
-            levelRow.Controls.Add(new Label { Text = T("少ないとみなす残量（%）:", "Critical level (%):"), AutoSize = true, Margin = new Padding(0, 6, 8, 0) });
-            levelRow.Controls.Add(criticalLevel);
-            flow.Controls.Add(levelRow);
-            flow.Controls.Add(powerResult);
-            powerResult.Margin = new Padding(0, 14, 0, 0);
-            flow.Controls.Add(powerWindowsInfo);
-            powerWindowsInfo.Margin = new Padding(0, 14, 0, 0);
-            flow.Controls.Add(new Label
-            {
-                AutoSize = true, MaximumSize = new Size(500, 0), Margin = new Padding(0, 14, 0, 0),
-                Text = T("・今の電源プランの、AC とバッテリーの両方に設定します。\n" +
-                         "・スリープと休止状態は、この Switch ではまだ確かめていません。\n" +
-                         "・電池が少ないときの動作は、Windows がバッテリーを認識しているときだけ働きます（下の表示を参照）。",
-                         "- Applied to the active power plan, for both AC and battery.\n" +
-                         "- Sleep and hibernate are not tested on this Switch yet.\n" +
-                         "- The critical-battery action only works when Windows sees the battery (see the line below)."),
-            });
-            page.Controls.Add(flow);
+            var button = new Card { Title = T("電源ボタンを押したとき", "When the power button is pressed") };
+            button.Controls.Add(buttonAction);
+            var screen = new Card { Title = T("画面を消すまでの時間（操作しないとき）", "Turn off the display after (when idle)") };
+            screen.Controls.Add(displayOff);
+            var battery = new Card { Title = T("電池が少なくなったとき", "When the battery is critically low") };
+            battery.Controls.Add(criticalAction);
+            var levelLabel = new Label { Text = T("少ないとみなす残量", "Critical level"), TextAlign = ContentAlignment.MiddleLeft, AutoSize = false, Height = Theme.Px(48) };
+            battery.Controls.Add(new FieldRow(levelLabel, criticalLevel));
+            var status = new Card();
+            status.Controls.Add(powerResult);
+            status.Controls.Add(powerWindowsInfo);
+            status.Controls.Add(Theme.Note(T("・今の電源プランの、AC とバッテリーの両方に設定します。\n" +
+                                             "・スリープと休止状態は、この Switch ではまだ確かめていません。\n" +
+                                             "・電池が少ないときの動作は、Windows がバッテリーを認識しているときだけ働きます（上の表示を参照）。",
+                                             "- Applied to the active power plan, for both AC and battery.\n" +
+                                             "- Sleep and hibernate are not tested on this Switch yet.\n" +
+                                             "- The critical-battery action only works when Windows sees the battery (see the line above).")));
+            stack.Controls.Add(button);
+            stack.Controls.Add(screen);
+            stack.Controls.Add(battery);
+            stack.Controls.Add(status);
             return page;
         }
 
@@ -484,7 +572,7 @@ namespace SwitchCenter
             uint? crit = PowerSettings.Read(PowerSettings.SubBattery, PowerSettings.CriticalAction);
             criticalAction.SelectedIndex = crit is uint c && c < criticalAction.Items.Count ? (int)c : -1;
             uint? level = PowerSettings.Read(PowerSettings.SubBattery, PowerSettings.CriticalLevel);
-            criticalLevel.Value = level is uint l ? Math.Clamp(l, 1, 50) : 5;
+            criticalLevel.Value = level is uint l ? (int)Math.Clamp(l, 1u, 50u) : 5;
             loadingPower = false;
             powerResult.Text = "";
             PowerStatus ps = SystemInformation.PowerStatus;
@@ -492,33 +580,33 @@ namespace SwitchCenter
             powerWindowsInfo.Text = T("Windows の電源の情報: ", "Windows power status: ") +
                 (noBattery ? T("バッテリーを認識していない", "no system battery") : T($"バッテリー {ps.BatteryLifePercent:P0}", $"battery {ps.BatteryLifePercent:P0}")) +
                 (ps.PowerLineStatus == PowerLineStatus.Online ? " / AC" : "");
-            powerWindowsInfo.ForeColor = noBattery ? Color.DarkOrange : SystemColors.ControlText;
+            powerWindowsInfo.ForeColor = noBattery ? Theme.Warning : Theme.Text;
         }
 
         void WritePower(Guid sub, Guid setting, uint value)
         {
             if (loadingPower) return;
             uint e = PowerSettings.Write(sub, setting, value);
-            powerResult.ForeColor = e == 0 ? Color.DarkGreen : Color.Firebrick;
+            powerResult.ForeColor = e == 0 ? Theme.Success : Theme.Danger;
             powerResult.Text = e == 0 ? T("設定しました。", "Saved.")
                 : T($"設定できませんでした（エラー {e}）。管理者として実行すると変えられる場合があります。",
                     $"Could not save (error {e}). Running as administrator may help.");
         }
 
-        readonly ListView driverList = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.Nonclickable, ShowItemToolTips = true };
-        readonly Button checkButton = new Button { Width = 160, Height = 40 };
-        readonly Button installButton = new Button { Width = 200, Height = 40, Enabled = false };
-        readonly Button appButton = new Button { Width = 370, Height = 40, Visible = false, Margin = new Padding(3, 8, 3, 3) };
-        readonly Button uefiButton = new Button { Width = 370, Height = 40, Visible = false, Margin = new Padding(3, 8, 3, 3) };
-        readonly Label updateStatus = new Label { AutoSize = true, MaximumSize = new Size(520, 0), Margin = new Padding(3, 8, 3, 3) };
+        readonly ListView driverList = new ListView { View = View.Details, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.Nonclickable, ShowItemToolTips = true };
+        readonly UiButton checkButton = new UiButton { Glyph = Glyphs.Sync, AutoSize = true };
+        readonly UiButton installButton = new UiButton { Primary = true, AutoSize = true, Enabled = false };
+        readonly UiButton appButton = new UiButton { Primary = true, Visible = false };
+        readonly UiButton uefiButton = new UiButton { Visible = false };
+        readonly Label updateStatus = new Label();
         // Kept away from the buttons (a tap meant for them opened it), at the bottom.
-        readonly LinkLabel releaseLink = new LinkLabel { AutoSize = true, MaximumSize = new Size(520, 0), Visible = false, Margin = new Padding(3, 24, 3, 3) };
+        readonly LinkLabel releaseLink = new LinkLabel { Visible = false, Margin = new Padding(3, 24, 3, 3), LinkColor = Theme.Accent, ActiveLinkColor = Theme.AccentPressed };
         Release latest;                       // set by "Check for updates"
         // GitHub sign-in: the releases can be read only by invited accounts (GitHubAuth).
-        readonly Label signStatus = new Label { AutoSize = true, MaximumSize = new Size(330, 0), Margin = new Padding(3, 10, 3, 3) };
-        readonly Button signButton = new Button { Width = 180, Height = 40 };
-        readonly Button wifiButton = new Button { Width = 200, Height = 40 };
-        readonly Label wifiStatus = new Label { AutoSize = true, MaximumSize = new Size(360, 0), Margin = new Padding(3, 12, 3, 3) };
+        readonly Label signStatus = new Label();
+        readonly UiButton signButton = new UiButton { AutoSize = true };
+        readonly UiButton wifiButton = new UiButton { Glyph = Glyphs.Folder, AutoSize = true };
+        readonly Label wifiStatus = new Label();
         List<UpdateRow> updates;
 
         void ShowWifiFirmware()
@@ -543,16 +631,18 @@ namespace SwitchCenter
             finally { wifiButton.Enabled = true; ShowWifiFirmware(); LoadDrivers(); }
         }
 
-        TabPage BuildDrivers()
+        PageView BuildDrivers()
         {
-            var page = new TabPage(T("ドライバー", "Drivers")) { Padding = new Padding(10) };
-            driverList.Columns.Add(T("デバイス", "Device"), 150);
-            driverList.Columns.Add(T("状態", "State"), 110);
-            driverList.Columns.Add(T("入っている版", "Installed"), 90);
-            driverList.Columns.Add(T("動作中", "Running"), 60);
-            driverList.Columns.Add(T("最新", "Latest"), 100);
-            var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 400, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-            var reload = new Button { Text = T("再読み込み", "Reload"), Width = 120, Height = 40 };
+            var page = new PageView(T("ドライバー", "Drivers"), Glyphs.Sync);
+            StackPanel stack = page.AddStack();
+            Theme.StyleList(driverList);
+            driverList.Columns.Add(T("デバイス", "Device"), Theme.Px(150));
+            driverList.Columns.Add(T("状態", "State"), Theme.Px(100));
+            driverList.Columns.Add(T("入っている版", "Installed"), Theme.Px(90));
+            driverList.Columns.Add(T("動作中", "Running"), Theme.Px(60));
+            driverList.Columns.Add(T("最新", "Latest"), Theme.Px(100));
+            driverList.Height = Theme.Px(420);
+            var reload = new UiButton { Text = T("再読み込み", "Reload"), Glyph = Glyphs.Refresh, AutoSize = true };
             reload.Click += (_, _) => LoadDrivers();
             checkButton.Text = T("更新を確認", "Check for updates");
             checkButton.Click += async (_, _) => await CheckUpdates();
@@ -562,33 +652,33 @@ namespace SwitchCenter
             uefiButton.Click += async (_, _) => await UpdateUefi();
             releaseLink.Text = T("リリースのページを開く", "Open the release page");
             releaseLink.LinkClicked += (_, _) => { if (latest != null) OpenInBrowser(latest.PageUrl); };
-            var signRow = new FlowLayoutPanel { AutoSize = true };
             signButton.Click += async (_, _) => await SignInOrOut();
-            signRow.Controls.Add(signButton);
-            signRow.Controls.Add(signStatus);
-            bottom.Controls.Add(signRow);
             ShowSignIn();
-            var wifiRow = new FlowLayoutPanel { AutoSize = true };
             wifiButton.Text = T("ファームウェア（Wi-Fi・BT）…", "Firmware (Wi-Fi, BT)...");
             wifiButton.Click += async (_, _) => await AddWifiFirmware();
-            wifiRow.Controls.Add(wifiButton);
-            wifiRow.Controls.Add(wifiStatus);
-            bottom.Controls.Add(wifiRow);
             ShowWifiFirmware();
-            var buttons = new FlowLayoutPanel { AutoSize = true };
-            buttons.Controls.Add(reload);
-            buttons.Controls.Add(checkButton);
-            buttons.Controls.Add(installButton);
-            bottom.Controls.Add(buttons);
-            bottom.Controls.Add(appButton);
-            bottom.Controls.Add(uefiButton);
-            bottom.Controls.Add(updateStatus);
-            bottom.Controls.Add(releaseLink);
             updateStatus.Text = T($"コントロールセンター {AppVersion}。「更新を確認」で、GitHub の最新のリリースと比べます。",
                                   $"Control center {AppVersion}. \"Check for updates\" compares with the latest release on GitHub.") +
                                 "\n" + UefiLine(Updater.EstimateUefi());
-            page.Controls.Add(driverList);
-            page.Controls.Add(bottom);
+
+            var update = new Card { Title = T("更新", "Updates") };
+            update.Controls.Add(updateStatus);
+            update.Controls.Add(new Row(checkButton, installButton, reload));
+            update.Controls.Add(appButton);
+            update.Controls.Add(uefiButton);
+            var list = new Card { Title = T("ドライバー", "Drivers") };
+            list.Controls.Add(driverList);
+            var account = new Card { Title = "GitHub" };
+            account.Controls.Add(signStatus);
+            account.Controls.Add(new Row(signButton));
+            var firmware = new Card { Title = T("ファームウェア", "Firmware") };
+            firmware.Controls.Add(wifiStatus);
+            firmware.Controls.Add(new Row(wifiButton));
+            stack.Controls.Add(update);
+            stack.Controls.Add(list);
+            stack.Controls.Add(account);
+            stack.Controls.Add(firmware);
+            stack.Controls.Add(releaseLink);
             return page;
         }
 
@@ -651,7 +741,7 @@ namespace SwitchCenter
                               : rowUpdate ? u.Item.Version + " ↑" : u.Item.Version;
                 var item = new ListViewItem(new[] { d.Name, d.State, d.Installed, d.Running, newest })
                 {
-                    ForeColor = !d.Ok ? Color.Firebrick : rowUpdate || d.ReinstallPending ? Color.RoyalBlue : SystemColors.WindowText,
+                    ForeColor = !d.Ok ? Theme.Danger : rowUpdate || d.ReinstallPending ? Theme.Accent : Theme.Text,
                     ToolTipText = d.Instance,
                 };
                 driverList.Items.Add(item);
@@ -665,7 +755,7 @@ namespace SwitchCenter
         async System.Threading.Tasks.Task CheckUpdates()
         {
             checkButton.Enabled = false;
-            updateStatus.ForeColor = SystemColors.ControlText;
+            updateStatus.ForeColor = Theme.Text;
             updateStatus.Text = T("GitHub を確認しています…", "Checking GitHub...");
             try
             {
@@ -699,7 +789,7 @@ namespace SwitchCenter
             }
             catch (SignInRequiredException e)
             {
-                updateStatus.ForeColor = Color.Firebrick;
+                updateStatus.ForeColor = Theme.Danger;
                 updateStatus.Text = e.Message + "\n" +
                     T("「GitHub でサインイン」を押してください。招待されていないアカウントでは読めません。",
                       "Press \"Sign in with GitHub\". Accounts that were not invited cannot read it.");
@@ -708,7 +798,7 @@ namespace SwitchCenter
             catch (Exception e) when (e is System.Net.Http.HttpRequestException || e is System.Threading.Tasks.TaskCanceledException ||
                                       e is System.Text.Json.JsonException || e is System.IO.InvalidDataException || e is KeyNotFoundException)
             {
-                updateStatus.ForeColor = Color.Firebrick;
+                updateStatus.ForeColor = Theme.Danger;
                 updateStatus.Text = T("確認できませんでした: ", "Could not check: ") + e.Message;
             }
             checkButton.Enabled = true;
@@ -731,7 +821,7 @@ namespace SwitchCenter
 
             installButton.Enabled = checkButton.Enabled = false;
             int? code = await Updater.RunElevatedAsync(latest.Tag, todo.ConvertAll(u => u.Item.Service));
-            updateStatus.ForeColor = code is 0 or Updater.ExitReboot ? Color.DarkGreen : Color.Firebrick;
+            updateStatus.ForeColor = code is 0 or Updater.ExitReboot ? Theme.Success : Theme.Danger;
             updateStatus.Text = code switch
             {
                 null => T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled."),
@@ -770,7 +860,7 @@ namespace SwitchCenter
                     T("UEFI の更新", "UEFI update"), MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             uefiButton.Enabled = checkButton.Enabled = false;
             int? code = await UefiUpdate.RunElevatedAsync(latest.Tag);
-            updateStatus.ForeColor = code is UefiUpdate.ExitUpdated or UefiUpdate.ExitUpToDate ? Color.DarkGreen : Color.Firebrick;
+            updateStatus.ForeColor = code is UefiUpdate.ExitUpdated or UefiUpdate.ExitUpToDate ? Theme.Success : Theme.Danger;
             updateStatus.Text = code switch
             {
                 null => T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled."),
@@ -790,7 +880,7 @@ namespace SwitchCenter
                       $"Update the control center from {Application.ProductVersion} to {latest.AppVersion}?\n\nIt is downloaded and its SHA-256 checked; then the control center exits and starts again as the new version."),
                     T("コントロールセンターの更新", "Control center update"), MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             appButton.Enabled = checkButton.Enabled = installButton.Enabled = false;
-            updateStatus.ForeColor = SystemColors.ControlText;
+            updateStatus.ForeColor = Theme.Text;
             updateStatus.Text = T($"{latest.AppFile} をダウンロードしています…", $"Downloading {latest.AppFile}...");
             try
             {
@@ -802,25 +892,20 @@ namespace SwitchCenter
                                       e is System.IO.IOException || e is UnauthorizedAccessException || e is System.ComponentModel.Win32Exception ||
                                       e is SignInRequiredException)
             {
-                updateStatus.ForeColor = Color.Firebrick;
+                updateStatus.ForeColor = Theme.Danger;
                 updateStatus.Text = T("コントロールセンターを更新できませんでした: ", "Could not update the control center: ") + e.Message;
                 appButton.Enabled = checkButton.Enabled = true;
                 LoadDrivers();
             }
         }
 
-        readonly TextBox reportBox = new TextBox
-        {
-            Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
-            Font = new Font("Consolas", 9f),
-        };
+        readonly TextBox reportBox = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false };
 
-        TabPage BuildLogs()
+        PageView BuildLogs()
         {
-            var page = new TabPage(T("記録", "Logs")) { Padding = new Padding(10) };
-            var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 92, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-            var save = new Button { Text = T("困ったときの情報を保存", "Save troubleshooting info"), Width = 260, Height = 40 };
-            var saved = new Label { AutoSize = true, MaximumSize = new Size(520, 0) };
+            var page = new PageView(T("記録", "Logs"), Glyphs.Document) { Padding = new Padding(Theme.Px(16)) };
+            var save = new UiButton { Text = T("困ったときの情報を保存", "Save troubleshooting info"), Primary = true, AutoSize = true };
+            var saved = new Label();
             save.Click += (_, _) =>
             {
                 try
@@ -833,10 +918,18 @@ namespace SwitchCenter
                     saved.Text = T("保存できませんでした: ", "Could not save: ") + e.Message;
                 }
             };
-            top.Controls.Add(save);
+            var top = new Card { Dock = DockStyle.Top };
+            top.Controls.Add(new Row(save));
             top.Controls.Add(saved);
-            page.Controls.Add(reportBox);
+            Theme.StyleLog(reportBox);
+            reportBox.Height = Theme.Px(200);
+            var report = new Card { Title = T("今の状態", "Current state"), Dock = DockStyle.Fill, FillLast = true };
+            report.Controls.Add(reportBox);
+            var gap = new Panel { Dock = DockStyle.Top, Height = Theme.Px(12), BackColor = Theme.Background };
+            page.Controls.Add(report);     // Fill: docked last
+            page.Controls.Add(gap);
             page.Controls.Add(top);
+            page.Layout += (_, _) => { if (top.Width > 0) top.Height = top.HeightFor(top.Width); };
             return page;
         }
 
@@ -900,7 +993,7 @@ namespace SwitchCenter
 
             cpuValue.Text = cpu != null ? $"{cpu.Khz / 1000.0:0} MHz" : "—";
             tempValue.Text = cpu is { TempValid: true } ? $"{cpu.TempSoC}℃" : "—";
-            tempValue.ForeColor = cpu is { TempValid: true, TempSoC: >= 70 } ? Color.FromArgb(255, 140, 120) : Color.White;
+            tempValue.ForeColor = cpu is { TempValid: true, TempSoC: >= 70 } ? Theme.Danger : Theme.Text;
             batteryValue.Text = battery.Percent is int pct ? $"{pct}%" : "—";
             brightValue.Text = light != null ? $"{Backlight.LevelToPercent(light.Level)}%" : "—";
             loadValue.Text = usage.Total is int load ? $"{load}%" : "—";
@@ -969,10 +1062,6 @@ namespace SwitchCenter
                 brightnessApply.Dispose();
                 fanApply.Dispose();
                 sensorTimer.Dispose();
-                tileValueFont.Dispose();
-                tileTitleFont.Dispose();
-                bodyFont.Dispose();
-                bodyBoldFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -987,7 +1076,7 @@ namespace SwitchCenter
         public HistoryChart()
         {
             DoubleBuffered = true;
-            BackColor = Color.FromArgb(20, 24, 40);
+            BackColor = Theme.Surface;
         }
 
         public void Add(int? temp, int mhz, int? load)
@@ -1004,21 +1093,36 @@ namespace SwitchCenter
             Invalidate();
         }
 
+        static readonly Color TempColor = Color.FromArgb(209, 52, 56), ClockColor = Theme.Accent, LoadColor = Color.FromArgb(16, 137, 62);
+        static readonly Font AxisFont = new Font("Segoe UI", 8f);
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var area = new Rectangle(36, 8, Math.Max(10, Width - 80), Math.Max(10, Height - 24));
-            using var grid = new Pen(Color.FromArgb(50, 60, 90));
-            using var textBrush = new SolidBrush(Color.FromArgb(170, 180, 210));
-            using var font = new Font("Segoe UI", 8f);
+
+            // Legend on top: a short line in each colour and its name.
+            int lx = 0, legend = Theme.Small.Height + Theme.Px(8);
+            foreach (var (color, name) in new[] { (TempColor, T("温度 30〜90℃", "Temperature 30-90℃")), (ClockColor, T("クロック", "Clock")), (LoadColor, T("使用率", "Usage")) })
+            {
+                using (var p = new Pen(color, 3f)) g.DrawLine(p, lx, legend / 2, lx + Theme.Px(16), legend / 2);
+                lx += Theme.Px(20);
+                Size ts = TextRenderer.MeasureText(name, Theme.Small);
+                TextRenderer.DrawText(g, name, Theme.Small, new Point(lx, (legend - ts.Height) / 2), Theme.TextSecondary);
+                lx += ts.Width + Theme.Px(12);
+            }
+
+            int axis = TextRenderer.MeasureText("2000", AxisFont).Width + Theme.Px(4);
+            var area = new Rectangle(axis, legend + Theme.Px(6), Math.Max(10, Width - 2 * axis), Math.Max(10, Height - legend - Theme.Px(14)));
+            using var grid = new Pen(Theme.Border);
             for (int i = 0; i <= 4; i++)
             {
                 int y = area.Top + area.Height * i / 4;
                 g.DrawLine(grid, area.Left, y, area.Right, y);
-                g.DrawString($"{90 - i * 15}℃", font, textBrush, 0, y - 7);              // 30..90 C
-                g.DrawString($"{2000 - i * 400}", font, textBrush, area.Right + 4, y - 7); // 400..2000 MHz
+                int th = AxisFont.Height;
+                TextRenderer.DrawText(g, $"{90 - i * 15}℃", AxisFont, new Point(0, y - th / 2), TempColor);               // 30..90 C
+                TextRenderer.DrawText(g, $"{2000 - i * 400}", AxisFont, new Point(area.Right + Theme.Px(4), y - th / 2), ClockColor); // 400..2000 MHz
             }
             if (samples.Count < 2) return;
             var tempPts = new List<PointF>();
@@ -1033,9 +1137,9 @@ namespace SwitchCenter
                 if (load is int l) loadPts.Add(new PointF(x, area.Bottom - area.Height * Math.Clamp(l, 0, 100) / 100f));
                 index++;
             }
-            using var bluePen = new Pen(Color.FromArgb(90, 176, 255), 2f);
-            using var redPen = new Pen(Color.FromArgb(255, 120, 100), 2f);
-            using var greenPen = new Pen(Color.FromArgb(120, 220, 140), 1.5f);
+            using var bluePen = new Pen(ClockColor, 2f * Theme.K);
+            using var redPen = new Pen(TempColor, 2f * Theme.K);
+            using var greenPen = new Pen(LoadColor, 1.5f * Theme.K);
             if (loadPts.Count >= 2) g.DrawLines(greenPen, loadPts.ToArray());
             if (mhzPts.Count >= 2) g.DrawLines(bluePen, mhzPts.ToArray());
             if (tempPts.Count >= 2) g.DrawLines(redPen, tempPts.ToArray());

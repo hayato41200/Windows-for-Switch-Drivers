@@ -78,7 +78,7 @@ namespace SwitchCenter
             language.DropDownItems.Add(japanese);
             language.DropDownItems.Add(english);
             language.DropDownOpening += (_, _) => { japanese.Checked = !English; english.Checked = English; };
-            window = new MainForm(ChooseProfile, usage, auto); // created hidden so the chart collects history
+            window = new MainForm(ChooseProfile, usage, auto, ChangeLanguage); // created hidden so the chart collects history
             BuildMenu();
             tray.Visible = true;
             timer.Tick += (_, _) => { usage.Sample(); RefreshCpu(); };
@@ -113,7 +113,7 @@ namespace SwitchCenter
             Lang.Set(english);
             bool visible = window.Visible;
             var old = window;
-            window = new MainForm(ChooseProfile, usage, auto);
+            window = new MainForm(ChooseProfile, usage, auto, ChangeLanguage);
             window.CopyHistoryFrom(old);
             old.Dispose();
             BuildMenu();

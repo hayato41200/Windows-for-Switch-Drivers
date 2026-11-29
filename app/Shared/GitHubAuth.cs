@@ -238,7 +238,7 @@ namespace SwitchCenter
     {
         readonly Label info = new Label { Dock = DockStyle.Top, Height = 110, Padding = new Padding(12) };
         readonly TextBox code = new TextBox { Dock = DockStyle.Top, ReadOnly = true, TextAlign = HorizontalAlignment.Center, Font = new System.Drawing.Font("Consolas", 22f, System.Drawing.FontStyle.Bold) };
-        readonly Button open = new Button { Dock = DockStyle.Top, Height = 48 };
+        readonly UiButton open = new UiButton { Dock = DockStyle.Top, Primary = true };
         readonly Label status = new Label { Dock = DockStyle.Fill, Padding = new Padding(12) };
         readonly CancellationTokenSource cancel = new CancellationTokenSource();
         GitHubAuth.DeviceCode device;
@@ -246,10 +246,14 @@ namespace SwitchCenter
         public GitHubSignInForm()
         {
             Text = T("GitHub でサインイン", "Sign in with GitHub");
-            Font = new System.Drawing.Font("Yu Gothic UI", 10f);
-            AutoScaleMode = AutoScaleMode.Dpi;
+            Theme.StyleForm(this);
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new System.Drawing.Size(520, 330);
+            ClientSize = new System.Drawing.Size(Theme.Px(540), Theme.Px(360));
+            Padding = new Padding(Theme.Px(12));
+            info.Height = Theme.Px(120);
+            code.BackColor = Theme.Surface;
+            code.ForeColor = Theme.Accent;
+            open.Height = Theme.Px(48);
             MinimizeBox = MaximizeBox = false;
             info.Text = T("このプロジェクトのリリースは、招待された GitHub アカウントだけが読めます。\n" +
                           "「ブラウザで開く」を押し、下のコードを入れて「SwitchCenter」を許可してください。（コードはコピー済みです）",
@@ -283,14 +287,14 @@ namespace SwitchCenter
                     Close();
                     return;
                 }
-                status.ForeColor = System.Drawing.Color.Firebrick;
+                status.ForeColor = Theme.Danger;
                 status.Text = T("サインインできませんでした（拒否されたか、時間切れです）。閉じて、もう一度やり直してください。",
                                 "Sign-in did not complete (declined or timed out). Close and try again.");
             }
             catch (OperationCanceledException) { }
             catch (Exception e) when (e is HttpRequestException || e is InvalidDataException || e is TaskCanceledException)
             {
-                status.ForeColor = System.Drawing.Color.Firebrick;
+                status.ForeColor = Theme.Danger;
                 status.Text = T("GitHub につながりませんでした: ", "Could not reach GitHub: ") + e.Message;
             }
         }
