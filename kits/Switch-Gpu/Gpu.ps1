@@ -27,6 +27,7 @@
   -Mode H3     : H3a (0.19.0). The NVK kernel interface: one VM, two contexts,
                  bind/unbind, fences, a recovered fault, cleanup on exit.
   -Mode Vk     : H3b. vulkaninfo through Mesa NVK (kit folder 'vulkan').
+  -Mode Tri    : H4. vkh4.exe: compute shader + triangle through Mesa NVK, PNG to C:\SwitchWOA-Tri.png.
 
   Log: C:\SwitchWOA-Gpu.txt
   This file must stay ASCII: Windows PowerShell 5.1 reads it as the ANSI code page.
@@ -36,7 +37,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1255,12 +1256,55 @@ function Invoke-Vk {
   Sum ('Vk: full output in ' + $out)
 }
 
+function Invoke-Tri {
+  # H4: first GPU work through Mesa NVK. vkh4.exe runs a compute shader
+  # (buf[i] = i*3+7) and draws a red/green/blue triangle into an offscreen
+  # image, writes it as PNG and checks pixels. Nothing is installed.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'vkh4.exe'
+  if (-not (Test-Path $exe)) { Sum 'Tri: the kit has no vulkan\vkh4.exe'; return }
+  $png = 'C:\SwitchWOA-Tri.png'
+  $log = 'C:\SwitchWOA-Tri.txt'
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error,warn'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:MESA_LOG = 'file'
+  $env:MESA_LOG_FILE = 'C:\SwitchWOA-Mesa.txt'
+  Remove-Item $png, $log, 'C:\SwitchWOA-Mesa.txt' -ErrorAction SilentlyContinue
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe
+  $psi.Arguments = '"' + $png + '"'
+  $psi.WorkingDirectory = $vk
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $stdout = $p.StandardOutput.ReadToEndAsync()
+  $stderr = $p.StandardError.ReadToEndAsync()
+  $finished = $p.WaitForExit(180000)
+  if (-not $finished) { $p.Kill(); Sum 'Tri: vkh4.exe did not finish in 180 s (stopped)' }
+  $text = $stdout.Result + "`r`n--- stderr ---`r`n" + $stderr.Result
+  Set-Content -Path $log -Value $text -Encoding UTF8
+  $pass = $false
+  foreach ($l in ($stdout.Result -split "`r?`n")) {
+    if ($l -ne '') { Sum $l }
+    if ($l -match '^H4 RESULT PASS') { $pass = $true }
+  }
+  foreach ($l in ($stderr.Result -split "`r?`n")) { if ($l -match 'ERROR|error|NVK|fault|assert') { Sum ('  ' + $l.Trim()) } }
+  if (-not $finished) { Sum 'H4 RESULT FAIL (timeout)' }
+  elseif (-not ($stdout.Result -match 'H4 RESULT')) { Sum ('H4 RESULT FAIL: vkh4.exe exited with 0x{0:X8} before the end' -f $p.ExitCode) }
+  if (Test-Path 'C:\SwitchWOA-Mesa.txt') { Sum 'Tri: Mesa log:'; Get-Content 'C:\SwitchWOA-Mesa.txt' -TotalCount 40 | ForEach-Object { Sum ('  ' + $_) } }
+  Sum ('Tri: output in ' + $log + $(if (Test-Path $png) { ', image ' + $png } else { '' }))
+  if (Test-Path $png) { try { Start-Process -FilePath $png } catch { } }
+}
+
 switch ($Mode) {
   'Mem' { Invoke-H1Mem; Show-Device }
   'Chan' { Invoke-H1Mem 'ChanWorker' 'H2'; Show-Device }
   'Fault' { Invoke-H2Fault; Show-Device }
   'H3' { Invoke-H3; Show-Device }
   'Vk' { Invoke-Vk; Show-Device }
+  'Tri' { Invoke-Tri; Show-Device }
   'H3Leak' { Initialize-H1; [SwGpuH1]::H3Test($true) | ForEach-Object { Write-Output $_ } }
   'FaultWorker' {
     Initialize-H1
