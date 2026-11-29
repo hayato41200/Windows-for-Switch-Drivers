@@ -341,10 +341,10 @@ index ce217ce..8d6dc0e 100644
     *pInstance = nvk_instance_to_handle(instance);
     return VK_SUCCESS;
 diff --git a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
-index 00b1f30..4b42282 100644
+index 00b1f30..bf17617 100644
 --- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
 +++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
-@@ -464,8 +464,32 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
+@@ -464,8 +464,33 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
         * probably more overhead than it's worth.
         */
        if (ctx->dev_info->cls_eng3d < TURING_A &&
@@ -358,7 +358,8 @@ index 00b1f30..4b42282 100644
 +          * and global loads of the UBO data work.
 +          */
 +         if (nir->info.stage != MESA_SHADER_COMPUTE &&
-+             nir->info.stage != MESA_SHADER_KERNEL) {
++             nir->info.stage != MESA_SHADER_KERNEL &&
++             getenv("NVK_SWGPU_NO_SET_CBUF") == NULL /* A/B while chasing the cause */) {
 +            const struct nvk_cbuf set_key = {
 +               .type = NVK_CBUF_TYPE_DESC_SET,
 +               .desc_set = cbufs[i].key.desc_set,
@@ -500,6 +501,20 @@ index 69cbe03..774729d 100644
  #define NVK_USE_WSI_PLATFORM
  #endif
  
+diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
+index ae36a88..6e0953e 100644
+--- a/src/nouveau/vulkan/nvk_wsi.c
++++ b/src/nouveau/vulkan/nvk_wsi.c
+@@ -23,7 +23,8 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
+    if (pdev->vk.instance->enabled_extensions.KHR_display)
+       display_fd = nvkmd_pdev_get_drm_primary_fd(pdev->nvkmd);
+    struct wsi_device_options wsi_options = {
+-      .sw_device = false
++      .sw_device = false,
++      .win32_no_dxgi = true,   /* switchgpu: CPU present only, see wsi_common_win32.cpp */
+    };
+    result = wsi_device_init(&pdev->wsi_device,
+                             nvk_physical_device_to_handle(pdev),
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
 index 3dacb0a..fdecf5a 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.c
@@ -2163,10 +2178,18 @@ index 4518281..5417902 100644
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index f40f078..63ffefc 100644
+index f40f078..2723595 100644
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -562,15 +562,19 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+@@ -87,6 +87,7 @@ wsi_device_init(struct wsi_device *wsi,
+    wsi->pdevice = pdevice;
+    wsi->supports_scanout = true;
+    wsi->sw = device_options->sw_device || (WSI_DEBUG & WSI_DEBUG_SW);
++   wsi->win32_no_dxgi = device_options->win32_no_dxgi;
+    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
+    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
+    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
+@@ -562,15 +563,19 @@ wsi_swapchain_init(const struct wsi_device *wsi,
           };
           result = wsi->CreateCommandPool(_device, &cmd_pool_info, &chain->alloc,
                                         &chain->cmd_pools[i]);
@@ -2188,7 +2211,7 @@ index f40f078..63ffefc 100644
  
  #ifdef HAVE_LIBDRM
     result = wsi_drm_init_swapchain_implicit_sync(chain);
-@@ -892,17 +896,25 @@ wsi_create_image(const struct wsi_swapchain *chain,
+@@ -892,17 +897,25 @@ wsi_create_image(const struct wsi_swapchain *chain,
  
     result = wsi->CreateImage(chain->device, &info->create,
                               &chain->alloc, &image->image);
@@ -2217,7 +2240,7 @@ index f40f078..63ffefc 100644
  
     if (info->finish_create) {
        result = info->finish_create(chain, info, image);
-@@ -3584,13 +3596,17 @@ wsi_create_cpu_buffer_image_mem(const struct wsi_swapchain *chain,
+@@ -3584,13 +3597,17 @@ wsi_create_cpu_buffer_image_mem(const struct wsi_swapchain *chain,
     VkResult result;
  
     result = wsi_create_buffer_blit_context(chain, info, image, 0);
@@ -2237,8 +2260,29 @@ index f40f078..63ffefc 100644
  
     return VK_SUCCESS;
  }
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index cfb921d..e4510e4 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -164,6 +164,7 @@ struct wsi_device {
+ 
+ 
+    bool sw;
++   bool win32_no_dxgi;
+ 
+    /* Set to true if the implementation is ok with linear WSI images. */
+    bool wants_linear;
+@@ -267,6 +268,8 @@ struct wsi_device_options {
+    bool sw_device;
+    bool extra_xwayland_image;
+    bool emulate_24as32;
++   /* win32: never set up the DXGI/DComp present path (no D3D12 queue). */
++   bool win32_no_dxgi;
+ };
+ 
+ VkResult
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index 0622857..754a1fc 100644
+index 0622857..265d7a4 100644
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
 @@ -838,6 +838,20 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
@@ -2290,3 +2334,17 @@ index 0622857..754a1fc 100644
  
        chain->base.image_count++;
     }
+@@ -1109,7 +1130,12 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+    wsi->alloc = alloc;
+    wsi->wsi = wsi_device;
+ 
+-   if (!wsi_device->sw) {
++   /* The DXGI/DComp present path needs a D3D12 queue (dozen). Drivers
++    * without one (NVK on switchgpu) use the CPU path, and must not load
++    * DXGI.DLL here: under DXVK that is DXVK's own dxgi.dll, which creates
++    * a Vulkan instance from inside vkEnumeratePhysicalDevices and hangs.
++    */
++   if (!wsi_device->sw && !wsi_device->win32_no_dxgi) {
+       wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
+       if (!wsi->dxgi.factory) {
+          vk_free(alloc, wsi);

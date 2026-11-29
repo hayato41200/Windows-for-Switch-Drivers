@@ -25,6 +25,11 @@ $vkh4 = Join-Path $Root 'build\vktest\vkh4.exe'
 if (Test-Path $vkh4) { Copy-Item $vkh4 $out }
 $vkh5 = Join-Path $Root 'build\vktest\vkh5.exe'
 if (Test-Path $vkh5) { Copy-Item $vkh5 $out }
+# H6: DXVK (Direct3D 9-11 on Vulkan, ARM64 build) and the D3D11 test
+$dxvk = 'D:\Codex\h3\build-dxvk\src'
+foreach ($d in @('d3d11\d3d11.dll', 'dxgi\dxgi.dll', 'd3d9\d3d9.dll', 'd3d10\d3d10core.dll')) { $f = Join-Path $dxvk $d; if (Test-Path $f) { Copy-Item $f $out } }
+$d3dh6 = Join-Path $Root 'build\vktest\d3dh6.exe'
+if (Test-Path $d3dh6) { Copy-Item $d3dh6 $out }
 # H5 window test (buildenv\build-cube.sh)
 $cube = Join-Path $VkBuild 'b-cube\cube\vkcube.exe'
 if (Test-Path $cube) { Copy-Item $cube $out }
@@ -35,6 +40,8 @@ $lic = @(
   'vulkan_nouveau.dll: Mesa 26.3.1 NVK (MIT) with the switchgpu nvkmd backend, see mesa\patches in Windows-for-Switch-Drivers.',
   'vulkan-1.dll: Khronos Vulkan-Loader vulkan-sdk-1.4.363.0 (Apache-2.0).',
   'vkh4.exe: H4 test program (MIT), drivers\SwitchGpu\vktest.',
+  'd3d11.dll, dxgi.dll, d3d9.dll, d3d10core.dll: DXVK 2.7.1 (zlib license), ARM64 build, https://github.com/doitsujin/dxvk.',
+  'd3dh6.exe: H6 test program (MIT), drivers\SwitchGpu\vktest.',
   'vulkaninfo.exe, vkcube.exe: Khronos Vulkan-Tools vulkan-sdk-1.4.363.0 (Apache-2.0).',
   'Built with llvm-mingw 20261117 and Rust 1.100 (aarch64-pc-windows-gnullvm).'
 )

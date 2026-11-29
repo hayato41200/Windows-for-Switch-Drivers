@@ -74,6 +74,7 @@ typedef struct _H3_VM {
     BOOLEAN Ready;
     BOOLEAN FlushPending;      /* PTEs were cleared but the L2/TLB flush is still owed */
     BOOLEAN ProcessExited;     /* user mappings already removed at process exit */
+    ULONG Aper;                /* 0.19.5: PTE aperture for user memory (registry H3PteAperture) */
 } H3_VM;
 
 static struct {
@@ -310,6 +311,11 @@ static NTSTATUS H3VmGet(PSWGPU_H1_FILE F, BOOLEAN Create, H3_VM **Out)
     if (pt3 == NULL) { H3ObjFree(NULL, &vm->Pgd); ExFreePoolWithTag(vm, 'h3wS'); return STATUS_INSUFFICIENT_RESOURCES; }
     vm->Process = PsGetCurrentProcess();
     ObReferenceObject(vm->Process);
+    /* 0.19.5: aperture of user PTEs. 0 = what nouveau's gk20a_vmm_aper() uses
+     * (L2 treats it like video memory, so the system invalidate before each
+     * EXEC does not drop stale lines of memory the CPU rewrote); 3 = sysmem
+     * non-coherent like nvgpu. Read per VM so a test can switch it. */
+    vm->Aper = ReadParam(L"H3PteAperture", 0u) & 3u;
     InsertTailList(&g_H3.VmList, &vm->Link);
     vm->Ready = TRUE;
     F->H3Vm = vm;
@@ -466,7 +472,8 @@ static NTSTATUS H3VmBind(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3_vm
                 status = STATUS_INSUFFICIENT_RESOURCES; break;
             }
             pt[(p >> 12) & 0x7FFFu] = m != NULL ?
-                H3Pte(m->Obj.Iova + (ULONG)(op->mem_offset + (p - va)), op->pte_kind, FALSE) : 0ull;
+                (H3Pte(m->Obj.Iova + (ULONG)(op->mem_offset + (p - va)), op->pte_kind, FALSE) |
+                 ((ULONGLONG)vm->Aper << 33)) : 0ull;
             touched = TRUE;
         }
         if (NT_SUCCESS(status)) ++A->done;

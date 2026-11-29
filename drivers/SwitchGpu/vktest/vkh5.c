@@ -293,7 +293,7 @@ static int write_png(const char *path, const uint8_t *rgba, int w, int h)
 {
    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
    app.pApplicationName = "vkh4";
-   app.apiVersion = VK_API_VERSION_1_1;
+   app.apiVersion = VK_API_VERSION_1_2;
    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
    ici.pApplicationInfo = &app;
    CHECK(vkCreateInstance(&ici, NULL, &inst));
@@ -339,6 +339,12 @@ static int write_png(const char *path, const uint8_t *rgba, int w, int h)
    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
    dci.queueCreateInfoCount = 1;
    dci.pQueueCreateInfos = &qci;
+   VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+   VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12 };
+   vkGetPhysicalDeviceFeatures2(pd, &f2);
+   VkPhysicalDeviceVulkan12Features want12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+   want12.bufferDeviceAddress = f12.bufferDeviceAddress;
+   dci.pNext = &want12;
    CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
    vkGetDeviceQueue(dev, qfam, 0, &queue);
    VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -355,6 +361,7 @@ static int write_png(const char *path, const uint8_t *rgba, int w, int h)
 #define F_UBO     4u   /* vertex shader adds a vec4 from a uniform buffer */
 #define F_BARRIER 8u   /* layout barrier as the first command (like vkcube) */
 #define F_PUSH    16u  /* vertex shader adds a vec4 push constant (root table CB0) */
+#define F_BDA     64u  /* vertex shader adds a vec4 read through a buffer device address (push constant) */
 #define F_DYN     32u  /* with F_UBO: UNIFORM_BUFFER_DYNAMIC (descriptor lives in the root table) */
 
 static void teardown(void)
@@ -554,7 +561,34 @@ static int test_variant(const char *name, unsigned flags, const char *png_path)
       pli.pSetLayouts = &dsl;
    }
    VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 16 };
-   if (flags & F_PUSH) {
+   uint64_t bda = 0;
+   if (flags & F_BDA) {
+      VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+      bci.size = 256;
+      bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+      VkBuffer bbuf;
+      CHECK(vkCreateBuffer(dev, &bci, NULL, &bbuf));
+      VkMemoryRequirements bmr;
+      vkGetBufferMemoryRequirements(dev, bbuf, &bmr);
+      uint32_t bt = 0;
+      find_mem(bmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &bt);
+      VkMemoryAllocateFlagsInfo mfi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
+      mfi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+      VkMemoryAllocateInfo bai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mfi };
+      bai.allocationSize = bmr.size;
+      bai.memoryTypeIndex = bt;
+      VkDeviceMemory bmem;
+      CHECK(vkAllocateMemory(dev, &bai, NULL, &bmem));
+      CHECK(vkBindBufferMemory(dev, bbuf, bmem, 0));
+      float *bp;
+      CHECK(vkMapMemory(dev, bmem, 0, VK_WHOLE_SIZE, 0, (void **)&bp));
+      bp[0] = 5.0f; bp[1] = bp[2] = bp[3] = 0.0f;   /* moves the triangle off screen */
+      VkBufferDeviceAddressInfo dai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+      dai.buffer = bbuf;
+      bda = vkGetBufferDeviceAddress(dev, &dai);
+      printf("H5:   buffer device address 0x%llx\n", (unsigned long long)bda);
+   }
+   if (flags & (F_PUSH | F_BDA)) {
       pli.pushConstantRangeCount = 1;
       pli.pPushConstantRanges = &pcr;
    }
@@ -613,8 +647,9 @@ static int test_variant(const char *name, unsigned flags, const char *png_path)
 
    /* pipeline */
    VkShaderModule vs, fs;
-   const uint32_t *vcode = (flags & F_UBO) ? vert_ubo_spv : (flags & F_PUSH) ? vert_pc_spv : vert_spv;
-   const size_t vsize = (flags & F_UBO) ? sizeof(vert_ubo_spv) : (flags & F_PUSH) ? sizeof(vert_pc_spv) : sizeof(vert_spv);
+   const uint32_t *vcode = (flags & F_UBO) ? vert_ubo_spv : (flags & F_PUSH) ? vert_pc_spv : (flags & F_BDA) ? vert_bda_spv : vert_spv;
+   const size_t vsize = (flags & F_UBO) ? sizeof(vert_ubo_spv) : (flags & F_PUSH) ? sizeof(vert_pc_spv) :
+                        (flags & F_BDA) ? sizeof(vert_bda_spv) : sizeof(vert_spv);
    if (!make_shader(vcode, vsize, &vs) ||
        !make_shader((flags & F_TEXTURE) ? frag_tex_spv : frag_spv, (flags & F_TEXTURE) ? sizeof(frag_tex_spv) : sizeof(frag_spv), &fs))
       return 0;
@@ -726,11 +761,14 @@ static int test_variant(const char *name, unsigned flags, const char *png_path)
       const uint32_t dyn_off = 0;
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, (flags & F_DYN) ? 1 : 0, &dyn_off);
    }
-   if (flags & F_PUSH) {
+   if (flags & (F_PUSH | F_BDA)) {
       /* Moves the whole triangle off screen: the middle must stay clear.
        * If the shader read 0 from CB0 instead, the triangle would show. */
       const float push4[4] = { 5.0f, 0.0f, 0.0f, 0.0f };
-      vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, push4);
+      if (flags & F_BDA)
+         vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, &bda);
+      else
+         vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, push4);
    }
    vkCmdDraw(cmd, 3, 1, 0, 0);
    vkCmdEndRenderPass(cmd);
@@ -755,7 +793,7 @@ static int test_variant(const char *name, unsigned flags, const char *png_path)
    const uint8_t *c = pix + ((size_t)3 * W + 3) * 4;     /* corner: clear colour */
    const uint8_t *m = pix + ((size_t)150 * W + 128) * 4; /* middle of the triangle */
    int corner_ok = c[0] == 0 && c[1] == 0 && c[2] >= 62 && c[2] <= 66;
-   int mid_ok = (flags & (F_PUSH | F_UBO)) ? (m[0] == 0 && m[1] == 0 && m[2] >= 62 && m[2] <= 66) :
+   int mid_ok = (flags & (F_PUSH | F_UBO | F_BDA)) ? (m[0] == 0 && m[1] == 0 && m[2] >= 62 && m[2] <= 66) :
                 (flags & F_TEXTURE) ? (m[0] < 10 && m[1] > 245 && m[2] < 10)
                                     : (m[0] + m[1] + m[2] >= 250 && m[0] + m[1] + m[2] <= 260 && m[0] > 20 && m[1] > 20 && m[2] > 20);
    printf("H5:   corner %3d %3d %3d %s, middle %3d %3d %3d %s\n", c[0], c[1], c[2], corner_ok ? "OK" : "WRONG",
@@ -851,6 +889,13 @@ static int test_compute_read(const char *name, int use_ubo)
 int main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
+   if (argc > 1 && atoi(argv[1]) == 10) {
+      int ok = setup() && test_variant("vertex buffer device address", F_BDA, NULL);
+      printf("H5: vertex buffer device address: %s\n", ok ? "OK" : "FAILED");
+      teardown();
+      printf("H5 RESULT %s (%d of 1 failed)\n", ok ? "PASS" : "FAIL", !ok);
+      return ok ? 0 : 1;
+   }
    if (argc > 1 && atoi(argv[1]) == 9) {
       int ok = setup() && test_variant("dynamic UBO", F_UBO | F_DYN, NULL);
       printf("H5: dynamic UBO: %s\n", ok ? "OK" : "FAILED");

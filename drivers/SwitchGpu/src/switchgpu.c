@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001304u   /* 0.19.4 */
+#define SWGPU_VERSION      0x00001305u   /* 0.19.5 */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u

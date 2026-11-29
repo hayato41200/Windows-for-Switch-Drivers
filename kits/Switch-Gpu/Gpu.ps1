@@ -38,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1404,6 +1404,49 @@ function Send-Logs([string[]]$Files) {
   } catch { Sum ('logs: could not copy to the PC share: ' + $_.Exception.Message) }
 }
 
+function Invoke-D3D {
+  # H6: Direct3D 11 -> DXVK (ARM64 build in vulkan\) -> Vulkan -> Mesa NVK.
+  # d3dh6.exe draws offscreen, checks pixels and writes C:\SwitchWOA-D3D.png.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'd3dh6.exe'
+  if (-not (Test-Path $exe)) { Sum 'D3D: the kit has no vulkan\d3dh6.exe'; return }
+  $log = 'C:\SwitchWOA-D3D.txt'
+  $dxvkLogDir = 'C:\SwitchWOA-DXVK'
+  Remove-Item $log, 'C:\SwitchWOA-D3D.png', 'C:\SwitchWOA-Trace-D3D.txt' -ErrorAction SilentlyContinue
+  if (Test-Path $dxvkLogDir) { Remove-Item (Join-Path $dxvkLogDir '*') -ErrorAction SilentlyContinue } else { New-Item -ItemType Directory -Force $dxvkLogDir | Out-Null }
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-D3D.txt'
+  $env:DXVK_LOG_LEVEL = 'info'
+  $env:DXVK_LOG_PATH = $dxvkLogDir
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe
+  $psi.WorkingDirectory = $vk
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $so = $p.StandardOutput.ReadToEndAsync()
+  $se = $p.StandardError.ReadToEndAsync()
+  $finished = $p.WaitForExit(120000)
+  if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
+  Set-Content -Path $log -Value ($so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+  foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
+  if (-not $finished) { Sum 'H6 RESULT FAIL (timeout)' }
+  elseif (-not ($so.Result -match 'H6 RESULT')) { Sum ('H6 RESULT FAIL: d3dh6.exe exited with 0x{0:X8}' -f $p.ExitCode) }
+  $dxlogs = @(Get-ChildItem $dxvkLogDir -Filter *.log -ErrorAction SilentlyContinue)
+  foreach ($f in $dxlogs) {
+    Sum ('D3D: ' + $f.Name + ' (last lines):')
+    Get-Content $f.FullName -Tail 12 | ForEach-Object { Sum ('  ' + $_) }
+  }
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  if ($q) { Sum ('D3D: driver recoveries {0}, last MMU fault {1} info {2}' -f $q.H2Recoveries, (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultInfo)) }
+  if (Test-Path 'C:\SwitchWOA-D3D.png') { try { Start-Process -FilePath 'C:\SwitchWOA-D3D.png' } catch { } }
+  Send-Logs (@($log, 'C:\SwitchWOA-D3D.png', 'C:\SwitchWOA-Trace-D3D.txt') + @($dxlogs | ForEach-Object { $_.FullName }))
+}
+
 function Invoke-Feat {
   # H5: vkh5.exe draws the H4 triangle with one vkcube feature at a time
   # (0 plain, 1 barrier first, 2 depth D16, 3 uniform buffer, 4 texture,
@@ -1422,8 +1465,12 @@ function Invoke-Feat {
   $env:MESA_SHADER_CACHE_DISABLE = 'true'   # the A/B below changes code generation
   # arg, name, mode: 0 normal, 1 NVK_DEBUG=no_cbuf (descriptors read with global loads everywhere),
   # 2 shader + pushbuffer dump (NAK_DEBUG=print, NVK_DEBUG=push_dump,push_sync)
-  $runs = @(@(0, 'plain triangle', 0), @(3, 'vertex shader reads a UBO', 0), @(9, 'vertex dynamic UBO', 0),
-            @(4, 'texture', 0), @(6, 'compute reads a UBO', 0), @(5, 'all (like vkcube)', 0))
+  # + [3] H3PteAperture (registry, read per GPU VM: 0 like nouveau, 3 sysmem non-coherent like nvgpu)
+  # + [4] 1 = NVK_SWGPU_NO_SET_CBUF (turn the H5 descriptor-set cbuf workaround off)
+  $runs = @(@(0, 'plain triangle', 0), @(2, 'depth D16', 0), @(4, 'texture', 0), @(3, 'vertex shader reads a UBO', 0),
+            @(9, 'vertex dynamic UBO', 0), @(8, 'vertex push constant', 0), @(10, 'vertex buffer device address', 0),
+            @(6, 'compute reads a UBO', 0), @(7, 'compute reads an SSBO', 0), @(5, 'all (like vkcube)', 0))
+  $aperBefore = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H3PteAperture
   $names = @($runs | ForEach-Object { $_[1] })
   $results = @()
   for ($r = 0; $r -lt $runs.Count; $r++) {
@@ -1431,6 +1478,8 @@ function Invoke-Feat {
     Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
     if ($runs[$r][2] -eq 1) { $env:NVK_DEBUG = 'no_cbuf' }
     if ($runs[$r][2] -eq 2) { $env:NVK_DEBUG = 'push_dump,push_sync'; $env:NAK_DEBUG = 'print' }
+    if ($runs[$r].Count -gt 3) { Set-ItemProperty -Path $Key -Name H3PteAperture -Value ([int]$runs[$r][3]) -Type DWord }
+    if ($runs[$r].Count -gt 4 -and $runs[$r][4]) { $env:NVK_SWGPU_NO_SET_CBUF = '1' } else { Remove-Item Env:NVK_SWGPU_NO_SET_CBUF -ErrorAction SilentlyContinue }
     $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
@@ -1458,7 +1507,9 @@ function Invoke-Feat {
     $results += $ok
     Start-Sleep -Seconds 1
   }
-  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_SHADER_CACHE_DISABLE -ErrorAction SilentlyContinue
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_SHADER_CACHE_DISABLE, Env:NVK_SWGPU_NO_SET_CBUF -ErrorAction SilentlyContinue
+  if ($null -eq $aperBefore) { Remove-ItemProperty -Path $Key -Name H3PteAperture -ErrorAction SilentlyContinue }
+  else { Set-ItemProperty -Path $Key -Name H3PteAperture -Value ([int]$aperBefore) -Type DWord }
   Sum ('H5 FEAT RESULT {0} of {1} OK' -f (@($results | Where-Object { $_ }).Count), $names.Count)
   Send-Logs @($log, 'C:\SwitchWOA-Trace-Feat.txt')
 }
@@ -1472,6 +1523,7 @@ switch ($Mode) {
   'Tri' { Invoke-Tri; Show-Device }
   'Cube' { Invoke-Cube; Show-Device }
   'CubeDump' { Invoke-Cube $true; Show-Device }
+  'D3D' { Invoke-D3D; Show-Device }
   'Feat' { Invoke-Feat; Show-Device }
   'H3Leak' { Initialize-H1; [SwGpuH1]::H3Test($true) | ForEach-Object { Write-Output $_ } }
   'FaultWorker' {
