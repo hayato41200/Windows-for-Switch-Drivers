@@ -148,14 +148,32 @@ namespace SwitchCenter
 
             nav.SelectedIndexChanged += (_, _) =>
             {
+                if (nav.IsHandleCreated) nav.Update();     // the tapped button lights up at once
                 PageView shown = pages[nav.SelectedIndex];
-                shown.Visible = true;
-                shown.BringToFront();
-                foreach (PageView p in pages) if (p != shown) p.Visible = false;
-                pageTitle.Text = shown.Title;
-                if (shown == power) LoadPower();
-                else if (shown == drivers) LoadDrivers();
-                else if (shown == logs) LoadReport();
+                // One repaint for the whole switch instead of control by control.
+                SetRedraw(content, false);
+                try
+                {
+                    shown.Visible = true;
+                    shown.BringToFront();
+                    foreach (PageView p in pages) if (p != shown) p.Visible = false;
+                    pageTitle.Text = shown.Title;
+                }
+                finally
+                {
+                    SetRedraw(content, true);
+                    content.Invalidate(true);
+                    if (content.IsHandleCreated) content.Update();     // painted before the slow reads below
+                }
+                // Slow reads (devices, power plan, report) after the page is on screen.
+                if (shown == power || shown == drivers || shown == logs)
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (nav.SelectedIndex < 0 || pages[nav.SelectedIndex] != shown) return;
+                        if (shown == power) LoadPower();
+                        else if (shown == drivers) LoadDrivers();
+                        else LoadReport();
+                    }));
             };
             nav.SelectedIndex = 0;
             Resize += (_, _) => LayoutChrome();
@@ -164,6 +182,9 @@ namespace SwitchCenter
             timer.Tick += (_, _) => RefreshAll();
             brightnessApply.Tick += (_, _) => { brightnessApply.Stop(); ApplyBrightness(); };
             sensorTimer.Tick += (_, _) => RefreshSensors();
+            // The first time the window is shown, make the windows of the other pages while idle,
+            // so that the first switch to each page does not have to.
+            Shown += (_, _) => BeginInvoke(new Action(() => { foreach (PageView p in pages) CreateHandles(p); }));
             VisibleChanged += (_, _) =>
             {
                 auto.Watching = Visible;
@@ -173,6 +194,21 @@ namespace SwitchCenter
             {
                 if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
             };
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        static void SetRedraw(Control c, bool on)
+        {
+            if (c.IsHandleCreated) SendMessage(c.Handle, 0x000B, (IntPtr)(on ? 1 : 0), IntPtr.Zero);     // WM_SETREDRAW
+        }
+
+        static void CreateHandles(Control c)
+        {
+            if (c.IsDisposed) return;
+            if (!c.IsHandleCreated) _ = c.Handle;
+            foreach (Control child in c.Controls) CreateHandles(child);
         }
 
         /// <summary>Portrait: page buttons along the bottom, where a thumb reaches. Landscape: down the left side.</summary>

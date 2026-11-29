@@ -15,6 +15,8 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace SwitchCenter
@@ -167,21 +169,36 @@ namespace SwitchCenter
     {
         static readonly MethodInfo getState = typeof(Control).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
             .FirstOrDefault(m => m.Name == "GetState" && m.GetParameters().Length == 1);
+        static readonly object[] visibleFlag = VisibleFlag();
+        static readonly ConditionalWeakTable<Control, StrongBox<bool>> lastShown = new ConditionalWeakTable<Control, StrongBox<bool>>();
+
+        static object[] VisibleFlag()
+        {
+            if (getState == null) return null;
+            Type t = getState.GetParameters()[0].ParameterType;
+            return new[] { t.IsEnum ? Enum.ToObject(t, 2) : Convert.ChangeType(2, t) };    // States.Visible
+        }
 
         /// <summary>The control's own Visible (Control.Visible is false while a parent is hidden).</summary>
         public static bool Shown(Control c)
         {
-            if (getState != null)
+            if (visibleFlag != null)
             {
-                try
-                {
-                    Type t = getState.GetParameters()[0].ParameterType;
-                    object flag = t.IsEnum ? Enum.ToObject(t, 2) : Convert.ChangeType(2, t);    // States.Visible
-                    return (bool)getState.Invoke(c, new[] { flag });
-                }
+                try { return (bool)getState.Invoke(c, visibleFlag); }
                 catch (Exception) { }
             }
             return c.Visible;
+        }
+
+        /// <summary>True when the control itself was shown or hidden, not only a parent (a page switch
+        /// raises VisibleChanged on every control of the page; those need no new layout).</summary>
+        public static bool OwnVisibilityChanged(Control c)
+        {
+            bool now = Shown(c);
+            StrongBox<bool> last = lastShown.GetValue(c, _ => new StrongBox<bool>(!now));
+            if (last.Value == now) return false;
+            last.Value = now;
+            return true;
         }
 
         public static int HeightFor(Control c, int width)
@@ -201,7 +218,15 @@ namespace SwitchCenter
         /// <summary>Lay out again from this control up to the form (a text or visibility changed).</summary>
         public static void Relayout(Control from)
         {
+            Invalidate(from);
             for (Control p = from; p != null && p is not Form; p = p.Parent) p.PerformLayout();
+        }
+
+        /// <summary>Forget the remembered heights of the columns from this control up.</summary>
+        public static void Invalidate(Control from)
+        {
+            for (Control p = from; p != null && p is not Form; p = p.Parent)
+                if (p is VBox box) box.Forget();
         }
 
         /// <summary>Places the shown children of a column; returns the height used.</summary>
@@ -253,7 +278,21 @@ namespace SwitchCenter
             Margin = new Padding(3);
         }
 
-        public virtual int HeightFor(int width) => UiLayout.Column(this, width, Padding.Top + HeaderHeight, Gap, false, false);
+        // The height for the last width asked, until a child changes: a page switch or a refresh of
+        // another card then measures nothing again.
+        int cachedWidth = -1, cachedHeight;
+
+        internal void Forget() => cachedWidth = -1;
+
+        public virtual int HeightFor(int width)
+        {
+            if (width != cachedWidth)
+            {
+                cachedHeight = UiLayout.Column(this, width, Padding.Top + HeaderHeight, Gap, false, false);
+                cachedWidth = width;
+            }
+            return cachedHeight;
+        }
 
         protected override void OnLayout(LayoutEventArgs e) => UiLayout.Column(this, ClientSize.Width, Padding.Top + HeaderHeight, Gap, FillLast, true);
 
@@ -262,24 +301,31 @@ namespace SwitchCenter
             base.OnControlAdded(e);
             Control c = e.Control;
             if (c is Label l) { l.AutoSize = false; l.MaximumSize = Size.Empty; }
+            UiLayout.OwnVisibilityChanged(c);
             c.TextChanged += ChildChanged;
-            c.VisibleChanged += ChildChanged;
+            c.VisibleChanged += ChildVisibleChanged;
             c.FontChanged += ChildChanged;
             ChildChanged(this, EventArgs.Empty);
+        }
+
+        void ChildVisibleChanged(object sender, EventArgs e)
+        {
+            if (UiLayout.OwnVisibilityChanged((Control)sender)) ChildChanged(sender, e);
         }
 
         protected override void OnControlRemoved(ControlEventArgs e)
         {
             base.OnControlRemoved(e);
             e.Control.TextChanged -= ChildChanged;
-            e.Control.VisibleChanged -= ChildChanged;
+            e.Control.VisibleChanged -= ChildVisibleChanged;
             e.Control.FontChanged -= ChildChanged;
             ChildChanged(this, EventArgs.Empty);
         }
 
-        /// <summary>Coalesced: one layout pass per message loop turn.</summary>
+        /// <summary>Coalesced: one layout pass per message loop turn (the heights are forgotten at once).</summary>
         void ChildChanged(object sender, EventArgs e)
         {
+            UiLayout.Invalidate(this);
             if (!IsHandleCreated) { PerformLayout(); return; }
             if (pending) return;
             pending = true;
@@ -292,6 +338,8 @@ namespace SwitchCenter
     {
         string title;
         public string Title { get => title; set { title = value; Invalidate(); UiLayout.Relayout(this); } }
+
+        protected override void OnPaddingChanged(EventArgs e) { UiLayout.Invalidate(this); base.OnPaddingChanged(e); }
         protected override int HeaderHeight => string.IsNullOrEmpty(title) ? 0 : Theme.CardTitle.Height + Theme.Px(10);
 
         public Card()
@@ -325,6 +373,7 @@ namespace SwitchCenter
             BackColor = Theme.Background;
             Padding = new Padding(Theme.Px(16));
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+            TouchScroll.Install();
         }
 
         protected override void OnLayout(LayoutEventArgs e)
@@ -338,8 +387,129 @@ namespace SwitchCenter
         {
             base.OnControlAdded(e);
             if (e.Control is Label l) { l.AutoSize = false; l.MaximumSize = Size.Empty; }
-            e.Control.VisibleChanged += (_, _) => PerformLayout();
+            UiLayout.OwnVisibilityChanged(e.Control);
+            e.Control.VisibleChanged += (_, _) => { if (UiLayout.OwnVisibilityChanged(e.Control)) PerformLayout(); };
             e.Control.TextChanged += (_, _) => PerformLayout();
+        }
+    }
+
+    /// <summary>
+    /// Drag anywhere on a scrolling page with a finger to scroll it, like a phone (a short flick keeps
+    /// it going a little). Touch arrives as mouse messages marked as touch; a press becomes a drag once
+    /// the finger moves 10 px up or down, and then the control under the finger gets no click.
+    /// Sliders, text boxes, lists and combo boxes keep their own dragging. A mouse is not affected,
+    /// unless SWITCHWOA_DRAG_SCROLL=1 is set (for testing).
+    /// </summary>
+    sealed class TouchScroll : IMessageFilter
+    {
+        const int WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202;
+        static TouchScroll instance;
+        static readonly bool mouseToo = Environment.GetEnvironmentVariable("SWITCHWOA_DRAG_SCROLL") == "1";
+
+        [DllImport("user32.dll")] static extern IntPtr GetMessageExtraInfo();
+        [DllImport("user32.dll")] static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hWnd, ref Point point);
+
+        readonly Timer fling = new Timer { Interval = 15 };
+        ScrollableControl host, flingHost;
+        Point start, last;
+        int startScroll;
+        long lastTime;
+        float velocity;          // px per ms, + when the finger moves down
+        bool dragging;
+
+        public static void Install()
+        {
+            if (instance != null) return;
+            instance = new TouchScroll();
+            Application.AddMessageFilter(instance);
+        }
+
+        TouchScroll() => fling.Tick += (_, _) => Fling();
+
+        /// <summary>MOUSEEVENTF_FROMTOUCH: touch and pen input promoted to mouse messages.</summary>
+        static bool FromTouch() => (GetMessageExtraInfo().ToInt64() & 0xFFFFFF00) == 0xFF515700;
+
+        static Point ScreenPoint(Message m)
+        {
+            long l = m.LParam.ToInt64();
+            var p = new Point((short)(l & 0xFFFF), (short)((l >> 16) & 0xFFFF));
+            ClientToScreen(m.HWnd, ref p);
+            return p;
+        }
+
+        static ScrollableControl HostOf(Control c)
+        {
+            for (; c != null; c = c.Parent)
+            {
+                if (c is Slider || c is TextBoxBase || c is ListView || c is ComboBox) return null;
+                if (c is ScrollableControl s && s.AutoScroll && s.VerticalScroll.Visible) return s;
+            }
+            return null;
+        }
+
+        public bool PreFilterMessage(ref Message m)
+        {
+            switch (m.Msg)
+            {
+                case WM_LBUTTONDOWN:
+                    fling.Stop();
+                    host = null;
+                    dragging = false;
+                    if (!mouseToo && !FromTouch()) return false;
+                    host = HostOf(Control.FromChildHandle(m.HWnd));
+                    if (host == null) return false;
+                    start = last = ScreenPoint(m);
+                    startScroll = -host.AutoScrollPosition.Y;
+                    lastTime = Environment.TickCount64;
+                    velocity = 0;
+                    return false;                       // a tap still reaches the control
+
+                case WM_MOUSEMOVE:
+                    if (host == null) return false;
+                    if ((m.WParam.ToInt64() & 1) == 0) { host = null; return false; }     // MK_LBUTTON: the finger lifted elsewhere
+                    Point p = ScreenPoint(m);
+                    if (!dragging)
+                    {
+                        if (Math.Abs(p.Y - start.Y) < Theme.Px(10)) return false;
+                        dragging = true;
+                        ReleaseCapture();               // the pressed control lets go: no click when the finger lifts
+                    }
+                    long now = Environment.TickCount64;
+                    float v = (p.Y - last.Y) / (float)Math.Max(1, now - lastTime);
+                    velocity = 0.6f * velocity + 0.4f * v;
+                    last = p;
+                    lastTime = now;
+                    ScrollTo(host, startScroll - (p.Y - start.Y));
+                    return true;
+
+                case WM_LBUTTONUP:
+                    if (host == null) return false;
+                    bool swallow = dragging;
+                    if (dragging && Math.Abs(velocity) > 0.3f && Environment.TickCount64 - lastTime < 120)
+                    {
+                        flingHost = host;
+                        fling.Start();
+                    }
+                    host = null;
+                    dragging = false;
+                    return swallow;                     // after a drag the control under the finger gets no click
+            }
+            return false;
+        }
+
+        static void ScrollTo(ScrollableControl h, int y)
+        {
+            int max = Math.Max(0, h.DisplayRectangle.Height - h.ClientSize.Height);
+            int target = Math.Clamp(y, 0, max);
+            if (target != -h.AutoScrollPosition.Y) h.AutoScrollPosition = new Point(0, target);
+        }
+
+        void Fling()
+        {
+            if (flingHost == null || flingHost.IsDisposed || Math.Abs(velocity) < 0.05f) { fling.Stop(); return; }
+            ScrollTo(flingHost, -flingHost.AutoScrollPosition.Y - (int)Math.Round(velocity * fling.Interval));
+            velocity *= 0.92f;
         }
     }
 
@@ -429,6 +599,7 @@ namespace SwitchCenter
         protected override void OnMouseLeave(EventArgs e) { hover = down = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { down = true; Invalidate(); } base.OnMouseDown(e); }
         protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnMouseCaptureChanged(EventArgs e) { if (!Capture && down) { down = false; Invalidate(); } base.OnMouseCaptureChanged(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
 
