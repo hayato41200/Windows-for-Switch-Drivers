@@ -1436,6 +1436,21 @@ function Invoke-D3D {
   foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
   if (-not $finished) { Sum 'H6 RESULT FAIL (timeout)' }
   elseif (-not ($so.Result -match 'H6 RESULT')) { Sum ('H6 RESULT FAIL: d3dh6.exe exited with 0x{0:X8}' -f $p.ExitCode) }
+  # H6 window: d3dh6w.exe turns a triangle in an 800x480 window (DXGI swap
+  # chain -> Vulkan swapchain -> CPU present) for 600 frames.
+  $exeW = Join-Path $vk 'd3dh6w.exe'
+  if (Test-Path $exeW) {
+    $psi.FileName = $exeW
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    $finished = $p.WaitForExit(180000)
+    if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
+    Add-Content -Path $log -Value ("===== d3dh6w`r`n" + $so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+    foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
+    if (-not $finished) { Sum 'H6W RESULT FAIL (timeout)' }
+    elseif (-not ($so.Result -match 'H6W RESULT')) { Sum ('H6W RESULT FAIL: d3dh6w.exe exited with 0x{0:X8}' -f $p.ExitCode) }
+  }
   $dxlogs = @(Get-ChildItem $dxvkLogDir -Filter *.log -ErrorAction SilentlyContinue)
   foreach ($f in $dxlogs) {
     Sum ('D3D: ' + $f.Name + ' (last lines):')

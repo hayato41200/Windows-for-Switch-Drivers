@@ -29,4 +29,5 @@ $LM/bin/aarch64-w64-mingw32-clang -O2 -Wall -Igen -I$VK/install/include -o "$OUT
   $VK/b-loader/loader/libvulkan-1.dll.a -static
 $LM/bin/aarch64-w64-mingw32-clang -O2 -Wall -Wno-unused-function -Igen -I$VK/install/include -o "$OUT/vkh5.exe" vkh5.c   $VK/b-loader/loader/libvulkan-1.dll.a -static
 $LM/bin/aarch64-w64-mingw32-clang -O2 -Wall -o "$OUT/d3dh6.exe" d3dh6.c -ld3d11 -ldxguid -static
-echo "built $OUT/vkh4.exe $OUT/vkh5.exe $OUT/d3dh6.exe"
+$LM/bin/aarch64-w64-mingw32-clang -O2 -Wall -o "$OUT/d3dh6w.exe" d3dh6w.c -ld3d11 -ldxguid -lgdi32 -luser32 -static
+echo "built $OUT/vkh4.exe $OUT/vkh5.exe $OUT/d3dh6.exe $OUT/d3dh6w.exe"
