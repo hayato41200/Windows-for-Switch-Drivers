@@ -6,12 +6,21 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
   - `src/nouveau/vulkan/nvkmd/swgpu/` … NVK のカーネル層の switchgpu 版（新規、MIT）。switchgpu の IOCTL（`drivers/SwitchGpu/src/swgpu-uapi.h` と同じ内容の `swgpu_uapi.h`）を使う。
   - Windows で通すための小さな修正: `mesa_clc` の SPIR-V をバイナリで書く（`"wb"`）、nouveau の winsys（Linux の drm）を Windows では外す、`sys/mman.h` などの Linux ヘッダー、`FALSE` マクロの衝突、ELF の build-id の代わり、DRM modifier のフィールド、`vk_drm_syncobj_copy_payloads`、DLL の書き出し（`.def`）。
   - Windows でのデバイスの見つけ方（`nvk_instance.c` の enumerate）。
+  - Windows のウィンドウ表示（`wsi_common_win32.cpp`）: D3D12 が無いときの CPU 経由の表示（GDI の StretchBlt）で、GPU の描画とコピーが終わるのを待ってから読む（元のコードはソフトウェアのデバイスでしか待たない）。失敗の段階を stderr に出す（`SWGPU_TRACE` があるときは作成のたびにも出す）。
+  - NVK の Windows の WSI: `NVK_USE_WSI_PLATFORM` に Windows を足し、`VK_KHR_win32_surface` を出す。Windows の WSI に無い present id / wait / timing は出さない。
+  - GM20B（switchgpu）向けの回避策（H5 で見つけたもの）:
+    - 描画シェーダーが記述子セットのメモリーをグローバル読み込みすると 0 が返る（compute では起きない。原因は未解決）。UBO の記述子は、記述子セットを定数バッファーとして結び付けて LDC で読む（`nvk_nir_lower_descriptors.c`）。
+    - 3D の初期化で MME shadow RAM を TRACK_WITH_FILTER にし、CB0 はマクロを通さず直接選ぶ（`nvk_cmd_draw.c`）。どちらも原因の切り分け中に入れたもので、効果は確かめていないが、試験に通った形のまま残している。
+    - コピーエンジンでの待ち合わせ（長さ 0 のコピー）の前に、読み書きのアドレスをゼロページに向ける（`nvk_cmd_buffer.c`）。同上。
+  - 調査用: `SWGPU_TRACE=<file>` で nvkmd/swgpu の投入・待ち・同期・メモリー確保・VM_BIND を記録し、例外が起きたらモジュールとオフセットを残す。このとき `vk_error*()` のメッセージも stderr に出す。
+  - `nvkmd_swgpu.c`: 長さ 0 の投入は飛ばす。ドライバーが「使用中」や「掃除の時間切れ」を返したら、VM_BIND と EXEC をやり直す。
 - `buildenv/` … ビルド環境の設定。
   - `env.ps1` … dot-source して使う（PATH、Rust、`PYTHONUTF8=1` など）。
   - `cross-arm64.ini` / `native.ini` … meson のクロス設定（llvm-mingw、aarch64-w64-mingw32、`-mno-ms-bitfields`）。
   - `build-host.sh` … MSYS2 mingw64 でホスト用の `mesa_clc` / `vtn_bindgen2` を作る。
   - `deps/` … `sys/ioccom.h` の互換ヘッダー、bindgen 用の `endian.h`、libelf の `.pc`。
-  - `package.ps1` … 出来上がった `vulkan_nouveau.dll`、Khronos の `vulkan-1.dll`、`vulkaninfo.exe` を `build\Vulkan-arm64` に集める。`drivers\SwitchGpu\build.ps1` は、このフォルダーがあればキットの `vulkan` フォルダーに入れる。
+  - `build-vk.sh` / `build-cube.sh` … Khronos の Vulkan ローダー・vulkaninfo・vkcube を ARM64 向けにビルドする（`toolchain-arm64.cmake`）。
+  - `package.ps1` … 出来上がった `vulkan_nouveau.dll`、Khronos の `vulkan-1.dll`、`vulkaninfo.exe`、`vkcube.exe`、H4 の `vkh4.exe` を `build\Vulkan-arm64` に集める。`drivers\SwitchGpu\build.ps1` は、このフォルダーがあればキットの `vulkan` フォルダーに入れる。
 
 ## ビルドの手順（この PC で確かめた手順）
 

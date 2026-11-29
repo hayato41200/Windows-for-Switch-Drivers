@@ -110,11 +110,11 @@ static BOOLEAN H2InvalidatePdb(PSWGPU_DEVICE Dev, const H2_CHANNEL *C)
     volatile UCHAR *b = Dev->Bar0;
     ULONG writes[2][3], i;
     ULONG pdb = (ULONG)(((((ULONGLONG)C->BlockIova + H2_BLK_PGD) | ACR_GM20B_IOMMU_TAG) >> 12) << 4);
-    for (i = 0; i < 200u && !(Rd(b, 0x100C80u) & 0x00FF0000u); ++i) Us(5u);
-    if (i == 200u || !F2Write(Dev, b, 0x100CB8u, pdb, &writes[0]) ||
+    for (i = 0; i < 4000u && !(Rd(b, 0x100C80u) & 0x00FF0000u); ++i) Us(5u);
+    if (i == 4000u || !F2Write(Dev, b, 0x100CB8u, pdb, &writes[0]) ||
         !F2Write(Dev, b, 0x100CBCu, 0x80000001u, &writes[1])) return FALSE;
-    for (i = 0; i < 200u && !(Rd(b, 0x100C80u) & 0x00008000u); ++i) Us(5u);
-    return i != 200u;
+    for (i = 0; i < 4000u && !(Rd(b, 0x100C80u) & 0x00008000u); ++i) Us(5u);
+    return i != 4000u;
 }
 
 /* H1 FREE with a live channel on the slot: clear the PTEs, flush L2 (the
@@ -427,6 +427,8 @@ out:
 static struct {
     ULONG Count, Refused, LastCulprit, LastMmu, LastEngine, LastInst, LastPbdmaChan;
     ULONG LastReason, LastUs, LastResult, LastRebuilt;
+    ULONG LastFaultLo, LastFaultHi, LastFaultInfo, LastGrIntr, LastGrExc, LastGrTrapAddr, LastGrTrapData,
+          LastPbdmaIntr, LastFifoIntr, LastGpcExc, LastTpcEsr0, LastTpcEsr1;
     ULONGLONG Times[H2_RECOVER_BURST];
     ULONG TimeIdx;
 } g_H2Rec;
@@ -450,7 +452,25 @@ static ULONG H2Culprit(PSWGPU_DEVICE Dev, ULONG Hint)
         eng = Rd(Dev->Bar0, 0x00002640u);
         pbch = Rd(Dev->Bar0, 0x00040120u);
         for (e = 0u; e < 16u && mmu != 0u; ++e)
-            if (mmu & (1u << e)) { inst = Rd(Dev->Bar0, 0x00002800u + e * 16u); break; }
+            if (mmu & (1u << e)) {
+                inst = Rd(Dev->Bar0, 0x00002800u + e * 16u);
+                /* 0.19.2: fifo_intr_mmu_fault_lo/hi/info(e) for the log */
+                g_H2Rec.LastFaultLo = Rd(Dev->Bar0, 0x00002804u + e * 16u);
+                g_H2Rec.LastFaultHi = Rd(Dev->Bar0, 0x00002808u + e * 16u);
+                g_H2Rec.LastFaultInfo = Rd(Dev->Bar0, 0x0000280Cu + e * 16u);
+                break;
+            }
+        /* 0.19.2: GR / PBDMA state for the log (hangs without an MMU fault) */
+        g_H2Rec.LastGrIntr = Rd(Dev->Bar0, 0x00400100u);
+        g_H2Rec.LastGrExc = Rd(Dev->Bar0, 0x00400108u);
+        g_H2Rec.LastGrTrapAddr = Rd(Dev->Bar0, 0x00400704u);
+        g_H2Rec.LastGrTrapData = Rd(Dev->Bar0, 0x00400708u);
+        g_H2Rec.LastPbdmaIntr = Rd(Dev->Bar0, 0x00040108u);
+        g_H2Rec.LastFifoIntr = Rd(Dev->Bar0, FIFO_INTR_0);
+        g_H2Rec.LastGpcExc = Rd(Dev->Bar0, 0x00502C90u);
+        g_H2Rec.LastTpcEsr0 = Rd(Dev->Bar0, 0x00504730u);
+        g_H2Rec.LastTpcEsr1 = Rd(Dev->Bar0, 0x00504F30u);
+        if (mmu == 0u) { g_H2Rec.LastFaultLo = g_H2Rec.LastFaultHi = g_H2Rec.LastFaultInfo = 0u; }
     } else if (Dev->AbortValid) {             /* sampled by F2Abort before its reset */
         mmu = Dev->AbortMmu; eng = Dev->AbortEngine; inst = Dev->AbortInst; pbch = Dev->AbortPbdmaChan;
     }
@@ -575,6 +595,18 @@ static BOOLEAN H2RecoverGpu(PSWGPU_DEVICE Dev, ULONG HintChid, ULONG Reason)
     Trace(L"H2LastRecoverResult", (ULONG)status);
     Trace(L"H2LastRecoverUs", g_H2Rec.LastUs);
     Trace(L"H2LastRebuilt", rebuilt);
+    Trace(L"H2LastFaultLo", g_H2Rec.LastFaultLo);
+    Trace(L"H2LastFaultHi", g_H2Rec.LastFaultHi);
+    Trace(L"H2LastFaultInfo", g_H2Rec.LastFaultInfo);
+    Trace(L"H2LastGrIntr", g_H2Rec.LastGrIntr);
+    Trace(L"H2LastGrException", g_H2Rec.LastGrExc);
+    Trace(L"H2LastGrTrapAddr", g_H2Rec.LastGrTrapAddr);
+    Trace(L"H2LastGrTrapData", g_H2Rec.LastGrTrapData);
+    Trace(L"H2LastPbdmaIntr", g_H2Rec.LastPbdmaIntr);
+    Trace(L"H2LastFifoIntr", g_H2Rec.LastFifoIntr);
+    Trace(L"H2LastGpcException", g_H2Rec.LastGpcExc);
+    Trace(L"H2LastTpc0WarpEsr", g_H2Rec.LastTpcEsr0);
+    Trace(L"H2LastTpc1WarpEsr", g_H2Rec.LastTpcEsr1);
     return NT_SUCCESS(status);
 }
 

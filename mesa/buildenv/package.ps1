@@ -23,6 +23,11 @@ Copy-Item (Join-Path $VkBuild 'b-tools\vulkaninfo\vulkaninfo.exe') $out
 # H4 test program (drivers\SwitchGpu\vktest\build-vktest.sh)
 $vkh4 = Join-Path $Root 'build\vktest\vkh4.exe'
 if (Test-Path $vkh4) { Copy-Item $vkh4 $out }
+$vkh5 = Join-Path $Root 'build\vktest\vkh5.exe'
+if (Test-Path $vkh5) { Copy-Item $vkh5 $out }
+# H5 window test (buildenv\build-cube.sh)
+$cube = Join-Path $VkBuild 'b-cube\cube\vkcube.exe'
+if (Test-Path $cube) { Copy-Item $cube $out }
 # Relative library path: the loader resolves it next to the JSON file.
 $icd = '{ "file_format_version": "1.0.1", "ICD": { "library_path": ".\\vulkan_nouveau.dll", "api_version": "1.4.363", "library_arch": "64" } }'
 Set-Content -Path (Join-Path $out 'nouveau_icd.json') -Value $icd -Encoding ascii
@@ -30,7 +35,7 @@ $lic = @(
   'vulkan_nouveau.dll: Mesa 26.3.1 NVK (MIT) with the switchgpu nvkmd backend, see mesa\patches in Windows-for-Switch-Drivers.',
   'vulkan-1.dll: Khronos Vulkan-Loader vulkan-sdk-1.4.363.0 (Apache-2.0).',
   'vkh4.exe: H4 test program (MIT), drivers\SwitchGpu\vktest.',
-  'vulkaninfo.exe: Khronos Vulkan-Tools vulkan-sdk-1.4.363.0 (Apache-2.0).',
+  'vulkaninfo.exe, vkcube.exe: Khronos Vulkan-Tools vulkan-sdk-1.4.363.0 (Apache-2.0).',
   'Built with llvm-mingw 20261117 and Rust 1.100 (aarch64-pc-windows-gnullvm).'
 )
 Set-Content -Path (Join-Path $out 'NOTICE-vulkan.txt') -Value $lic -Encoding ascii

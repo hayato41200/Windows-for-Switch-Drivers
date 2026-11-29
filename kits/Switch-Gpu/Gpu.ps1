@@ -27,6 +27,7 @@
   -Mode H3     : H3a (0.19.0). The NVK kernel interface: one VM, two contexts,
                  bind/unbind, fences, a recovered fault, cleanup on exit.
   -Mode Vk     : H3b. vulkaninfo through Mesa NVK (kit folder 'vulkan').
+  -Mode Cube   : H5. vkcube in a window (500x500 then 960x540, 300 frames each) through Mesa NVK.
   -Mode Tri    : H4. vkh4.exe: compute shader + triangle through Mesa NVK, PNG to C:\SwitchWOA-Tri.png.
 
   Log: C:\SwitchWOA-Gpu.txt
@@ -37,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1298,6 +1299,170 @@ function Invoke-Tri {
   if (Test-Path $png) { try { Start-Process -FilePath $png } catch { } }
 }
 
+function Invoke-Cube([bool]$Dump = $false) {
+  # H5: vkcube in a window through Mesa NVK. The Windows WSI path without
+  # D3D12 copies each frame with the CPU (StretchBlt). vkcube stops by itself
+  # after $frames frames; the frame rate comes from the wall time.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'vkcube.exe'
+  if (-not (Test-Path $exe)) { Sum 'Cube: the kit has no vulkan\vkcube.exe'; return }
+  $frames = 300
+  $sizes = @(@(500, 500), @(960, 540))
+  if ($Dump) {
+    # Every pushbuffer decoded to stderr, each submit waited for: the faulting one is the last dump.
+    $frames = 3; $sizes = @(,@(500, 500))
+    $env:NVK_DEBUG = 'push_dump,push_sync'
+  } else { Remove-Item Env:NVK_DEBUG -ErrorAction SilentlyContinue }
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:MESA_LOG = 'file'
+  $env:MESA_LOG_FILE = 'C:\SwitchWOA-Mesa.txt'
+  $env:RUST_BACKTRACE = '1'
+  Remove-Item 'C:\SwitchWOA-Mesa.txt', 'C:\SwitchWOA-Cube.txt' -ErrorAction SilentlyContinue
+  foreach ($size in $sizes) {
+    $trace = 'C:\SwitchWOA-Trace-{0}.txt' -f $size[0]
+    Remove-Item $trace -ErrorAction SilentlyContinue
+    $env:SWGPU_TRACE = $trace
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = ('--c {0} --width {1} --height {2}' -f $frames, $size[0], $size[1])
+    $psi.WorkingDirectory = $vk
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    # Stop early when the driver trace stops growing for 20 s (stuck).
+    $finished = $false; $lastLen = -1; $still = 0; $stuck = $false
+    while ($sw.Elapsed.TotalSeconds -lt 300) {
+      if ($p.WaitForExit(2000)) { $finished = $true; break }
+      $len = 0; try { $len = (Get-Item $trace -ErrorAction Stop).Length } catch { }
+      if ($len -eq $lastLen) { $still += 2 } else { $still = 0; $lastLen = $len }
+      if ($still -ge 20) { $stuck = $true; break }
+    }
+    $sw.Stop()
+    if (-not $finished) {
+      if ($stuck) { Sum ('Cube {0}x{1}: no GPU activity for 20 s after {2:N1} s (stuck)' -f $size[0], $size[1], $sw.Elapsed.TotalSeconds) }
+      $p.Kill(); [void]$p.WaitForExit(5000)
+    }
+    $text = $so.Result + "`r`n--- stderr ---`r`n" + $se.Result
+    Add-Content -Path 'C:\SwitchWOA-Cube.txt' -Value ('===== vkcube ' + $psi.Arguments) -Encoding UTF8
+    Add-Content -Path 'C:\SwitchWOA-Cube.txt' -Value $text -Encoding UTF8
+    $tail = @(($so.Result + "`n" + $se.Result) -split "`r?`n" | Where-Object { $_ -ne '' })
+    if ($tail.Count -gt 25) { $tail = $tail[($tail.Count - 25)..($tail.Count - 1)] }
+    $sec = $sw.Elapsed.TotalSeconds
+    if (-not $finished) {
+      $tail | ForEach-Object { Sum ('  ' + $_) }
+      Sum ('Cube {0}x{1}: did not finish {2} frames in 300 s (stopped)' -f $size[0], $size[1], $frames)
+      Sum 'H5 RESULT FAIL (timeout)'
+      break
+    }
+    if ($p.ExitCode -ne 0) {
+      Sum ('Cube {0}x{1}: vkcube exited with 0x{2:X8} after {3:N1} s' -f $size[0], $size[1], $p.ExitCode, $sec)
+      Sum 'Cube: last output lines of vkcube:'
+      $tail | ForEach-Object { Sum ('  ' + $_) }
+      Sum 'H5 RESULT FAIL'
+      break
+    }
+    Sum ('Cube {0}x{1}: {2} frames in {3:N1} s = {4:N1} fps (including start-up)' -f $size[0], $size[1], $frames, $sec, ($frames / $sec))
+    if ($size[0] -eq 960) { Sum 'H5 RESULT PASS (check that the cube turned smoothly and looked right)' }
+  }
+  if (Test-Path 'C:\SwitchWOA-Mesa.txt') { Sum 'Cube: Mesa log:'; Get-Content 'C:\SwitchWOA-Mesa.txt' -TotalCount 40 | ForEach-Object { Sum ('  ' + $_) } }
+  Sum 'Cube: full vkcube output in C:\SwitchWOA-Cube.txt, driver trace in C:\SwitchWOA-Trace-*.txt'
+  # Driver recovery state (fault address, GR/PBDMA status) from the trace values.
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  if ($q) {
+    $lines = @()
+    foreach ($n in ($q.PSObject.Properties | Where-Object { $_.Name -like 'H2Recover*' -or $_.Name -like 'H2Last*' -or $_.Name -like 'H3Last*' } | Sort-Object Name)) {
+      $lines += ('{0} = {1}' -f $n.Name, (Hex $n.Value))
+    }
+    $dv = 'unknown'
+    try { $dv = (Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceID -like 'ACPI\SWOA0F01*' } | Select-Object -First 1).DriverVersion } catch { }
+    $lines = @('switchgpu driver version ' + $dv) + $lines
+    Sum ('Cube: switchgpu driver version ' + $dv)
+    Set-Content -Path 'C:\SwitchWOA-CubeDriver.txt' -Value $lines -Encoding ascii
+    Sum ('Cube: driver recoveries {0}, last reason {1}, culprit chid {2}, MMU fault {3} at {4}:{5} info {6}' -f $q.H2Recoveries, $q.H2LastReason, $q.H2LastCulprit, (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo))
+  }
+  Send-Logs @('C:\SwitchWOA-Cube.txt', 'C:\SwitchWOA-Mesa.txt', 'C:\SwitchWOA-Trace-500.txt', 'C:\SwitchWOA-Trace-960.txt', 'C:\SwitchWOA-CubeDriver.txt')
+}
+
+function Send-Logs([string[]]$Files) {
+  # Copy logs to <share>\logs on the PC (the share GetKit used), if reachable.
+  $saved = Join-Path $Here 'share.txt'
+  if (-not (Test-Path $saved)) { return }
+  $share = (Get-Content $saved -TotalCount 1).Trim()
+  try {
+    $dst = Join-Path $share 'logs'
+    if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force $dst | Out-Null }
+    $n = 0
+    foreach ($f in $Files) { if (Test-Path $f) { Copy-Item $f $dst -Force; $n++ } }
+    Set-Content -Path (Join-Path $dst 'LAST.txt') -Value ('Gpu ' + $Mode + ' ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding ascii
+    Sum ('logs: {0} file(s) copied to {1}' -f $n, $dst)
+  } catch { Sum ('logs: could not copy to the PC share: ' + $_.Exception.Message) }
+}
+
+function Invoke-Feat {
+  # H5: vkh5.exe draws the H4 triangle with one vkcube feature at a time
+  # (0 plain, 1 barrier first, 2 depth D16, 3 uniform buffer, 4 texture,
+  # 5 all). Each variant is its own process; after each one the driver's
+  # recovery counter and fault registers are logged.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'vkh5.exe'
+  if (-not (Test-Path $exe)) { Sum 'Feat: the kit has no vulkan\vkh5.exe'; return }
+  $log = 'C:\SwitchWOA-Feat.txt'
+  Remove-Item $log, 'C:\SwitchWOA-Trace-Feat.txt' -ErrorAction SilentlyContinue
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-Feat.txt'
+  Remove-Item Env:NVK_DEBUG -ErrorAction SilentlyContinue
+  $env:MESA_SHADER_CACHE_DISABLE = 'true'   # the A/B below changes code generation
+  # arg, name, mode: 0 normal, 1 NVK_DEBUG=no_cbuf (descriptors read with global loads everywhere),
+  # 2 shader + pushbuffer dump (NAK_DEBUG=print, NVK_DEBUG=push_dump,push_sync)
+  $runs = @(@(0, 'plain triangle', 0), @(3, 'vertex shader reads a UBO', 0), @(9, 'vertex dynamic UBO', 0),
+            @(4, 'texture', 0), @(6, 'compute reads a UBO', 0), @(5, 'all (like vkcube)', 0))
+  $names = @($runs | ForEach-Object { $_[1] })
+  $results = @()
+  for ($r = 0; $r -lt $runs.Count; $r++) {
+    $i = $runs[$r][0]
+    Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
+    if ($runs[$r][2] -eq 1) { $env:NVK_DEBUG = 'no_cbuf' }
+    if ($runs[$r][2] -eq 2) { $env:NVK_DEBUG = 'push_dump,push_sync'; $env:NAK_DEBUG = 'print' }
+    $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = "$i"
+    $psi.WorkingDirectory = $vk
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit(60000)) { $p.Kill(); [void]$p.WaitForExit(5000) }
+    Add-Content -Path $log -Value ("===== run $r variant $i " + $names[$r]) -Encoding UTF8
+    Add-Content -Path $log -Value ($so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+    $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+    $fault = ''
+    if ($q.H2Recoveries -ne $before) {
+      $fault = (' GPU FAULT: MMU {0} addr {1}:{2} info {3}; GR exc {4} trap {5}; GPC exc {6}' -f (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo), (Hex $q.H2LastGrException), (Hex $q.H2LastGrTrapAddr), (Hex $q.H2LastGpcException))
+      Add-Content -Path $log -Value $fault -Encoding UTF8
+      Start-Sleep -Seconds 13   # the driver allows 5 recoveries per minute
+    }
+    $ok = $so.Result -match 'H5 RESULT PASS'
+    $line = ('Feat {0} {1}: {2}{3}' -f $r, $names[$r], $(if ($ok) { 'OK' } else { 'FAILED' }), $fault)
+    Sum $line
+    $results += $ok
+    Start-Sleep -Seconds 1
+  }
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_SHADER_CACHE_DISABLE -ErrorAction SilentlyContinue
+  Sum ('H5 FEAT RESULT {0} of {1} OK' -f (@($results | Where-Object { $_ }).Count), $names.Count)
+  Send-Logs @($log, 'C:\SwitchWOA-Trace-Feat.txt')
+}
+
 switch ($Mode) {
   'Mem' { Invoke-H1Mem; Show-Device }
   'Chan' { Invoke-H1Mem 'ChanWorker' 'H2'; Show-Device }
@@ -1305,6 +1470,9 @@ switch ($Mode) {
   'H3' { Invoke-H3; Show-Device }
   'Vk' { Invoke-Vk; Show-Device }
   'Tri' { Invoke-Tri; Show-Device }
+  'Cube' { Invoke-Cube; Show-Device }
+  'CubeDump' { Invoke-Cube $true; Show-Device }
+  'Feat' { Invoke-Feat; Show-Device }
   'H3Leak' { Initialize-H1; [SwGpuH1]::H3Test($true) | ForEach-Object { Write-Output $_ } }
   'FaultWorker' {
     Initialize-H1

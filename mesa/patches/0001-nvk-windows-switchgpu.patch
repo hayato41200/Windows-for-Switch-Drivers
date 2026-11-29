@@ -108,6 +108,89 @@ index 029ecbd..9a31b19 100644
    install : true,
  )
  
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index 168e00a..c00164e 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -662,7 +662,19 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+             struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+             __push_immd(p, SUBC_NV90B5, NVA16F_WFI, 0);
+          } else {
+-            struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
++            struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
++            /* switchgpu: the GM20B copy engine reads OFFSET_IN even for a
++             * zero-length launch; a fresh context has 0 there and the
++             * launch faults at VA 0 (seen as an MMU fault from CE0 on the
++             * first barrier of a command buffer). Point both at the zero
++             * page first.
++             */
++            const uint64_t zero_addr = nvk_cmd_buffer_device(cmd)->zero_page->va->addr;
++            P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
++            P_NV90B5_OFFSET_IN_UPPER(p, zero_addr >> 32);
++            P_NV90B5_OFFSET_IN_LOWER(p, zero_addr & 0xffffffff);
++            P_NV90B5_OFFSET_OUT_UPPER(p, zero_addr >> 32);
++            P_NV90B5_OFFSET_OUT_LOWER(p, zero_addr & 0xffffffff);
+             P_MTHD(p, NV90B5, LINE_LENGTH_IN);
+             P_NV90B5_LINE_LENGTH_IN(p, 0);
+             P_NV90B5_LINE_COUNT(p, 0);
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index 3fbd54f..1c820db 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -153,6 +153,15 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+       .engine_id = 0,
+    });
+ 
++   /* switchgpu: NVK relies on the MME shadow RAM tracking methods (the
++    * nouveau kernel's golden context leaves it in TRACK_WITH_FILTER). The
++    * switchgpu golden context (from the ctxsw firmware bundles) does not,
++    * so SET_MME_SHADOW_SCRATCH values (CB0 address, zero page, ...) were
++    * never stored and the MME read 0 back: shaders then read CB0 from VA 0.
++    * Set the mode explicitly before any scratch write.
++    */
++   P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK_WITH_FILTER);
++
+    for (uint32_t mme = 0, mme_pos = 0; mme < NVK_MME_COUNT; mme++) {
+       size_t size;
+       uint32_t *dw = nvk_build_mme(&pdev->info, mme, &size);
+@@ -678,8 +687,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+    P_NV9097_SET_MME_SHADOW_SCRATCH(p, NVK_MME_SCRATCH_ZERO_ADDR_LO, zero_addr);
+ 
+    /* We leave CB0 selected by default */
++#ifdef _WIN32
++   /* switchgpu: select CB0 directly; reading it back from the MME shadow
++    * scratch gives 0 on the switchgpu golden context. */
++   dev->swgpu_cb0_addr = cb0_addr;
++   P_MTHD(p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
++   P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(p, NVK_DRAW_CB0_SIZE);
++   P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(p, cb0_addr >> 32);
++   P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(p, cb0_addr);
++#else
+    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SELECT_CB0));
+    P_INLINE_DATA(p, 0);
++#endif
+ 
+    /* Bind CB0 to all shader groups */
+    for (uint32_t group = 0; group < 5; group++) {
+@@ -4391,9 +4410,18 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+     * descriptor table and not some random UBO.
+     */
+    if (bound_any_cbuf) {
++#ifdef _WIN32
++      const uint64_t cb0_addr = nvk_cmd_buffer_device(cmd)->swgpu_cb0_addr;
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
++      P_MTHD(p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
++      P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(p, NVK_DRAW_CB0_SIZE);
++      P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(p, cb0_addr >> 32);
++      P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(p, cb0_addr);
++#else
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SELECT_CB0));
+       P_INLINE_DATA(p, 0);
++#endif
+    }
+ }
+ 
 diff --git a/src/nouveau/vulkan/nvk_descriptor_table.c b/src/nouveau/vulkan/nvk_descriptor_table.c
 index 4bb5e1d..b05f5d9 100644
 --- a/src/nouveau/vulkan/nvk_descriptor_table.c
@@ -136,6 +219,21 @@ index 40decf9..4403840 100644
  
        result = nvk_upload_queue_init(dev, &dev->upload);
        if (result != VK_SUCCESS)
+diff --git a/src/nouveau/vulkan/nvk_device.h b/src/nouveau/vulkan/nvk_device.h
+index 5359e66..67cdc51 100644
+--- a/src/nouveau/vulkan/nvk_device.h
++++ b/src/nouveau/vulkan/nvk_device.h
+@@ -46,6 +46,10 @@ nvk_slm_area_get_mem_ref(struct nvk_slm_area *area,
+ struct nvk_device {
+    struct vk_device vk;
+ 
++   /* switchgpu: CB0 address, selected directly instead of through the MME
++    * shadow scratch (see nvk_push_draw_state_init). */
++   uint64_t swgpu_cb0_addr;
++
+    struct nvkmd_dev *nvkmd;
+ 
+    struct nvk_upload_queue upload;
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
 index c035c47..0e7aea5 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
@@ -168,10 +266,20 @@ index 7307884..1bc3578 100644
  nvk_format_supports_atomics(const struct nvk_physical_device *pdev,
                              enum pipe_format p_format)
 diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
-index ce217ce..aa4c1c1 100644
+index ce217ce..8d6dc0e 100644
 --- a/src/nouveau/vulkan/nvk_instance.c
 +++ b/src/nouveau/vulkan/nvk_instance.c
-@@ -128,6 +128,23 @@ nvk_init_dri_options(struct nvk_instance *instance)
+@@ -38,6 +38,9 @@ static const struct vk_instance_extension_table instance_extensions = {
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface = true,
+ #endif
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   .KHR_win32_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+    .KHR_xcb_surface = true,
+ #endif
+@@ -128,6 +131,23 @@ nvk_init_dri_options(struct nvk_instance *instance)
        instance->debug_flags |= NVK_DEBUG_ZERO_MEMORY;
  }
  
@@ -195,8 +303,14 @@ index ce217ce..aa4c1c1 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
-@@ -161,10 +178,22 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -159,12 +179,28 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+ 
+    nvk_init_debug_flags(instance);
     nvk_init_experimental_flags(instance);
++#ifdef _WIN32
++   /* switchgpu bring-up: with SWGPU_TRACE set, vk_error*() messages go to stderr. */
++   instance->vk.enable_debug_logging = getenv("SWGPU_TRACE") != NULL;
++#endif
     nvk_init_dri_options(instance);
  
 +#ifdef _WIN32
@@ -218,7 +332,7 @@ index ce217ce..aa4c1c1 100644
     const struct build_id_note *note =
        build_id_find_nhdr_for_addr(nvk_CreateInstance);
     if (!note) {
-@@ -182,6 +211,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -182,6 +218,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
  
     STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
     copy_build_id_to_sha1(instance->driver_build_sha, note);
@@ -226,8 +340,46 @@ index ce217ce..aa4c1c1 100644
  
     *pInstance = nvk_instance_to_handle(instance);
     return VK_SUCCESS;
+diff --git a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+index 00b1f30..4b42282 100644
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -464,8 +464,32 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
+        * probably more overhead than it's worth.
+        */
+       if (ctx->dev_info->cls_eng3d < TURING_A &&
+-          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
++          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC) {
++#ifdef _WIN32
++         /* switchgpu: still bind the descriptor set itself as a cbuf so
++          * the UBO descriptor is read with LDC. On GM20B with switchgpu a
++          * graphics-stage global load of the descriptor set returns 0
++          * (the UBO address then faults at VA 0), while LDC from the set
++          * and global loads of the UBO data work.
++          */
++         if (nir->info.stage != MESA_SHADER_COMPUTE &&
++             nir->info.stage != MESA_SHADER_KERNEL) {
++            const struct nvk_cbuf set_key = {
++               .type = NVK_CBUF_TYPE_DESC_SET,
++               .desc_set = cbufs[i].key.desc_set,
++            };
++            bool have = false;
++            for (uint32_t j = 0; j < ctx->cbuf_map->cbuf_count; j++) {
++               if (ctx->cbuf_map->cbufs[j].type == NVK_CBUF_TYPE_DESC_SET &&
++                   ctx->cbuf_map->cbufs[j].desc_set == set_key.desc_set)
++                  have = true;
++            }
++            if (!have)
++               ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = set_key;
++         }
++#endif
+          continue;
++      }
+ 
+       ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
+    }
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
-index c66a394..0904193 100644
+index c66a394..b46827b 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -31,7 +31,9 @@
@@ -240,6 +392,42 @@ index c66a394..0904193 100644
  
  #include "nv_push.h"
  #include "cl90c0.h"
+@@ -177,7 +179,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .KHR_pipeline_binary = true,
+       .KHR_pipeline_executable_properties = true,
+       .KHR_pipeline_library = true,
+-#ifdef NVK_USE_WSI_PLATFORM
++#if defined(NVK_USE_WSI_PLATFORM) && !defined(_WIN32) /* win32 WSI: no present id/wait/timing */
+       .KHR_present_id = true,
+       .KHR_present_id2 = true,
+       .KHR_present_wait = true,
+@@ -285,7 +287,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .EXT_pipeline_robustness = true,
+       .EXT_physical_device_drm = true,
+       .EXT_post_depth_coverage = info->cls_eng3d >= MAXWELL_B,
+-#ifdef NVK_USE_WSI_PLATFORM
++#if defined(NVK_USE_WSI_PLATFORM) && !defined(_WIN32) /* win32 WSI: no present id/wait/timing */
+       .EXT_present_timing = true,
+ #endif
+       .EXT_primitive_restart_index = true,
+@@ -714,7 +716,7 @@ nvk_get_device_features(const struct nv_device_info *info,
+       /* VK_EXT_image_sliced_view_of_3d */
+       .imageSlicedViewOf3D = true,
+ 
+-#ifdef NVK_USE_WSI_PLATFORM
++#if defined(NVK_USE_WSI_PLATFORM) && !defined(_WIN32) /* win32 WSI: no present id/wait/timing */
+       /* VK_KHR_swapchain_maintenance1 */
+       .swapchainMaintenance1 = true,
+ #endif
+@@ -831,7 +833,7 @@ nvk_get_device_features(const struct nv_device_info *info,
+       /* VK_NV_shader_sm_builtins */
+       .shaderSMBuiltins = true,
+ 
+-#ifdef NVK_USE_WSI_PLATFORM
++#if defined(NVK_USE_WSI_PLATFORM) && !defined(_WIN32) /* win32 WSI: no present id/wait/timing */
+       /* VK_KHR_present_id2 */
+       .presentId2 = true,
+ 
 @@ -1514,6 +1516,8 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
        vk_loge(VK_LOG_OBJS(pdev), "Failed to query available system memory");
        return 0;
@@ -298,6 +486,20 @@ index c66a394..0904193 100644
        .queue_count = 1,
     };
     if (pdev->info.has_transfer_queue) {
+diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
+index 69cbe03..774729d 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -105,7 +105,8 @@ VkExtent2D nvk_max_shading_rate(const struct nvk_physical_device *pdev,
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    defined(VK_USE_PLATFORM_WIN32_KHR)
+ #define NVK_USE_WSI_PLATFORM
+ #endif
+ 
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
 index 3dacb0a..fdecf5a 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.c
@@ -345,10 +547,10 @@ index 06f602f..aebd149 100644
        dev_t primary_dev;
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
 new file mode 100644
-index 0000000..fc732a8
+index 0000000..8984274
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
-@@ -0,0 +1,1145 @@
+@@ -0,0 +1,1305 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -376,6 +578,101 @@ index 0000000..fc732a8
 +
 +static const GUID swgpu_interface_guid =
 +   { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81, 0x5d, 0x78, 0x1e, 0x09, 0x4b, 0x63 } };
++
++/* ---- trace (SWGPU_TRACE=<file>) ------------------------------------------ */
++
++#include <stdarg.h>
++
++static FILE *swgpu_trace_f;
++static int swgpu_trace_state;   /* 0 unknown, 1 on, 2 off */
++static SRWLOCK swgpu_trace_lock = SRWLOCK_INIT;
++
++static void swgpu_trace(const char *fmt, ...);
++
++static void
++swgpu_trace_addr(const char *what, uint64_t addr)
++{
++   HMODULE mod = NULL;
++   char name[MAX_PATH] = "?";
++   if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                          (LPCSTR)(uintptr_t)addr, &mod) && mod) {
++      GetModuleFileNameA(mod, name, sizeof(name));
++      const char *base = strrchr(name, 92);
++      swgpu_trace("  %s 0x%llx = %s+0x%llx", what, (unsigned long long)addr, base ? base + 1 : name,
++                  (unsigned long long)(addr - (uintptr_t)mod));
++   } else {
++      swgpu_trace("  %s 0x%llx", what, (unsigned long long)addr);
++   }
++}
++
++static bool
++swgpu_readable(uint64_t addr)
++{
++   MEMORY_BASIC_INFORMATION mbi;
++   if (addr == 0 || (addr & 7) || !VirtualQuery((LPCVOID)(uintptr_t)addr, &mbi, sizeof(mbi)))
++      return false;
++   return mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
++          addr + 16 <= (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
++}
++
++/* Log crashes (access violation etc.) with module offsets and a frame-pointer walk. */
++static LONG CALLBACK
++swgpu_veh(PEXCEPTION_POINTERS ep)
++{
++   DWORD code = ep->ExceptionRecord->ExceptionCode;
++   if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
++       code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_DATATYPE_MISALIGNMENT &&
++       code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_IN_PAGE_ERROR && code != 0xC0000409u &&
++       code != EXCEPTION_BREAKPOINT)
++      return EXCEPTION_CONTINUE_SEARCH;
++   swgpu_trace("EXCEPTION 0x%08lx", code);
++   if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
++      swgpu_trace("  %s address 0x%llx", ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "write" :
++                  ep->ExceptionRecord->ExceptionInformation[0] == 8 ? "execute" : "read",
++                  (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
++#if defined(_M_ARM64) || defined(__aarch64__)
++   CONTEXT *c = ep->ContextRecord;
++   swgpu_trace_addr("pc", c->Pc);
++   swgpu_trace_addr("lr", c->Lr);
++   swgpu_trace("  x0 %llx x1 %llx x2 %llx x3 %llx sp %llx fp %llx", (unsigned long long)c->X0,
++               (unsigned long long)c->X1, (unsigned long long)c->X2, (unsigned long long)c->X3,
++               (unsigned long long)c->Sp, (unsigned long long)c->Fp);
++   uint64_t fp = c->Fp;
++   for (int i = 0; i < 24 && swgpu_readable(fp); i++) {
++      uint64_t next = ((uint64_t *)(uintptr_t)fp)[0], ret = ((uint64_t *)(uintptr_t)fp)[1];
++      swgpu_trace_addr("frame", ret);
++      if (next <= fp)
++         break;
++      fp = next;
++   }
++#endif
++   return EXCEPTION_CONTINUE_SEARCH;
++}
++
++static void
++swgpu_trace(const char *fmt, ...)
++{
++   if (swgpu_trace_state == 2)
++      return;
++   AcquireSRWLockExclusive(&swgpu_trace_lock);
++   if (swgpu_trace_state == 0) {
++      const char *path = getenv("SWGPU_TRACE");
++      swgpu_trace_f = path && path[0] ? fopen(path, "w") : NULL;
++      swgpu_trace_state = swgpu_trace_f ? 1 : 2;
++      if (swgpu_trace_f)
++         AddVectoredExceptionHandler(1, swgpu_veh);
++   }
++   if (swgpu_trace_f) {
++      va_list va;
++      fprintf(swgpu_trace_f, "%10.3f t%05lu ", os_time_get_nano() / 1e6, GetCurrentThreadId());
++      va_start(va, fmt);
++      vfprintf(swgpu_trace_f, fmt, va);
++      va_end(va);
++      fputc(10, swgpu_trace_f);
++      fflush(swgpu_trace_f);
++   }
++   ReleaseSRWLockExclusive(&swgpu_trace_lock);
++}
 +
 +/* ---- ioctl helpers ------------------------------------------------------ */
 +
@@ -407,8 +704,12 @@ index 0000000..fc732a8
 +      .version = SWGPU_UAPI_VERSION, .ctx = chid, .fence = fence, .timeout_ms = timeout_ms,
 +   };
 +   *done = false;
-+   if (!nvkmd_swgpu_ioctl(h, SWGPU_IOCTL_H3_WAIT, &w, sizeof(w), sizeof(w)))
++   if (!nvkmd_swgpu_ioctl(h, SWGPU_IOCTL_H3_WAIT, &w, sizeof(w), sizeof(w))) {
++      swgpu_trace("WAIT ch%u fence %llu %ums: ioctl failed %lu", chid, (unsigned long long)fence, timeout_ms, GetLastError());
 +      return VK_ERROR_DEVICE_LOST;
++   }
++   if (timeout_ms > 0 || (w.result != 0 && w.result != SWGPU_H3_STATUS_TIMEOUT))
++      swgpu_trace("WAIT ch%u fence %llu %ums -> 0x%08x", chid, (unsigned long long)fence, timeout_ms, w.result);
 +   if (w.result == 0) { *done = true; return VK_SUCCESS; }
 +   return swgpu_status_to_vk(w.result);
 +}
@@ -493,6 +794,7 @@ index 0000000..fc732a8
 +   simple_mtx_lock(&s->mtx);
 +   s->state = SWGPU_SYNC_SIGNALED;
 +   simple_mtx_unlock(&s->mtx);
++   swgpu_trace("SYNC %p cpu-signal", (void *)sync);
 +   return VK_SUCCESS;
 +}
 +
@@ -503,6 +805,7 @@ index 0000000..fc732a8
 +   simple_mtx_lock(&s->mtx);
 +   s->state = SWGPU_SYNC_RESET;
 +   simple_mtx_unlock(&s->mtx);
++   swgpu_trace("SYNC %p reset", (void *)sync);
 +   return VK_SUCCESS;
 +}
 +
@@ -518,6 +821,7 @@ index 0000000..fc732a8
 +   simple_mtx_lock(&d->mtx);
 +   d->state = st; d->h = h; d->chid = chid; d->fence = fence;
 +   simple_mtx_unlock(&d->mtx);
++   swgpu_trace("SYNC %p <- move %p (state %d fence %llu)", (void *)dst, (void *)src, (int)st, (unsigned long long)fence);
 +   return VK_SUCCESS;
 +}
 +
@@ -529,15 +833,29 @@ index 0000000..fc732a8
 +   s->state = SWGPU_SYNC_PENDING;
 +   s->h = h; s->chid = chid; s->fence = fence;
 +   simple_mtx_unlock(&s->mtx);
++   swgpu_trace("SYNC %p pending ch%u fence %llu", (void *)sync, chid, (unsigned long long)fence);
 +}
 +
 +/* Wait until signalled (or, with pending_only, until at least submitted).
 + * A pending fence is always asked once, even with a zero or past timeout,
 + * so polls (vkGetFenceStatus, WAIT_ANY emulation) see completion. */
++static VkResult swgpu_sync_wait_loop(struct swgpu_sync *s, bool pending_only, uint64_t abs_timeout_ns);
++
 +VkResult
 +nvkmd_swgpu_sync_wait_one(struct vk_sync *sync, bool pending_only, uint64_t abs_timeout_ns)
 +{
 +   struct swgpu_sync *s = to_swgpu_sync(sync);
++   uint64_t t0 = os_time_get_nano();
++   swgpu_trace("SYNC %p wait begin (state %d, pending_only %d, timeout %lld ms)", (void *)sync, (int)s->state,
++               (int)pending_only, abs_timeout_ns == UINT64_MAX ? -1ll : (long long)((int64_t)(abs_timeout_ns - t0) / 1000000));
++   VkResult res = swgpu_sync_wait_loop(s, pending_only, abs_timeout_ns);
++   swgpu_trace("SYNC %p wait end %d after %.3f ms", (void *)sync, (int)res, (os_time_get_nano() - t0) / 1e6);
++   return res;
++}
++
++static VkResult
++swgpu_sync_wait_loop(struct swgpu_sync *s, bool pending_only, uint64_t abs_timeout_ns)
++{
 +   for (;;) {
 +      simple_mtx_lock(&s->mtx);
 +      enum swgpu_sync_state st = s->state;
@@ -679,6 +997,8 @@ index 0000000..fc732a8
 +nvkmd_swgpu_tl_wait_one(struct vk_sync *sync, uint64_t value, bool pending_only, uint64_t abs_timeout_ns)
 +{
 +   struct swgpu_tl *t = to_swgpu_tl(sync);
++   swgpu_trace("TL %p wait value %llu (now %llu, pending_only %d)", (void *)sync, (unsigned long long)value,
++               (unsigned long long)t->value, (int)pending_only);
 +   for (;;) {
 +      struct swgpu_tl_point p;
 +      bool have;
@@ -806,6 +1126,7 @@ index 0000000..fc732a8
 +                            struct nvkmd_pdev **pdev_out)
 +{
 +   wchar_t path[512];
++   swgpu_trace("pdev: probing switchgpu (pid %lu)", GetCurrentProcessId());
 +   if (!swgpu_find_interface(path, ARRAY_SIZE(path)))
 +      return VK_ERROR_INCOMPATIBLE_DRIVER;
 +
@@ -994,9 +1315,25 @@ index 0000000..fc732a8
 +      .op = op, .mem_handle = mem_handle, .va = va, .size = size,
 +      .mem_offset = mem_offset, .pte_kind = kind,
 +   };
-+   bool ok = nvkmd_swgpu_ioctl(dev->h, SWGPU_IOCTL_H3_VM_BIND, b, sizeof(*b), sizeof(*b));
++   bool ok = false;
++   DWORD err = 0;
++   /* The PTEs are written even when the TLB flush times out; the driver
++    * keeps the flush pending and retries it on the next bind. */
++   for (int tries = 0; tries < 20; tries++) {
++      b->done = 0;
++      b->result = 0;
++      ok = nvkmd_swgpu_ioctl(dev->h, SWGPU_IOCTL_H3_VM_BIND, b, sizeof(*b), sizeof(*b));
++      err = ok ? 0 : GetLastError();
++      if (ok || (err != ERROR_IO_DEVICE && err != ERROR_BUSY))
++         break;
++      swgpu_trace("VM_BIND va 0x%llx: error %lu, retry %d", (unsigned long long)va, err, tries + 1);
++      Sleep(1);
++   }
 +   uint32_t result = ok ? b->result : 0xFFFFFFFFu;
 +   free(b);
++   if (result != 0 || op != SWGPU_H3_BIND_MAP)
++      swgpu_trace("VM_BIND op %u mem %u va 0x%llx size 0x%llx off 0x%llx kind %u -> 0x%08x (err %lu)", op, mem_handle,
++                  (unsigned long long)va, (unsigned long long)size, (unsigned long long)mem_offset, kind, result, err);
 +   if (result != 0)
 +      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "switchgpu VM_BIND failed (0x%08x)", result);
 +   return VK_SUCCESS;
@@ -1043,6 +1380,8 @@ index 0000000..fc732a8
 +   }
 +   simple_mtx_unlock(&dev->heap_mutex);
 +   if (addr == 0) {
++      swgpu_trace("VA alloc FAILED flags 0x%x size 0x%llx align 0x%llx", flags, (unsigned long long)size_B,
++                  (unsigned long long)align_B);
 +      FREE(va);
 +      return vk_errorf(log_obj, (flags & NVKMD_VA_ALLOC_FIXED) ?
 +                       VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -1176,7 +1515,10 @@ index 0000000..fc732a8
 +   size_B = align64(size_B, align_B);
 +
 +   struct swgpu_h3_mem_alloc a = { .version = SWGPU_UAPI_VERSION, .size = size_B };
-+   if (!nvkmd_swgpu_ioctl(dev->h, SWGPU_IOCTL_H3_MEM_ALLOC, &a, sizeof(a), sizeof(a)) || a.handle == 0)
++   bool alloc_ok = nvkmd_swgpu_ioctl(dev->h, SWGPU_IOCTL_H3_MEM_ALLOC, &a, sizeof(a), sizeof(a));
++   swgpu_trace("MEM_ALLOC 0x%llx kind %u -> %s handle %u (err %lu)", (unsigned long long)size_B, pte_kind,
++               alloc_ok ? "ok" : "FAILED", a.handle, alloc_ok ? 0ul : GetLastError());
++   if (!alloc_ok || a.handle == 0)
 +      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "switchgpu MEM_ALLOC failed");
 +
 +   struct nvkmd_swgpu_mem *mem = CALLOC_STRUCT(nvkmd_swgpu_mem);
@@ -1232,6 +1574,18 @@ index 0000000..fc732a8
 +      ctx->req.version = SWGPU_UAPI_VERSION;
 +      ctx->req.ctx = ctx->chid;
 +      if (!nvkmd_swgpu_ioctl(ctx->h, SWGPU_IOCTL_H3_EXEC, &ctx->req, sizeof(ctx->req), sizeof(ctx->req))) {
++         DWORD xerr = GetLastError();
++         if ((xerr == ERROR_IO_DEVICE || xerr == ERROR_BUSY) && tries < 20) {
++            /* L2 flush before the kick timed out; nothing was submitted. */
++            swgpu_trace("EXEC ch%u: error %lu, retry %d", ctx->chid, xerr, tries + 1);
++            Sleep(1);
++            continue;
++         }
++         swgpu_trace("EXEC ch%u n%u FAILED: error %lu result 0x%08x", ctx->chid, ctx->req.count, GetLastError(),
++                     ctx->req.result);
++         for (uint32_t k = 0; k < ctx->req.count; k++)
++            swgpu_trace("  entry %u va 0x%llx dw %u flags %u", k, (unsigned long long)ctx->req.entries[k].va,
++                        ctx->req.entries[k].size_dw, ctx->req.entries[k].flags);
 +         ctx->req.count = 0;
 +         return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST, "switchgpu EXEC failed (%lu)", GetLastError());
 +      }
@@ -1247,6 +1601,7 @@ index 0000000..fc732a8
 +      }
 +      if (ctx->req.result != 0) {
 +         uint32_t res = ctx->req.result;
++         swgpu_trace("EXEC ch%u n%u result 0x%08x", ctx->chid, ctx->req.count, res);
 +         ctx->req.count = 0;
 +         return vk_errorf(log_obj, res == 0x80000011u ? VK_ERROR_DEVICE_LOST : swgpu_status_to_vk(res),
 +                          "switchgpu EXEC result 0x%08x", res);
@@ -1254,6 +1609,7 @@ index 0000000..fc732a8
 +      break;
 +   }
 +   ctx->last_fence = ctx->req.fence;
++   swgpu_trace("EXEC ch%u n%u -> fence %llu", ctx->chid, ctx->req.count, (unsigned long long)ctx->req.fence);
 +   if (fence_out != NULL)
 +      *fence_out = ctx->req.fence;
 +   ctx->req.count = 0;
@@ -1284,6 +1640,9 @@ index 0000000..fc732a8
 +   for (uint32_t i = 0; i < wait_count; i++) {
 +      struct vk_sync *sync = waits[i].sync;
 +      VkResult r;
++      swgpu_trace("CTXWAIT ch%u on %p (%s) value %llu", chid, (void *)sync,
++                  nvkmd_swgpu_is_timeline(sync) ? "tl" : nvkmd_swgpu_is_sync(sync) ? "bin" : "other",
++                  (unsigned long long)waits[i].wait_value);
 +      if (nvkmd_swgpu_is_timeline(sync)) {
 +         if (nvkmd_swgpu_tl_satisfied_on(sync, waits[i].wait_value, h, chid))
 +            continue;
@@ -1335,6 +1694,8 @@ index 0000000..fc732a8
 +      assert(group <= SWGPU_H3_MAX_EXECS);
 +      for (uint32_t j = 0; j < group; j++, i++) {
 +         assert((execs[i].addr % 4) == 0 && (execs[i].size_B % 4) == 0);
++         if (execs[i].size_B == 0)
++            continue;   /* the driver rejects empty GPFIFO entries */
 +         ctx->req.entries[ctx->req.count++] = (struct swgpu_h3_exec_entry) {
 +            .va = execs[i].addr,
 +            .size_dw = execs[i].size_B / 4,
@@ -1355,6 +1716,7 @@ index 0000000..fc732a8
 +   VkResult r = swgpu_exec_ctx_flush_get_fence(ctx, log_obj, true, &fence);
 +   if (r != VK_SUCCESS)
 +      return r;
++   swgpu_trace("SIGNALS ch%u fence %llu count %u", ctx->chid, (unsigned long long)fence, signal_count);
 +   for (uint32_t i = 0; i < signal_count; i++) {
 +      if (nvkmd_swgpu_is_timeline(signals[i].sync))
 +         nvkmd_swgpu_tl_add_point(signals[i].sync, signals[i].signal_value, ctx->h, ctx->chid, fence);
@@ -1800,3 +2162,131 @@ index 4518281..5417902 100644
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index f40f078..63ffefc 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -562,15 +562,19 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+          };
+          result = wsi->CreateCommandPool(_device, &cmd_pool_info, &chain->alloc,
+                                        &chain->cmd_pools[i]);
+-         if (result != VK_SUCCESS)
++         if (result != VK_SUCCESS) {
++            fprintf(stderr, "wsi: CreateCommandPool failed: %d\n", result);
+             goto fail;
++         }
+       }
+    }
+ 
+    result = configure_image(chain, pCreateInfo, image_params,
+                             &chain->image_info);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "wsi: configure_image failed: %d\n", result);
+       goto fail;
++   }
+ 
+ #ifdef HAVE_LIBDRM
+    result = wsi_drm_init_swapchain_implicit_sync(chain);
+@@ -892,17 +896,25 @@ wsi_create_image(const struct wsi_swapchain *chain,
+ 
+    result = wsi->CreateImage(chain->device, &info->create,
+                              &chain->alloc, &image->image);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "wsi: CreateImage %ux%u fmt %d tiling %d usage 0x%x failed: %d\n",
++              info->create.extent.width, info->create.extent.height, info->create.format,
++              info->create.tiling, info->create.usage, result);
+       goto fail;
++   }
+ 
+    result = info->create_mem(chain, info, image);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "wsi: create_mem failed: %d\n", result);
+       goto fail;
++   }
+ 
+    result = wsi->BindImageMemory(chain->device, image->image,
+                                  image->memory, 0);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "wsi: BindImageMemory failed: %d\n", result);
+       goto fail;
++   }
+ 
+    if (info->finish_create) {
+       result = info->finish_create(chain, info, image);
+@@ -3584,13 +3596,17 @@ wsi_create_cpu_buffer_image_mem(const struct wsi_swapchain *chain,
+    VkResult result;
+ 
+    result = wsi_create_buffer_blit_context(chain, info, image, 0);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "wsi: buffer blit context failed: %d (linear_size %u)\n", result, (unsigned)info->linear_size);
+       return result;
++   }
+ 
+    result = chain->wsi->MapMemory(chain->device, image->blit.memory,
+                                   0, VK_WHOLE_SIZE, 0, &image->cpu_map);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "wsi: MapMemory of the blit buffer failed: %d\n", result);
+       return result;
++   }
+ 
+    return VK_SUCCESS;
+ }
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 0622857..754a1fc 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -838,6 +838,20 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
++   /* CPU present on a hardware device (no DXGI/D3D12 queue, e.g. NVK on
++    * switchgpu): the GPU render and the blit into cpu_map must be finished
++    * before we read it. wsi_common only waits for software devices.
++    */
++   if (!chain->wsi->wsi->sw) {
++      VkResult wr = chain->wsi->wsi->WaitForFences(chain->base.device, 1,
++                                                    &chain->base.fences[image_index],
++                                                    true, UINT64_MAX);
++      if (wr != VK_SUCCESS) {
++         wsi_win32_set_image_idle(chain, image);
++         return wr;
++      }
++   }
++
+    char *ptr = (char *)image->base.cpu_map;
+    char *dptr = (char *)image->sw.ppvBits;
+ 
+@@ -983,10 +997,15 @@ wsi_win32_surface_create_swapchain(
+    struct wsi_base_image_params *image_params = supports_dxgi ?
+       &dxgi_image_params.base : &cpu_image_params.base;
+ 
++   if (getenv("SWGPU_TRACE"))   /* switchgpu bring-up log */
++      fprintf(stderr, "wsi: win32 swapchain %ux%u, %u images, %s path\n",
++              create_info->imageExtent.width, create_info->imageExtent.height, num_images,
++              supports_dxgi ? "DXGI" : "CPU");
+    VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
+                                         create_info, image_params,
+                                         allocator);
+    if (result != VK_SUCCESS) {
++      fprintf(stderr, "wsi: wsi_swapchain_init failed: %d\n", result);
+       u_cnd_monotonic_destroy(&chain->acquire_cond);
+       mtx_destroy(&chain->acquire_mutex);
+       vk_free(allocator, chain);
+@@ -1016,8 +1035,10 @@ wsi_win32_surface_create_swapchain(
+       result = wsi_win32_image_init(device, chain,
+                                     create_info, allocator,
+                                     &chain->images[image]);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         fprintf(stderr, "wsi: image %u init failed: %d\n", image, result);
+          goto fail;
++      }
+ 
+       chain->base.image_count++;
+    }

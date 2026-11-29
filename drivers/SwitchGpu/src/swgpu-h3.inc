@@ -331,11 +331,11 @@ static BOOLEAN H3FlushVm(PSWGPU_DEVICE Dev, H3_VM *Vm)
     H3PublishOuter(Dev);
     Vm->FlushPending = TRUE;
     if (!F2L2(Dev, writes, &polls)) return FALSE;
-    for (i = 0; i < 200u && !(Rd(b, 0x100C80u) & 0x00FF0000u); ++i) Us(5u);
-    if (i == 200u || !F2Write(Dev, b, 0x100CB8u, pdb, &writes[0]) ||
+    for (i = 0; i < 4000u && !(Rd(b, 0x100C80u) & 0x00FF0000u); ++i) Us(5u);
+    if (i == 4000u || !F2Write(Dev, b, 0x100CB8u, pdb, &writes[0]) ||
         !F2Write(Dev, b, 0x100CBCu, 0x80000001u, &writes[1])) return FALSE;
-    for (i = 0; i < 200u && !(Rd(b, 0x100C80u) & 0x00008000u); ++i) Us(5u);
-    if (i == 200u) return FALSE;
+    for (i = 0; i < 4000u && !(Rd(b, 0x100C80u) & 0x00008000u); ++i) Us(5u);
+    if (i == 4000u) return FALSE;
     Vm->FlushPending = FALSE;
     return TRUE;
 }

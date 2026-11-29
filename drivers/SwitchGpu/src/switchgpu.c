@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001301u   /* 0.19.1 */
+#define SWGPU_VERSION      0x00001304u   /* 0.19.4 */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u
@@ -8510,8 +8510,21 @@ VOID SwGpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 {
     PSWGPU_DEVICE dev = SwGpuGetDevice(WdfIoQueueGetDevice(Queue));
     if (InterlockedCompareExchange(&dev->BlitGate, 1, 0) != 0) {
-        WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
-        return;
+        /* 0.19.3: H3 (NVK) requests wait for a display present or a G1 tick
+         * to finish instead of failing; NVK cannot recover from a refused
+         * VM_BIND. Up to 2 s; the queue runs at PASSIVE_LEVEL. */
+        BOOLEAN h3 = IoControlCode == SWGPU_IOCTL_H3_VM_BIND || IoControlCode == SWGPU_IOCTL_H3_CTX_CREATE ||
+                     IoControlCode == SWGPU_IOCTL_H3_CTX_DESTROY || IoControlCode == SWGPU_IOCTL_H3_EXEC;
+        ULONG i;
+        BOOLEAN got = FALSE;
+        for (i = 0u; h3 && i < 2200u && !got; ++i) {
+            if (i < 200u) Us(10u); else Ms(1u);
+            got = InterlockedCompareExchange(&dev->BlitGate, 1, 0) == 0;
+        }
+        if (!got) {
+            WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+            return;
+        }
     }
     SwGpuDispatchIoctl(Queue, Request, OutputBufferLength, InputBufferLength, IoControlCode);
     InterlockedExchange(&dev->BlitGate, 0);
