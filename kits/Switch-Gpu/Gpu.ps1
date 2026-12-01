@@ -38,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1404,6 +1404,112 @@ function Send-Logs([string[]]$Files) {
   } catch { Sum ('logs: could not copy to the PC share: ' + $_.Exception.Message) }
 }
 
+$VkIcdDir = Join-Path $env:ProgramFiles 'SwitchWOA\Vulkan'
+$VkIcdKey = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+
+function Invoke-VkInstall {
+  # W0: register Mesa NVK as the system Vulkan driver (ICD) so apps use the
+  # GM20B without the kit. Files go to Program Files; the Khronos loader is
+  # put into System32 only when Windows has none (a marker file records that).
+  $src = Join-Path $Here 'vulkan'
+  foreach ($f in @('vulkan_nouveau.dll', 'nouveau_icd.json', 'NOTICE-vulkan.txt')) {
+    if (-not (Test-Path (Join-Path $src $f))) { Sum ('VkInstall: the kit has no vulkan\' + $f); return }
+  }
+  New-Item -ItemType Directory -Force $VkIcdDir | Out-Null
+  foreach ($f in @('vulkan_nouveau.dll', 'nouveau_icd.json', 'NOTICE-vulkan.txt')) {
+    try { Copy-Item (Join-Path $src $f) $VkIcdDir -Force -ErrorAction Stop }
+    catch { Sum ('VkInstall: could not copy ' + $f + ' (close Vulkan apps and try again): ' + $_.Exception.Message); return }
+  }
+  $json = Join-Path $VkIcdDir 'nouveau_icd.json'
+  if (-not (Test-Path $VkIcdKey)) { New-Item -Path $VkIcdKey -Force | Out-Null }
+  New-ItemProperty -Path $VkIcdKey -Name $json -Value 0 -PropertyType DWord -Force | Out-Null
+  Sum ('VkInstall: ICD registered: ' + $json)
+  $sysLoader = Join-Path $env:windir 'System32\vulkan-1.dll'
+  $marker = Join-Path $VkIcdDir 'installed-system-loader.txt'
+  if (-not (Test-Path $sysLoader)) {
+    Copy-Item (Join-Path $src 'system\vulkan-1.dll') $sysLoader
+    Set-Content -Path $marker -Value 'SwitchWOA put vulkan-1.dll into System32; VkRemove deletes it.' -Encoding ascii
+    Sum ('VkInstall: Windows had no Vulkan loader; installed the Khronos loader to ' + $sysLoader)
+  } elseif (Test-Path $marker) {
+    try { Copy-Item (Join-Path $src 'system\vulkan-1.dll') $sysLoader -Force -ErrorAction Stop; Sum 'VkInstall: updated the Khronos loader in System32 (installed by SwitchWOA)' }
+    catch { Sum 'VkInstall: the System32 loader is in use; kept the old one' }
+  } else {
+    Sum ('VkInstall: Windows already has ' + $sysLoader + ' (kept)')
+  }
+  Sum 'VkInstall: done. VkRemove.cmd undoes it.'
+  Send-Logs @($Log)
+}
+
+function Invoke-VkRemove {
+  if (Test-Path $VkIcdKey) {
+    $json = Join-Path $VkIcdDir 'nouveau_icd.json'
+    Remove-ItemProperty -Path $VkIcdKey -Name $json -ErrorAction SilentlyContinue
+  }
+  $marker = Join-Path $VkIcdDir 'installed-system-loader.txt'
+  if (Test-Path $marker) {
+    try { Remove-Item (Join-Path $env:windir 'System32\vulkan-1.dll') -Force -ErrorAction Stop; Sum 'VkRemove: removed the Khronos loader from System32' }
+    catch { Sum 'VkRemove: the System32 loader is in use; remove it after a restart' }
+  }
+  try { Remove-Item $VkIcdDir -Recurse -Force -ErrorAction Stop } catch { Sum ('VkRemove: could not remove ' + $VkIcdDir + ' (in use?)') }
+  Sum 'VkRemove: done.'
+}
+
+function Invoke-VkMulti {
+  # W0 test: without the kit's VK_DRIVER_FILES, vulkaninfo must find NVK through
+  # the registry, and vkcube (Vulkan) and d3dh6w (D3D11 via DXVK) must run at the
+  # same time on separate GPU contexts.
+  $vk = Join-Path $Here 'vulkan'
+  Remove-Item Env:VK_DRIVER_FILES, Env:VK_ICD_FILENAMES, Env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER, Env:NVK_DEBUG -ErrorAction SilentlyContinue
+  $env:VK_LOADER_DEBUG = 'error'
+  $q = Get-ItemProperty $VkIcdKey -ErrorAction SilentlyContinue
+  $reg = $q -and ($q.PSObject.Properties.Name -contains (Join-Path $VkIcdDir 'nouveau_icd.json'))
+  Sum ('VkMulti: ICD registered: ' + $reg)
+  if (-not $reg) { Sum 'VkMulti: run VkInstall.cmd first'; Sum 'W0 RESULT FAIL'; return }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = Join-Path $vk 'vulkaninfo.exe'
+  $psi.Arguments = ''   # the full report (Vk.cmd uses it too); --summary printed nothing here
+  $psi.WorkingDirectory = $vk
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+  if (-not $p.WaitForExit(60000)) { $p.Kill() }
+  $info = $so.Result + $se.Result
+  Set-Content -Path 'C:\SwitchWOA-Vulkaninfo-System.txt' -Value $info -Encoding UTF8
+  $found = $info -match 'GM20B'
+  Sum ('VkMulti: vulkaninfo exit 0x{0:X8}, {1} characters of output' -f $p.ExitCode, $info.Length)
+  ($info -split "`r?`n") | Where-Object { $_ -match 'deviceName|driverName|ERROR' } | ForEach-Object { Sum ('  vulkaninfo: ' + $_.Trim()) }
+  Sum ('VkMulti: vulkaninfo without the kit lists the GM20B: ' + $found)
+  $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+  $procs = @()
+  foreach ($a in @(@('vkcube.exe', '--c 900 --width 500 --height 400'), @('d3dh6w.exe', ''))) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $vk $a[0]
+    $psi.Arguments = $a[1]
+    $psi.WorkingDirectory = $vk
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $procs += ,@($a[0], $p, $p.StandardOutput.ReadToEndAsync(), $p.StandardError.ReadToEndAsync())
+  }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $ok = $true
+  foreach ($e in $procs) {
+    $left = [Math]::Max(1000, 240000 - [int]$sw.ElapsedMilliseconds)
+    if (-not $e[1].WaitForExit($left)) { $e[1].Kill(); Sum ('VkMulti: ' + $e[0] + ' did not finish (stopped)'); $ok = $false; continue }
+    $out = ($e[2].Result + $e[3].Result) -split "`r?`n" | Where-Object { $_ -match 'H6W|fps|RESULT|ERROR|error' }
+    $out | ForEach-Object { Sum ('  ' + $e[0] + ': ' + $_) }
+    Sum ('VkMulti: {0} exit 0x{1:X8} after {2:N1} s' -f $e[0], $e[1].ExitCode, $sw.Elapsed.TotalSeconds)
+    if ($e[1].ExitCode -ne 0) { $ok = $false }
+  }
+  $after = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+  if ($after -ne $before) { Sum ('VkMulti: GPU recoveries during the test: {0} -> {1}' -f $before, $after); $ok = $false }
+  Sum ('W0 RESULT ' + $(if ($ok -and $found) { 'PASS (both apps ran at the same time through the registered ICD)' } else { 'FAIL' }))
+  Send-Logs @($Log, 'C:\SwitchWOA-Vulkaninfo-System.txt')
+}
+
 function Invoke-D3D {
   # H6: Direct3D 11 -> DXVK (ARM64 build in vulkan\) -> Vulkan -> Mesa NVK.
   # d3dh6.exe draws offscreen, checks pixels and writes C:\SwitchWOA-D3D.png.
@@ -1539,6 +1645,9 @@ switch ($Mode) {
   'Cube' { Invoke-Cube; Show-Device }
   'CubeDump' { Invoke-Cube $true; Show-Device }
   'D3D' { Invoke-D3D; Show-Device }
+  'VkInstall' { Invoke-VkInstall }
+  'VkRemove' { Invoke-VkRemove }
+  'VkMulti' { Invoke-VkMulti; Show-Device }
   'Feat' { Invoke-Feat; Show-Device }
   'H3Leak' { Initialize-H1; [SwGpuH1]::H3Test($true) | ForEach-Object { Write-Output $_ } }
   'FaultWorker' {

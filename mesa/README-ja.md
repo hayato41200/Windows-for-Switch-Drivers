@@ -9,6 +9,7 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
   - Windows のウィンドウ表示（`wsi_common_win32.cpp`）: D3D12 が無いときの CPU 経由の表示（GDI の StretchBlt）で、GPU の描画とコピーが終わるのを待ってから読む（元のコードはソフトウェアのデバイスでしか待たない）。失敗の段階を stderr に出す（`SWGPU_TRACE` があるときは作成のたびにも出す）。
   - NVK の Windows の WSI: `NVK_USE_WSI_PLATFORM` に Windows を足し、`VK_KHR_win32_surface` を出す。Windows の WSI に無い present id / wait / timing は出さない。
   - `wsi_device_options.win32_no_dxgi`（NVK が有効にする）: WSI の初期化で DXGI.DLL と DirectComposition を読み込まない。DXVK の下では DXGI.DLL が DXVK 自身の dxgi.dll なので、読み込むと Vulkan の初期化が入れ子になって止まる（H6 で見つけた）。
+  - Windows では `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER` を求めない（このビルドは Switch の GM20B 専用。試験用の実装である旨の警告は出す）。
   - 調査用の切り替え `NVK_SWGPU_NO_SET_CBUF=1`: H5 の UBO の回避策を切る（初期値は回避策あり）。
   - GM20B（switchgpu）向けの回避策（H5 で見つけたもの）:
     - 描画シェーダーが記述子セットのメモリーをグローバル読み込みすると 0 が返る（compute では起きない。原因は未解決）。UBO の記述子は、記述子セットを定数バッファーとして結び付けて LDC で読む（`nvk_nir_lower_descriptors.c`）。
@@ -21,6 +22,7 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
   - `cross-arm64.ini` / `native.ini` … meson のクロス設定（llvm-mingw、aarch64-w64-mingw32、`-mno-ms-bitfields`）。
   - `build-host.sh` … MSYS2 mingw64 でホスト用の `mesa_clc` / `vtn_bindgen2` を作る。
   - `deps/` … `sys/ioccom.h` の互換ヘッダー、bindgen 用の `endian.h`、libelf の `.pc`。
+  - `build-vk.sh` は、キット用のローダー（管理者でも `VK_DRIVER_FILES` が効く版）と、`System32` に入れる標準のローダー（`b-loader-sys`）の 2 つを作る。
   - `build-vk.sh` / `build-cube.sh` … Khronos の Vulkan ローダー・vulkaninfo・vkcube を ARM64 向けにビルドする（`toolchain-arm64.cmake`）。
   - `package.ps1` … 出来上がった `vulkan_nouveau.dll`、Khronos の `vulkan-1.dll`、`vulkaninfo.exe`、`vkcube.exe`、H4 の `vkh4.exe` を `build\Vulkan-arm64` に集める。`drivers\SwitchGpu\build.ps1` は、このフォルダーがあればキットの `vulkan` フォルダーに入れる。
 

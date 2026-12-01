@@ -29,8 +29,8 @@
 #define H3_OUTER_COUNT    ((H3_IOVA_END - H3_IOVA_BASE) >> 22)
 #define H3_MAX_MEMS       4096u
 #define H3_CHID_FIRST     5u
-#define H3_CHIDS          3u                  /* 5..7: one BAR1 USERD page = chid 0..7 */
-#define H3_CTX_WINDOWS    8u
+#define H3_CHIDS          11u                 /* 0.20.0: 5..15 (two BAR1 USERD pages = chid 0..15) */
+#define H3_CTX_WINDOWS    16u
 #define H3_CTX_VA(w)      (GR_VM_GPU_VA + 0x400000u + (w) * 0x40000u)
 #define H3_BLK_PAGES      37u                 /* inst, ctx 32, patch, gpfifo, trailer, fence */
 #define H3_BLK_INST       0u
@@ -45,6 +45,7 @@ C_ASSERT(H3_IOVA_BASE >= H1_META_IOVA + 0x400000u);
 C_ASSERT(H3_CTX_VA(H3_CTX_WINDOWS) <= GR_VM_GPU_VA + 0x8000000u);
 C_ASSERT(H2_CTL_VA + 3u * PAGE_SIZE <= H3_CTX_VA(0));
 C_ASSERT(H3_CHID_FIRST > H1_SLOTS);
+C_ASSERT(H3_CHID_FIRST + H3_CHIDS <= 16u);   /* BAR1_D3_MAP_LEN covers two USERD pages */
 
 typedef struct _H3_OBJ {
     PMDL Mdl;
@@ -586,7 +587,7 @@ static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3
     /* RAMFC (as D2/H2) + page directory + context pointer. */
     inst = (PULONG)(c->Blk.Kva + H3_BLK_INST * PAGE_SIZE);
     {
-        const ULONGLONG userdIova = g_GrVm.Iova + GR_VM_D2_USERD_OFF + c->Chid * 0x200u;
+        const ULONGLONG userdIova = g_GrVm.Iova + SWGPU_USERD_OFF(c->Chid);
         const ULONG userdTarget = *(volatile ULONG *)((PUCHAR)g_GrVm.Arena + GR_VM_INST_OFF + 0x008u) & 3u;
         inst[0x008u / 4u] = ((ULONG)userdIova & ~0x1FFu) | userdTarget;
         inst[0x00Cu / 4u] = (ULONG)(userdIova >> 32);
@@ -607,7 +608,7 @@ static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3
         *(volatile ULONGLONG *)((PUCHAR)inst + 0x208u) = 0xFFFFFFFFFFull;
         inst[132] = H3_CTX_VA(w) | 4u;
         inst[133] = 0u;
-        RtlZeroMemory((PUCHAR)g_GrVm.Arena + GR_VM_D2_USERD_OFF + c->Chid * 0x200u, 0x200u);
+        RtlZeroMemory((PUCHAR)g_GrVm.Arena + SWGPU_USERD_OFF(c->Chid), 0x200u);
     }
     KeMemoryBarrier();
     H3PublishOuter(Dev);

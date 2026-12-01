@@ -19,6 +19,9 @@ if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item (Join-Path $MesaBuild 'src\nouveau\vulkan\vulkan_nouveau.dll') $out
 Copy-Item (Join-Path $VkBuild 'b-loader\loader\vulkan-1.dll') $out
+# W0: the standard loader (no unsafe file search) for System32 when Windows has none
+$sysLoader = Join-Path $VkBuild 'b-loader-sys\loader\vulkan-1.dll'
+if (Test-Path $sysLoader) { New-Item -ItemType Directory -Force (Join-Path $out 'system') | Out-Null; Copy-Item $sysLoader (Join-Path $out 'system') }
 Copy-Item (Join-Path $VkBuild 'b-tools\vulkaninfo\vulkaninfo.exe') $out
 # H4 test program (drivers\SwitchGpu\vktest\build-vktest.sh)
 $vkh4 = Join-Path $Root 'build\vktest\vkh4.exe'
@@ -48,4 +51,4 @@ $lic = @(
   'Built with llvm-mingw 20261117 and Rust 1.100 (aarch64-pc-windows-gnullvm).'
 )
 Set-Content -Path (Join-Path $out 'NOTICE-vulkan.txt') -Value $lic -Encoding ascii
-Get-ChildItem $out | ForEach-Object { '{0,-22} {1,10}  {2}' -f $_.Name, $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+Get-ChildItem $out -File -Recurse | ForEach-Object { '{0,-22} {1,10}  {2}' -f $_.Name, $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash }

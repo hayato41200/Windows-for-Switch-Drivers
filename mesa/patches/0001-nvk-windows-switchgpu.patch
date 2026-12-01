@@ -380,7 +380,7 @@ index 00b1f30..bf17617 100644
        ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
     }
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
-index c66a394..b46827b 100644
+index c66a394..9777d0a 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -31,7 +31,9 @@
@@ -438,7 +438,25 @@ index c66a394..b46827b 100644
  
     return ROUND_DOWN_TO(sysmem_size_B, 1 << 20);
  }
-@@ -1588,10 +1592,22 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1548,7 +1552,16 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+       goto fail_nvkmd;
+    }
+ 
+-   if (!nvk_is_conformant(&nvkmd->dev_info) &&
++   /* switchgpu (Windows): this build exists only for the Switch's GM20B, so
++    * it does not ask for NVK_I_WANT_A_BROKEN_VULKAN_DRIVER. The
++    * non-conformance warning below is still printed.
++    */
++#ifdef _WIN32
++   const bool allow_nonconformant = true;
++#else
++   const bool allow_nonconformant = false;
++#endif
++   if (!nvk_is_conformant(&nvkmd->dev_info) && !allow_nonconformant &&
+        !debug_get_bool_option("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", false)) {
+ #ifdef NDEBUG
+       result = VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -1588,10 +1601,22 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
     struct vk_features supported_features;
     nvk_get_device_features(&nvkmd->dev_info, &supported_extensions,
                             &supported_features);
@@ -461,7 +479,7 @@ index c66a394..b46827b 100644
     if (nvkmd->drm.render_dev) {
        properties.drmHasRender = true;
        properties.drmRenderMajor = major(nvkmd->drm.render_dev);
-@@ -1603,6 +1619,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1603,6 +1628,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        properties.drmPrimaryMajor = major(nvkmd->drm.primary_dev);
        properties.drmPrimaryMinor = minor(nvkmd->drm.primary_dev);
     }
@@ -469,7 +487,7 @@ index c66a394..b46827b 100644
  
     result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                      &supported_extensions,
-@@ -1632,6 +1649,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1632,6 +1658,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
                           "Failed to query total system memory");
        goto fail_disk_cache;
     }
@@ -478,7 +496,7 @@ index c66a394..b46827b 100644
  
     if (pdev->info.vram_size_B > 0) {
        uint32_t vram_heap_idx = pdev->mem_heap_count++;
-@@ -1717,7 +1736,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1717,7 +1745,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        .queue_flags = VK_QUEUE_GRAPHICS_BIT |
                       VK_QUEUE_COMPUTE_BIT |
                       VK_QUEUE_TRANSFER_BIT |

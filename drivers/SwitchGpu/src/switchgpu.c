@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001305u   /* 0.19.5 */
+#define SWGPU_VERSION      0x00001400u   /* 0.20.0 */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u
@@ -50,7 +50,7 @@
 #define MC_LEN             0x1000u
 #define BAR0_MAP_LEN       0x1000000u   /* Claude: full 16 MB BAR0 (ACPI); GR/FECS are at 0x400000+ */
 #define BAR1_D3_LOW_VA     0x00100000u
-#define BAR1_D3_MAP_LEN    (BAR1_D3_LOW_VA + PAGE_SIZE)
+#define BAR1_D3_MAP_LEN    (BAR1_D3_LOW_VA + 2u * PAGE_SIZE)   /* 0.20.0: USERD pages for chid 0..7 and 8..15 */
 
 #define CAR_CLK_OUT_ENB_H  0x014
 #define CAR_CLK_ENB_H_SET  0x328
@@ -704,6 +704,9 @@ static BOOLEAN PmuBindInst(volatile UCHAR *B, ULONGLONG instAddress,
 #define GR_VM_INST_OFF     0x1D0000u
 #define GR_VM_SMMU_PGT_OFF 0x1D1000u
 #define GR_VM_D2_USERD_OFF 0x1D2000u
+#define GR_VM_D2_USERD2_OFF 0x1DB000u /* 0.20.0: USERD for chid 8..15 (BAR1 VA + 0x1000) */
+/* USERD of a channel: 0x200 bytes each, chid 0..7 in the first page, 8..15 in the second. */
+#define SWGPU_USERD_OFF(chid) (((chid) < 8u ? GR_VM_D2_USERD_OFF : GR_VM_D2_USERD2_OFF) + ((chid) & 7u) * 0x200u)
 #define GR_VM_D2_GPFIFO_OFF 0x1D3000u
 #define GR_VM_D2_RUNLIST_OFF 0x1D4000u
 #define GR_VM_D2_PUSHBUF_OFF 0x1D5000u
@@ -722,6 +725,7 @@ static BOOLEAN PmuBindInst(volatile UCHAR *B, ULONGLONG instAddress,
 
 C_ASSERT(GR_VM_D2_RT_OFF + 64u * 64u * sizeof(ULONG) <= GR_VM_F1_PUSH_OFF);
 C_ASSERT(GR_VM_F1_PUSH_OFF + PAGE_SIZE <= GR_VM_F1_SRC_OFF);
+C_ASSERT(GR_VM_F1_PUSH_OFF + PAGE_SIZE <= GR_VM_D2_USERD2_OFF && GR_VM_D2_USERD2_OFF + PAGE_SIZE <= GR_VM_F1_SRC_OFF);
 C_ASSERT(GR_VM_F1_SRC_OFF + GR_VM_F1_BYTES <= GR_VM_F1_DST_OFF);
 C_ASSERT(GR_VM_F1_DST_OFF + GR_VM_F1_BYTES <= GR_VM_ARENA_SIZE);
 C_ASSERT(GR_VM_F1_DST_OFF + GR_VM_F1_BYTES <= GR_VM_BLIT_GPU_PGT);
@@ -2572,6 +2576,9 @@ static ULONG B3cPrepareGrContext(PSWGPU_DEVICE Dev, ULONG goldenBytes,
     bar1PteExpected = ((g_GrVm.Iova + GR_VM_D2_USERD_OFF) >> 8) | 1ull;
     gpuPgd[bar1PdeIndex] = bar1PdeExpected;
     bar1GpuPgt[bar1PteIndex] = bar1PteExpected;
+    /* 0.20.0: second USERD page (chid 8..15) right after the first in BAR1. */
+    RtlZeroMemory((PUCHAR)g_GrVm.Arena + GR_VM_D2_USERD2_OFF, PAGE_SIZE);
+    bar1GpuPgt[bar1PteIndex + 1u] = ((g_GrVm.Iova + GR_VM_D2_USERD2_OFF) >> 8) | 1ull;
     gpuPdb = ((g_GrVm.Iova + GR_VM_GPU_PGD_OFF) & ~0xFFFULL) | 4u;
     inst[0x200 / sizeof(ULONGLONG)] = gpuPdb;
     inst[0x208 / sizeof(ULONGLONG)] = 0xFFFFFFFFFFULL;

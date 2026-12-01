@@ -186,7 +186,7 @@ static VOID H2BuildBlock(H2_CHANNEL *C, BOOLEAN PrivPtes)
     PULONG inst = (PULONG)(blk + H2_BLK_INST);
     PULONG header = (PULONG)(blk + H2_BLK_CTX);
     const ULONG iova = C->BlockIova;
-    const ULONGLONG userdIova = g_GrVm.Iova + GR_VM_D2_USERD_OFF + C->Chid * 0x200u;
+    const ULONGLONG userdIova = g_GrVm.Iova + SWGPU_USERD_OFF(C->Chid);
     const ULONG userdTarget = *(volatile ULONG *)((PUCHAR)g_GrVm.Arena + GR_VM_INST_OFF + 0x008u) & 3u;
     ULONG i, ptBase = (GR_VM_GPU_VA >> 12) & 0x7FFFu;
 
@@ -241,7 +241,7 @@ static VOID H2BuildBlock(H2_CHANNEL *C, BOOLEAN PrivPtes)
     *(volatile ULONGLONG *)((PUCHAR)inst + 0x208u) = 0xFFFFFFFFFFull;
     inst[132] = (GR_VM_GPU_VA + GR_VM_CTX_OFF) | 4u;
     inst[133] = 0u;
-    RtlZeroMemory((PUCHAR)g_GrVm.Arena + GR_VM_D2_USERD_OFF + C->Chid * 0x200u, 0x200u);
+    RtlZeroMemory((PUCHAR)g_GrVm.Arena + SWGPU_USERD_OFF(C->Chid), 0x200u);
     KeMemoryBarrier();
 }
 
