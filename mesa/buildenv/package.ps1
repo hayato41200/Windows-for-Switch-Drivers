@@ -35,6 +35,17 @@ $d3dh6 = Join-Path $Root 'build\vktest\d3dh6.exe'
 if (Test-Path $d3dh6) { Copy-Item $d3dh6 $out }
 $d3dh6w = Join-Path $Root 'build\vktest\d3dh6w.exe'
 if (Test-Path $d3dh6w) { Copy-Item $d3dh6w $out }
+# A: OpenGL = Mesa WGL + Zink (build-arm64-gl) in vulkan\gl, with its own copy of the kit loader
+$glBuild = 'D:\Codex\h3\build-arm64-gl'
+$glFiles = @('src\gallium\targets\libgl-gdi\opengl32.dll', 'src\gallium\targets\wgl\libgallium_wgl.dll', 'subprojects\zlib-1.3.1\libz-1.dll')
+if (Test-Path (Join-Path $glBuild $glFiles[0])) {
+  $glOut = Join-Path $out 'gl'
+  New-Item -ItemType Directory -Force $glOut | Out-Null
+  foreach ($f in $glFiles) { Copy-Item (Join-Path $glBuild $f) $glOut }
+  Copy-Item (Join-Path $VkBuild 'b-loader\loader\vulkan-1.dll') $glOut
+  $glza = Join-Path $Root 'build\vktest\glza.exe'
+  if (Test-Path $glza) { Copy-Item $glza $glOut }
+}
 # H5 window test (buildenv\build-cube.sh)
 $cube = Join-Path $VkBuild 'b-cube\cube\vkcube.exe'
 if (Test-Path $cube) { Copy-Item $cube $out }
@@ -47,6 +58,7 @@ $lic = @(
   'vkh4.exe: H4 test program (MIT), drivers\SwitchGpu\vktest.',
   'd3d11.dll, dxgi.dll, d3d9.dll, d3d10core.dll: DXVK 2.7.1 (zlib license), ARM64 build, https://github.com/doitsujin/dxvk.',
   'd3dh6.exe, d3dh6w.exe: H6 test programs (MIT), drivers\SwitchGpu\vktest.',
+  'gl\opengl32.dll, gl\libgallium_wgl.dll: Mesa 26.3.1 WGL + Zink (MIT); gl\libz-1.dll: zlib; gl\glza.exe: OpenGL test (MIT).',
   'vulkaninfo.exe, vkcube.exe: Khronos Vulkan-Tools vulkan-sdk-1.4.363.0 (Apache-2.0).',
   'Built with llvm-mingw 20261117 and Rust 1.100 (aarch64-pc-windows-gnullvm).'
 )

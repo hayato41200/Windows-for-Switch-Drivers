@@ -133,8 +133,25 @@ index 168e00a..c00164e 100644
              P_MTHD(p, NV90B5, LINE_LENGTH_IN);
              P_NV90B5_LINE_LENGTH_IN(p, 0);
              P_NV90B5_LINE_COUNT(p, 0);
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+index 2261c84..472d151 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -216,6 +216,12 @@ struct nvk_graphics_state {
+    /* Needed by vk_command_buffer::dynamic_graphics_state */
+    struct vk_vertex_input_state _dynamic_vi;
+    struct vk_sample_locations_state _dynamic_sl;
++
++#ifdef _WIN32
++   /* switchgpu: the root table changed since it was last uploaded and
++    * bound as c[0] (see nvk_swgpu_flush_root_upload) */
++   bool swgpu_root_dirty;
++#endif
+ };
+ 
+ struct nvk_compute_state {
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 3fbd54f..1c820db 100644
+index 3fbd54f..c4e0ae2 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -153,6 +153,15 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
@@ -172,7 +189,119 @@ index 3fbd54f..1c820db 100644
  
     /* Bind CB0 to all shader groups */
     for (uint32_t group = 0; group < 5; group++) {
-@@ -4391,9 +4410,18 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -738,11 +757,91 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
+    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
+ }
+ 
++#ifdef _WIN32
++/* switchgpu (GM20B): graphics shaders do not see values written into CB0
++ * with LOAD_CONSTANT_BUFFER (found in H5: the root descriptor set address
++ * and BaseInstance read 0 although CB0 memory holds them; push constants
++ * happened to work). So on Windows the root table is not updated in place:
++ * when it changed, the CPU copy is uploaded into the command buffer's upload
++ * memory and that copy is bound as c[0] for all five groups before the draw.
++ * NVK_SWGPU_CB_UPDATES=1 goes back to the stock CB0 updates (diagnostics).
++ */
++static bool
++nvk_swgpu_root_upload(void)
++{
++   static int v = -1;
++   if (v < 0)
++      v = getenv("NVK_SWGPU_CB_UPDATES") == NULL;
++   return v;
++}
++
++static void
++nvk_swgpu_flush_root_upload(struct nvk_cmd_buffer *cmd)
++{
++   if (!nvk_swgpu_root_upload() || !cmd->state.gfx.swgpu_root_dirty)
++      return;
++
++   const struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
++   uint64_t root_addr;
++   void *root_map;
++   VkResult result = nvk_cmd_buffer_upload_alloc(cmd, NVK_DRAW_CB0_SIZE, 256,
++                                                 &root_addr, &root_map);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++   memcpy(root_map, desc->root, NVK_DRAW_CB0_SIZE);
++
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 4 + 2 * 5);
++   P_MTHD(p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
++   P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(p, NVK_DRAW_CB0_SIZE);
++   P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(p, root_addr >> 32);
++   P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(p, root_addr);
++   for (uint32_t group = 0; group < 5; group++) {
++      P_IMMD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(group), {
++         .valid = VALID_TRUE,
++         .shader_slot = 0,
++      });
++   }
++   cmd->state.gfx.swgpu_root_dirty = false;
++}
++
++/* The DRAW macros write the draw parameters into CB0, which the shaders do
++ * not see (above), so direct draws put them into the CPU copy. Indirect
++ * draws only have them on the GPU: BaseVertex/BaseInstance/DrawIndex read 0
++ * there. */
++static void
++nvk_swgpu_set_draw_params(struct nvk_cmd_buffer *cmd, uint32_t base_vertex,
++                          uint32_t base_instance, uint32_t draw_index)
++{
++   if (!nvk_swgpu_root_upload())
++      return;
++
++   struct nvk_root_descriptor_table *root =
++      (struct nvk_root_descriptor_table *)cmd->state.gfx.descriptors.root;
++   if (root->draw.vs.base_vertex != base_vertex ||
++       root->draw.vs.base_instance != base_instance ||
++       root->draw.draw_index != draw_index) {
++      root->draw.vs.base_vertex = base_vertex;
++      root->draw.vs.base_instance = base_instance;
++      root->draw.draw_index = draw_index;
++      cmd->state.gfx.swgpu_root_dirty = true;
++   }
++}
++#endif
++
+ static void
+ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
+                             struct nvk_descriptor_state *desc,
+                             size_t offset, size_t size)
+ {
++#ifdef _WIN32
++   if (nvk_swgpu_root_upload()) {
++      /* uploaded as a whole before the next draw */
++      cmd->state.gfx.swgpu_root_dirty = true;
++      return;
++   }
++#endif
+    const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+ 
+@@ -812,6 +911,9 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
+    }
+ 
+    cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
++#ifdef _WIN32
++   cmd->state.gfx.swgpu_root_dirty = true;
++#endif
+ 
+    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+        (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+@@ -884,6 +986,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
+ 
+    /* We need to keep the flush_root callback */
+    cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
++#ifdef _WIN32
++   cmd->state.gfx.swgpu_root_dirty = true;
++#endif
+ 
+    cmd->state.gfx.shaders_dirty = ~0;
+ }
+@@ -4391,9 +4496,18 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
      * descriptor table and not some random UBO.
      */
     if (bound_any_cbuf) {
@@ -191,6 +320,59 @@ index 3fbd54f..1c820db 100644
     }
  }
  
+@@ -4404,6 +4518,9 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+    nvk_cmd_flush_gfx_dynamic_state(cmd);
+    nvk_cmd_flush_gfx_shaders(cmd);
+    nvk_cmd_flush_gfx_cbufs(cmd);
++#ifdef _WIN32
++   nvk_swgpu_flush_root_upload(cmd);
++#endif
+ 
+    if (NAK_CAN_PRINTF)
+       nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
+@@ -4904,6 +5021,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
+    if (unlikely(!vertexCount || !instanceCount))
+       return;
+ 
++#ifdef _WIN32
++   nvk_swgpu_set_draw_params(cmd, firstVertex, firstInstance, 0);
++#endif
+    nvk_cmd_flush_gfx_state(cmd);
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
+@@ -4931,6 +5051,11 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+    nvk_cmd_flush_gfx_state(cmd);
+ 
+    for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
++#ifdef _WIN32
++      nvk_swgpu_set_draw_params(cmd, pVertexInfo->firstVertex, firstInstance,
++                                draw_index);
++      nvk_swgpu_flush_root_upload(cmd);
++#endif
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
+       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
+       P_INLINE_DATA(p, draw_index);
+@@ -5082,6 +5207,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+    if (unlikely(!indexCount || !instanceCount))
+       return;
+ 
++#ifdef _WIN32
++   nvk_swgpu_set_draw_params(cmd, vertexOffset, firstInstance, 0);
++#endif
+    nvk_cmd_flush_gfx_state(cmd);
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
+@@ -5113,6 +5241,10 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+    for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
+       const uint32_t vertex_offset =
+          pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
++#ifdef _WIN32
++      nvk_swgpu_set_draw_params(cmd, vertex_offset, firstInstance, draw_index);
++      nvk_swgpu_flush_root_upload(cmd);
++#endif
+ 
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
+       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED));
 diff --git a/src/nouveau/vulkan/nvk_descriptor_table.c b/src/nouveau/vulkan/nvk_descriptor_table.c
 index 4bb5e1d..b05f5d9 100644
 --- a/src/nouveau/vulkan/nvk_descriptor_table.c
@@ -340,45 +522,6 @@ index ce217ce..8d6dc0e 100644
  
     *pInstance = nvk_instance_to_handle(instance);
     return VK_SUCCESS;
-diff --git a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
-index 00b1f30..bf17617 100644
---- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
-+++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
-@@ -464,8 +464,33 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
-        * probably more overhead than it's worth.
-        */
-       if (ctx->dev_info->cls_eng3d < TURING_A &&
--          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
-+          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC) {
-+#ifdef _WIN32
-+         /* switchgpu: still bind the descriptor set itself as a cbuf so
-+          * the UBO descriptor is read with LDC. On GM20B with switchgpu a
-+          * graphics-stage global load of the descriptor set returns 0
-+          * (the UBO address then faults at VA 0), while LDC from the set
-+          * and global loads of the UBO data work.
-+          */
-+         if (nir->info.stage != MESA_SHADER_COMPUTE &&
-+             nir->info.stage != MESA_SHADER_KERNEL &&
-+             getenv("NVK_SWGPU_NO_SET_CBUF") == NULL /* A/B while chasing the cause */) {
-+            const struct nvk_cbuf set_key = {
-+               .type = NVK_CBUF_TYPE_DESC_SET,
-+               .desc_set = cbufs[i].key.desc_set,
-+            };
-+            bool have = false;
-+            for (uint32_t j = 0; j < ctx->cbuf_map->cbuf_count; j++) {
-+               if (ctx->cbuf_map->cbufs[j].type == NVK_CBUF_TYPE_DESC_SET &&
-+                   ctx->cbuf_map->cbufs[j].desc_set == set_key.desc_set)
-+                  have = true;
-+            }
-+            if (!have)
-+               ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = set_key;
-+         }
-+#endif
-          continue;
-+      }
- 
-       ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
-    }
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
 index c66a394..9777d0a 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c

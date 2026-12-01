@@ -38,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1510,6 +1510,52 @@ function Invoke-VkMulti {
   Send-Logs @($Log, 'C:\SwitchWOA-Vulkaninfo-System.txt')
 }
 
+function Invoke-GL {
+  # A: OpenGL -> Mesa WGL + Zink (kit vulkan\gl) -> Vulkan -> Mesa NVK.
+  # Runs twice: Zink's default descriptor mode (descriptor buffers when the
+  # driver has them) and ZINK_DESCRIPTORS=lazy (classic descriptor sets).
+  $gl = Join-Path $Here 'vulkan\gl'
+  $exe = Join-Path $gl 'glza.exe'
+  if (-not (Test-Path $exe)) { Sum 'GL: the kit has no vulkan\gl\glza.exe'; return }
+  $log = 'C:\SwitchWOA-GL.txt'
+  Remove-Item $log, 'C:\SwitchWOA-Trace-GL.txt' -ErrorAction SilentlyContinue
+  $env:VK_DRIVER_FILES = Join-Path $Here 'vulkan\nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:GALLIUM_DRIVER = 'zink'
+  $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-GL.txt'
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_DEBUG -ErrorAction SilentlyContinue
+  foreach ($zmode in @('auto', 'lazy')) {
+    if ($zmode -eq 'auto') { Remove-Item Env:ZINK_DESCRIPTORS -ErrorAction SilentlyContinue } else { $env:ZINK_DESCRIPTORS = $zmode }
+    Sum ('GL: --- ZINK_DESCRIPTORS=' + $zmode + ' ---')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.WorkingDirectory = $gl
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    $finished = $p.WaitForExit(60000)
+    if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
+    Add-Content -Path $log -Value ("===== ZINK_DESCRIPTORS=$zmode`r`n" + $so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+    foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
+    foreach ($l in ($se.Result -split "`r?`n")) { if ($l -match 'ZINK|zink|MESA|error|ERROR') { Sum ('  ' + $l.Trim()) } }
+    if (-not $finished) { Sum 'GLZ RESULT FAIL (timeout)' }
+    elseif (-not ($so.Result -match 'GLZ RESULT')) { Sum ('GLZ RESULT FAIL: glza.exe exited with 0x{0:X8}' -f $p.ExitCode) }
+    $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+    if ($q.H2Recoveries -ne $before) {
+      $fault = ('GL: GPU FAULT: MMU {0} addr {1}:{2} info {3}; GR exc {4} trap {5}; GPC exc {6}' -f (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo), (Hex $q.H2LastGrException), (Hex $q.H2LastGrTrapAddr), (Hex $q.H2LastGpcException))
+      Sum $fault
+      Add-Content -Path $log -Value $fault -Encoding UTF8
+      Start-Sleep -Seconds 13
+    }
+  }
+  Remove-Item Env:ZINK_DESCRIPTORS -ErrorAction SilentlyContinue
+  Send-Logs @($log, 'C:\SwitchWOA-Trace-GL.txt')
+}
+
 function Invoke-D3D {
   # H6: Direct3D 11 -> DXVK (ARM64 build in vulkan\) -> Vulkan -> Mesa NVK.
   # d3dh6.exe draws offscreen, checks pixels and writes C:\SwitchWOA-D3D.png.
@@ -1571,8 +1617,10 @@ function Invoke-D3D {
 function Invoke-Feat {
   # H5: vkh5.exe draws the H4 triangle with one vkcube feature at a time
   # (0 plain, 1 barrier first, 2 depth D16, 3 uniform buffer, 4 texture,
-  # 5 all). Each variant is its own process; after each one the driver's
-  # recovery counter and fault registers are logged.
+  # 5 all), plus compute UBO/SSBO, push constants, dynamic UBO, buffer device
+  # addresses, pointer chases and BaseInstance. Each variant is its own
+  # process; after each one the driver's recovery counter and fault
+  # registers are logged.
   $vk = Join-Path $Here 'vulkan'
   $exe = Join-Path $vk 'vkh5.exe'
   if (-not (Test-Path $exe)) { Sum 'Feat: the kit has no vulkan\vkh5.exe'; return }
@@ -1583,14 +1631,27 @@ function Invoke-Feat {
   $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
   $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-Feat.txt'
   Remove-Item Env:NVK_DEBUG -ErrorAction SilentlyContinue
-  $env:MESA_SHADER_CACHE_DISABLE = 'true'   # the A/B below changes code generation
+  $env:MESA_SHADER_CACHE_DISABLE = 'true'   # the A/B options below change code generation
   # arg, name, mode: 0 normal, 1 NVK_DEBUG=no_cbuf (descriptors read with global loads everywhere),
   # 2 shader + pushbuffer dump (NAK_DEBUG=print, NVK_DEBUG=push_dump,push_sync)
-  # + [3] H3PteAperture (registry, read per GPU VM: 0 like nouveau, 3 sysmem non-coherent like nvgpu)
-  # + [4] 1 = NVK_SWGPU_NO_SET_CBUF (turn the H5 descriptor-set cbuf workaround off)
-  $runs = @(@(0, 'plain triangle', 0), @(2, 'depth D16', 0), @(4, 'texture', 0), @(3, 'vertex shader reads a UBO', 0),
-            @(9, 'vertex dynamic UBO', 0), @(8, 'vertex push constant', 0), @(10, 'vertex buffer device address', 0),
-            @(6, 'compute reads a UBO', 0), @(7, 'compute reads an SSBO', 0), @(5, 'all (like vkcube)', 0))
+  # + [3] H3PteAperture (registry, read per GPU VM: 0 like nouveau, 3 sysmem non-coherent like nvgpu;
+  #       -1 leaves it as it is)
+  # + [4] 1 = NVK_SWGPU_CB_UPDATES (stock CB0 updates instead of the root table upload: the
+  #       H5 bug comes back, for diagnostics)
+  $runs = @(@(0, 'plain triangle', 0),
+            @(1, 'barrier first', 0),
+            @(2, 'depth D16', 0),
+            @(3, 'uniform buffer', 0),
+            @(4, 'texture', 0),
+            @(5, 'all (like vkcube)', 0),
+            @(6, 'compute reads a UBO', 0),
+            @(7, 'compute reads an SSBO', 0),
+            @(8, 'push constant', 0),
+            @(9, 'dynamic UBO', 0),
+            @(10, 'VS buffer device address', 0),
+            @(13, 'VS pointer chase, plain loads', 0),
+            @(14, 'VS pointer chase, read-only (constant) loads', 0),
+            @(18, 'BaseInstance (draw parameter in the root table)', 0))
   $aperBefore = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H3PteAperture
   $names = @($runs | ForEach-Object { $_[1] })
   $results = @()
@@ -1599,8 +1660,8 @@ function Invoke-Feat {
     Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
     if ($runs[$r][2] -eq 1) { $env:NVK_DEBUG = 'no_cbuf' }
     if ($runs[$r][2] -eq 2) { $env:NVK_DEBUG = 'push_dump,push_sync'; $env:NAK_DEBUG = 'print' }
-    if ($runs[$r].Count -gt 3) { Set-ItemProperty -Path $Key -Name H3PteAperture -Value ([int]$runs[$r][3]) -Type DWord }
-    if ($runs[$r].Count -gt 4 -and $runs[$r][4]) { $env:NVK_SWGPU_NO_SET_CBUF = '1' } else { Remove-Item Env:NVK_SWGPU_NO_SET_CBUF -ErrorAction SilentlyContinue }
+    if ($runs[$r].Count -gt 3 -and $runs[$r][3] -ge 0) { Set-ItemProperty -Path $Key -Name H3PteAperture -Value ([int]$runs[$r][3]) -Type DWord }
+    if ($runs[$r].Count -gt 4 -and $runs[$r][4]) { $env:NVK_SWGPU_CB_UPDATES = '1' } else { Remove-Item Env:NVK_SWGPU_CB_UPDATES -ErrorAction SilentlyContinue }
     $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
@@ -1628,7 +1689,7 @@ function Invoke-Feat {
     $results += $ok
     Start-Sleep -Seconds 1
   }
-  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_SHADER_CACHE_DISABLE, Env:NVK_SWGPU_NO_SET_CBUF -ErrorAction SilentlyContinue
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_SHADER_CACHE_DISABLE, Env:NVK_SWGPU_CB_UPDATES -ErrorAction SilentlyContinue
   if ($null -eq $aperBefore) { Remove-ItemProperty -Path $Key -Name H3PteAperture -ErrorAction SilentlyContinue }
   else { Set-ItemProperty -Path $Key -Name H3PteAperture -Value ([int]$aperBefore) -Type DWord }
   Sum ('H5 FEAT RESULT {0} of {1} OK' -f (@($results | Where-Object { $_ }).Count), $names.Count)
@@ -1645,6 +1706,7 @@ switch ($Mode) {
   'Cube' { Invoke-Cube; Show-Device }
   'CubeDump' { Invoke-Cube $true; Show-Device }
   'D3D' { Invoke-D3D; Show-Device }
+  'GL' { Invoke-GL; Show-Device }
   'VkInstall' { Invoke-VkInstall }
   'VkRemove' { Invoke-VkRemove }
   'VkMulti' { Invoke-VkMulti; Show-Device }
