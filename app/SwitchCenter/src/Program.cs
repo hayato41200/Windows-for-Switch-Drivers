@@ -13,7 +13,8 @@ namespace SwitchCenter
         /// --self-update &lt;folder&gt; &lt;pid&gt;: an unpacked new version replacing the one in folder.
         /// --wifi-firmware &lt;folder&gt;: the elevated copy of the user's Wi-Fi firmware files.
         /// --update-uefi &lt;tag&gt;: the elevated UEFI (bl33.bin) update for the hekate chain.
-        /// --gpu on|off: the elevated GPU drawing switch (applies at the next restart).</param>
+        /// --gpu on|off: the elevated GPU drawing switch (applies at the next restart).
+        /// --restart-to windows|menu: the elevated choice of where hekate goes after a restart.</param>
         [STAThread]
         static void Main(string[] args)
         {
@@ -55,6 +56,12 @@ namespace SwitchCenter
                 Application.SetHighDpiMode(HighDpiMode.SystemAware);
                 Lang.Load();
                 Environment.ExitCode = GpuAccel.Apply(args[1] == "on");
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--restart-to" && (args[1] == "windows" || args[1] == "menu"))
+            {
+                // Elevated restart target (RestartTarget.RunElevatedAsync).
+                Environment.ExitCode = RestartTarget.Apply(args[1] == "windows");
                 return;
             }
             if (args.Length == 3 && args[0] == "--self-update" && int.TryParse(args[2], out int pid))
