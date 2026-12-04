@@ -2,9 +2,9 @@
 
 English | [日本語](README-ja.md)
 
-Drivers and a control center (SwitchCenter) for Windows on ARM (ARM64) on the Nintendo Switch (Tegra210 / Erista).
+Drivers, a control center (SwitchCenter) and a PC tool that prepares the SD (SwitchPatcher) for Windows on ARM (ARM64) on the Nintendo Switch (Tegra210 / Erista).
 
-The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT.
+The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R448H, started from hekate; it is attached to this repository's releases as `bl33-R448H.bin`.
 
 ## Drivers
 
@@ -12,34 +12,42 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 |---|---|---|---|
 | `tegra210gpio` | ACPI\SWOA0101 | R367 | GPIO controller (GpioClx) |
 | `tegra210i2c` | ACPI\SWOA0201 | R370 | I2C controller (SpbCx). I2C1 / I2C3 / I2C5 |
-| `switchbattery` | ACPI\SWOA0301 | R371 (USB-C: R378, TV: R440H, unpowered adapters: R444H) | Battery (battc); switches VBUS and charging when a USB-C device is plugged in or removed. Since 1.0.0.7 it enters DP Alt Mode when a DP Alt hub is plugged in and tells switchdisplay; since 1.0.0.8 also with unpowered adapters (the Switch powers VBUS) |
-| `switchfan` | ACPI\SWOA0401 | R372 (brightness: R376) | Fan control by temperature, screen brightness, backlight off when the screen turns off |
+| `switchbattery` | ACPI\SWOA0301 | R371 (USB-C: R378, TV: R440H, unpowered adapters: R444H) | Battery (battc); switches VBUS and charging when a USB-C device is plugged in or removed. Since 1.0.0.7 it enters DP Alt Mode when a DP Alt hub is plugged in and tells switchdisplay; since 1.0.0.8 also with unpowered adapters (the Switch powers VBUS). 1.0.0.10 logs battery current, power and remaining capacity every 10 s (for power measurements) |
+| `switchfan` | ACPI\SWOA0401 | R372 (brightness: R376) | Fan control by temperature, screen brightness, backlight off when the screen turns off. Since 1.0.0.3 the fan can be set by hand in the control center (back to automatic at every restart; 100 % at 68 °C or more even in manual) |
 | `switchtouch` | ACPI\SWOA0501 | R373 | Touch screen (VHF HID multi-touch) |
-| `switchpwrbtn` | ACPI\SWOA0601 | R374 | Power button (VHF HID). Since 1.0.2.0 a Windows restart returns to hekate (reboot-to-payload, Erista) and shut down powers the console off (MAX77620). Details: `drivers/SwitchPowerButton` ([English](drivers/SwitchPowerButton/README.md), [日本語](drivers/SwitchPowerButton/README-ja.md)) |
-| `switchcpu` | ACPI\SWOA0701 | R375 | CPU clock profiles (614–1766 MHz), thermal limits |
+| `switchpwrbtn` | ACPI\SWOA0601 | R374 | Power button (VHF HID). Since 1.0.2.0 a Windows restart returns to hekate (reboot-to-payload, Erista) and shut down powers the console off (MAX77620). Since 1.0.4.0 it keeps Windows fast startup off so Shut down is not a hybrid hibernate (`FastStartup` = 1 under `switchpwrbtn\Parameters` leaves it alone). Details: `drivers/SwitchPowerButton` ([English](drivers/SwitchPowerButton/README.md), [日本語](drivers/SwitchPowerButton/README-ja.md)) |
+| `switchcpu` | ACPI\SWOA0701 | R375 | CPU clock profiles (614–1766 MHz), thermal limits. Since 1.0.0.4 the CPU drops to 614.4 MHz while the screen is off (`ScreenOffLowPower` = 0 under `switchcpu\Parameters` turns this off) |
 | `switchrtc` | ACPI\SWOA0801 | R377 | Clock (reads the MAX77620 RTC, remembers the offset and sets the time) |
-| `switchbt` | ACPI\SWOA0B01 | R390 | Bluetooth (the BCM4356A3 on UART-D, connected to the inbox BthMini). 3 Mbps. Bring your own firmware patch `BCM4356A3.hcd` (not distributed). The range is very short for now (the Wi-Fi side is not running) |
-| `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi. WPA2-Personal, DHCP, internet access. Wi-Fi 5 (802.11ac), 866/866 Mbit/s link. Tested on hardware on 2026-11-08: fast.com 55 Mbit/s down, 39 Mbit/s up. Bring your own firmware `brcmfmac4356(A3)-pcie.bin/.txt` (tested with 7.35.252.108). `switchwlan.sys` 0.6.13 |
-| `switchaudio` | ACPI\SWOA0C01 | R403 (R402: speaker only) | Audio playback to the speakers and headphones (PortCls WaveRT, 48 kHz, 16-bit, stereo). Switches automatically when headphones are plugged in or removed. Windows sees one output, "Speakers", with one volume. No microphone. 1.1.x: a second output for the TV over USB-C, "Digital Output", listed only while the TV is connected (Tegra HDA, 48 kHz 16-bit stereo; needs `switchdisplay` 1.6) |
+| `switchbt` | ACPI\SWOA0B01 | R390 | Bluetooth (the BCM4356A3 on UART-D, connected to the inbox BthMini). 3 Mbps. Bring your own firmware patch `BCM4356A3.hcd` (not distributed). The range is very short for now (under investigation) |
+| `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi. WPA2-Personal, DHCP, internet access, reconnects after a restart. Wi-Fi 5 (802.11ac). About 55 Mbit/s down, 39 Mbit/s up on fast.com. Uses the console's own MAC address. Bring your own firmware `brcmfmac4356(A3)-pcie.bin/.txt` (tested with 7.35.252.108) |
+| `switchaudio` | ACPI\SWOA0C01 | R403 (R402: speaker only; R445H or later on the hekate chain) | Audio playback to the speakers and headphones (PortCls WaveRT, 48 kHz, 16-bit, stereo). Switches automatically when headphones are plugged in or removed. Windows sees one output, "Speakers", with one volume. No microphone. 1.1.x: a second output for the TV over USB-C, "Digital Output", listed only while the TV is connected (Tegra HDA, 48 kHz 16-bit stereo; needs `switchdisplay` 1.6) |
 | `switchsensor` | ACPI\SWOA0901 | R379 | Tilt sensor (automatic screen rotation). The light sensor was not found on this unit and is not used |
-| `switchdisplay` | ACPI\SWOA0E01 | R408 | Built-in panel (WDDM display-only driver, replaces Basic Display). Rotation (Settings and SwitchCenter auto-rotate). Puts the panel to sleep and stops the display controller when the screen turns off. Drawing is still done by the CPU (no GPU acceleration). Replaced at the next boot (`kits/Switch-Display`). 1.4.x: TV output over USB-C (mirrors the built-in screen, follows hot-plug and rotation). 1.4.2 fixes the stop right after start (error 43) that every version since 1.2.0 had. 1.5.0: 1920x1080 when the TV takes it. 1.6.x: sound to the TV (with `switchaudio` 1.1); 1.6.2: the boot-loop guard no longer stays tripped after a few quick restarts. 1.7.0: the TV is a second display (Extend, Duplicate or TV only, in Settings > Display) |
+| `switchdisplay` | ACPI\SWOA0E01 | R408 | Built-in panel (WDDM display-only driver, replaces Basic Display). Rotation (Settings and SwitchCenter auto-rotate). Puts the panel to sleep and stops the display controller when the screen turns off. Replaced at the next boot (`kits/Switch-Display`). 1.4.x: TV output over USB-C. 1.5.0: 1920x1080 when the TV takes it. 1.6.x: sound to the TV (with `switchaudio` 1.1). 1.7.0: the TV is a second display (Extend, Duplicate or TV only, in Settings > Display). 1.8.0: presents through the GPU copy engine (`GpuPresent`) and double buffering with flips at vblank (`DoubleBuffer`), both off by default and turned on in the control center. 1.10.1: both double-buffer surfaces are GPU-writable |
+| `switchgpu` | ACPI\SWOA0F01 | R447H | GPU (GM20B, Maxwell). Experimental, off by default. Turn on "Draw the screen with the GPU" under Display in the control center and restart: screen presents then go through the GPU. The GPU powers off after 10 s idle and back on when needed. Bring your own GPU firmware (linux-firmware `nvidia/gm20b`, not distributed). App drawing (Direct3D, Vulkan) is not there yet (in development) |
 | `swoadiag` | — (only while loaded) | — | Diagnostic: reads the USB (XUSB) registers |
 | `nvtsdhc` | ACPI\NVDA0101 | — (the SD loader adds the device) | SD host (sdport) for booting Windows 11 from SD. SwitchPatcher puts it on the SD (`kits/Switch-Sd`). If boot fails it shows a diagnostic code on a blue screen (see "Blue screen stop codes" below) |
 
 ## TV output (USB-C DisplayPort Alt Mode)
 
-- **Needs:** a USB-C hub with DP Alt or a USB-C to HDMI adapter, with or without its own power; UEFI R444H or later; `switchbattery` 1.0.0.8; `switchdisplay` 1.7.0; for sound on the TV also `switchaudio` 1.1.3.
+- **Needs:** a USB-C hub with DP Alt or a USB-C to HDMI adapter, with or without its own power; UEFI R444H or later; `switchbattery` 1.0.0.8 or later; `switchdisplay` 1.7.0 or later; for sound on the TV also `switchaudio` 1.1.3 or later.
 - **What it does:** the TV is a second display, at 1920x1080 when the TV's EDID lists it, else 1280x720. In Settings > Display pick Extend, Duplicate (the built-in screen on the TV: landscape fills it, portrait is shrunk and centred) or show only on the TV. Connected at boot, the TV shows the UEFI screen already; plugging the hub in after Windows has started works too, and unplugging removes the second display. Sound: pick "Digital Output" in the sound output list (it appears while the TV is connected); 48 kHz, stereo.
 - **Planned:** a check with the official Nintendo dock; modes above 1920x1080 (the current link, two lanes at 2.7 Gbps, cannot carry 4K).
 - **Turning it off:** DWORD `DpAlt` = 0 under `HKLM\SYSTEM\CurrentControlSet\Services\switchbattery\Parameters` (no DP Alt Mode), `TvHotplug` = 0 or `TvMirror` = 0 under `switchdisplay\Parameters`; one display that always mirrors to the TV, as before 1.7.0: `TvExtend` = 0 (`ExtendOff.cmd` in `kits/Switch-Display`); TV sound only: `TvAudio` = 0 under `switchdisplay\Parameters`, or `TvAudioOff` = 1 under `switchaudio\Parameters`.
 
 ## Tested OS
 
+- Windows 11 Arm64 23H2 (build 22631)
 - Windows 11 Arm64 22H2 (build 22621)
 
 Bring your own Windows image and license. This repository does not contain Windows.
 
 ## Installing
+
+### With SwitchPatcher (recommended)
+
+Put the Switch's SD in a PC and use SwitchPatcher (see "SwitchPatcher" below). It puts the drivers, test signing, the control center, the hekate boot entry with the UEFI, and your firmware on the SD in one go, and it can also write a Windows image to a new SD.
+
+### By hand
 
 1. Download the latest `SwitchDrivers-<version>.zip` and `SwitchCenter-<version>-arm64.zip` from [Releases](https://github.com/hayato41200/Windows-for-Switch-Drivers/releases).
 2. **Test signing (first time only):**
@@ -56,21 +64,41 @@ Bring your own Windows image and license. This repository does not contain Windo
    8. RTC
    9. Sensor
    10. Bluetooth (UEFI R390 or later; see the kit README for the firmware patch)
-4. **Control center:** extract `SwitchCenter-<version>-arm64.zip` and run `SwitchCenter.exe`. From the notification area icon you can:
-   - choose the CPU profile
-   - set the screen brightness
-   - check the status
-   - change power settings
-   - see the driver list
+   11. Audio (UEFI R403 or later; R445H or later on the hekate chain)
+   12. Wi-Fi (UEFI R405 or later; add the firmware)
+   13. Display (UEFI R408 or later; replaced at the next boot)
+   14. GPU (optional, experimental; UEFI R447H or later; add the firmware)
+4. **Control center:** extract `SwitchCenter-<version>-arm64.zip` and run `SwitchCenter.exe`.
 
+### Firmware
+
+No firmware is distributed. Take it from your own Switchroot Linux install and add it with SwitchPatcher (Firmware folder) or the control center (Drivers page).
+
+| File (Switchroot location) | Used by |
+|---|---|
+| `tegra21x_xusb_firmware` (`/lib/firmware`) | UEFI (USB) |
+| `brcmfmac4356A3-pcie.bin/.txt` (`/lib/firmware/brcm`) | Wi-Fi |
+| `BCM4356A3.hcd` (`/lib/firmware/brcm`) | Bluetooth |
+| the `nvidia/gm20b` set (linux-firmware) | GPU |
+
+## Control center (SwitchCenter)
+
+The app on the Switch (.NET 8, WinForms, ARM64). Since 0.11.0 it has a light look like the Windows 11 Settings app, with big page buttons along the bottom (on the left in landscape), and switches between Japanese and English.
+
+- **Overview:** the main readings, with 5-minute graphs
+- **Performance:** CPU profile, automatic or manual fan
+- **Display:** brightness, auto-rotation, GPU (experimental) on/off
+- **Power:** battery and USB-C state, power settings
+- **Drivers:** installed drivers, over-the-air updates of the drivers, the control center and the UEFI, firmware import
+- **Log:** activity log
 ## SwitchPatcher (PC tool for the SD)
 
-Put the Switch's SD in a PC, and SwitchPatcher installs the drivers, test mode and the control center into the Windows on the SD. It can also rewrite an ARM64 Windows image to the SD.
+Put the Switch's SD in a PC, and SwitchPatcher installs the drivers, test mode and the control center into the Windows on the SD. It can also rewrite an ARM64 Windows image to the SD, and add the hekate boot entry with the UEFI (`bl33.bin`) and your own firmware.
 
 - **Get it:** `SwitchPatcher-<version>-x64.zip` in the releases
 - **How to use:** `kits/Switch-Patcher/README-ja.md` (Japanese)
 - **Design:** `docs/Design-SwitchPatcher-ja.md` (Japanese)
-- **Status:** tested with a real SD and Switch (0.3.0, Windows 11 Arm64 22H2).
+- **Status:** since 0.7.0 a 6-step wizard (Before you start, SD card, What to do, What to add, hekate, Check and start). On a real SD and Switch, 0.6.1 made a new Windows 11 23H2 SD that boots. The 0.7.0 screens were checked on a PC; writing an SD with 0.7.0 is not tested yet.
 
 ## Blue screen stop codes
 
@@ -162,10 +190,10 @@ To add a new driver, add one line to the table in `release/Make-Release.ps1`.
 | Path | Contents |
 |---|---|
 | `drivers/` | Source and INF of each driver |
-| `kits/` | Install scripts and READMEs used on the Switch (the binaries are in the release ZIP) |
+| `kits/` | Install scripts and READMEs used on the Switch (the binaries are in the release ZIP). `Switch-Gpu` is the GPU test kit, `Switch-Sleep` the sleep investigation and power measurements |
 | `app/SwitchCenter/` | Control center (.NET 8, WinForms, win-arm64) |
 | `app/SwitchPatcher/` | SwitchPatcher (.NET 8, WinForms, win-x64, for the PC) |
-| `app/Shared/` | Release reading and checking, used by both |
+| `app/Shared/` | Shared by both: reading and checking releases, and the UI parts (`Ui.cs`) |
 | `tools/` | `Build-Driver.ps1` (builds KMDF drivers with clang-cl + lld-link and test-signs them), the test certificate's public key |
 | `release/` | `Make-Release.ps1` |
 | `docs/` | Design notes (Japanese) |

@@ -2,9 +2,9 @@
 
 [English](README.md) | 日本語
 
-Windows on ARM (ARM64) で動く、Nintendo Switch（Tegra210 / Erista）用のドライバーと、コントロールセンター（SwitchCenter）です。
+Windows on ARM (ARM64) で動く、Nintendo Switch（Tegra210 / Erista）用のドライバーと、コントロールセンター（SwitchCenter）、SD を作る PC 用の道具（SwitchPatcher）です。
 
-UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch) にあります。このリポジトリのドライバーは、そちらの UEFI（R367 以降）が DSDT に追加するデバイスを使います。
+UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch) にあります。このリポジトリのドライバーは、そちらの UEFI（R367 以降）が DSDT に追加するデバイスを使います。今の UEFI は hekate から起動する R448H で、このリポジトリのリリースに `bl33-R448H.bin` として付けています。
 
 ## ドライバー
 
@@ -12,23 +12,24 @@ UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-fo
 |---|---|---|---|
 | `tegra210gpio` | ACPI\SWOA0101 | R367 | GPIO コントローラー（GpioClx） |
 | `tegra210i2c` | ACPI\SWOA0201 | R370 | I2C コントローラー（SpbCx）。I2C1 / I2C3 / I2C5 |
-| `switchbattery` | ACPI\SWOA0301 | R371（USB-C は R378、テレビは R440H、電源なしのアダプターは R444H） | バッテリー（battc）、USB-C の抜き差しに合わせた VBUS・充電の切り替え。1.0.0.7 から、DP Alt に対応したハブをつなぐと DP Alt Mode に入り、switchdisplay に知らせる。1.0.0.8 から、電源なしのアダプター（Switch が電気を送る側）でも入る |
-| `switchfan` | ACPI\SWOA0401 | R372（明るさは R376） | 温度によるファンの制御、画面の明るさ、画面オフでのバックライトの消灯 |
+| `switchbattery` | ACPI\SWOA0301 | R371（USB-C は R378、テレビは R440H、電源なしのアダプターは R444H） | バッテリー（battc）、USB-C の抜き差しに合わせた VBUS・充電の切り替え。1.0.0.7 から、DP Alt に対応したハブをつなぐと DP Alt Mode に入り、switchdisplay に知らせる。1.0.0.8 から、電源なしのアダプター（Switch が電気を送る側）でも入る。1.0.0.10 で、電池の電流・消費電力・残り容量を 10 秒ごとに記録する（電力の測定用） |
+| `switchfan` | ACPI\SWOA0401 | R372（明るさは R376） | 温度によるファンの制御、画面の明るさ、画面オフでのバックライトの消灯。1.0.0.3 から、コントロールセンターで手動にできる（再起動すると自動に戻る。68 ℃ 以上では手動でも 100%） |
 | `switchtouch` | ACPI\SWOA0501 | R373 | タッチパネル（VHF の HID マルチタッチ） |
-| `switchpwrbtn` | ACPI\SWOA0601 | R374 | 電源ボタン（VHF の HID）。1.0.2.0 から、Windows の再起動で hekate に戻り（reboot-to-payload、Erista）、シャットダウンで電源が切れる（MAX77620）。説明は `drivers/SwitchPowerButton`（[日本語](drivers/SwitchPowerButton/README-ja.md)・[English](drivers/SwitchPowerButton/README.md)） |
-| `switchcpu` | ACPI\SWOA0701 | R375 | CPU のクロックのプロファイル（614〜1766 MHz）、温度による制限 |
+| `switchpwrbtn` | ACPI\SWOA0601 | R374 | 電源ボタン（VHF の HID）。1.0.2.0 から、Windows の再起動で hekate に戻り（reboot-to-payload、Erista）、シャットダウンで電源が切れる（MAX77620）。1.0.4.0 から、Windows の高速スタートアップを切っておき、「シャットダウン」が休止状態にならないようにする（残したいときは `switchpwrbtn\Parameters` の `FastStartup` = 1）。説明は `drivers/SwitchPowerButton`（[日本語](drivers/SwitchPowerButton/README-ja.md)・[English](drivers/SwitchPowerButton/README.md)） |
+| `switchcpu` | ACPI\SWOA0701 | R375 | CPU のクロックのプロファイル（614〜1766 MHz）、温度による制限。1.0.0.4 から、画面が消えている間は 614.4 MHz に下げる（`switchcpu\Parameters` の `ScreenOffLowPower` = 0 で止める） |
 | `switchrtc` | ACPI\SWOA0801 | R377 | 時計（MAX77620 の RTC を読み、ずれを覚えて時刻を合わせる） |
-| `switchbt` | ACPI\SWOA0B01 | R390 | Bluetooth（UART-D の BCM4356A3 を、Windows 標準の BthMini につなぐ）。3 Mbps。ファームウェアのパッチ `BCM4356A3.hcd` は各自で用意（配布しない）。今は電波がとても近くまでしか届かない（Wi-Fi 側が動いていないため） |
-| `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi。WPA2-Personalで接続、DHCP、インターネット接続。Wi-Fi 5（802.11ac）、866/866 Mbit/s。2026-11-08に実機確認：fast.com 下り55 Mbit/s・上り39 Mbit/s。ファームウェア `brcmfmac4356(A3)-pcie.bin/.txt` は各自で用意（動作確認済み 7.35.252.108）。`switchwlan.sys` 0.6.13 |
-| `switchaudio` | ACPI\SWOA0C01 | R403（R402 ならスピーカーだけ） | 音声。スピーカーとヘッドホンへの再生（PortCls WaveRT、48 kHz・16 ビット・ステレオ）。ヘッドホンを抜き差しすると自動で切り替わる。Windows に見える出力は「スピーカー」の1つで、音量も共通。マイクは無い。1.1.x で、USB-C のテレビへの出力「Digital Output」を別に加えた。テレビをつないでいるときだけ一覧に出る（Tegra の HDA、48 kHz・16 ビット・ステレオ。`switchdisplay` 1.6 が要る） |
+| `switchbt` | ACPI\SWOA0B01 | R390 | Bluetooth（UART-D の BCM4356A3 を、Windows 標準の BthMini につなぐ）。3 Mbps。ファームウェアのパッチ `BCM4356A3.hcd` は各自で用意（配布しない）。今は電波がとても近くまでしか届かない（原因を調べている） |
+| `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi。WPA2-Personal で接続、DHCP、インターネット接続、再起動後の自動接続。Wi-Fi 5（802.11ac）。速さは fast.com で下り約 55 Mbit/s・上り約 39 Mbit/s。本体の MAC アドレスを使う。ファームウェア `brcmfmac4356(A3)-pcie.bin/.txt` は各自で用意（動作確認済み 7.35.252.108） |
+| `switchaudio` | ACPI\SWOA0C01 | R403（R402 ならスピーカーだけ。hekate から起動するときは R445H 以降） | 音声。スピーカーとヘッドホンへの再生（PortCls WaveRT、48 kHz・16 ビット・ステレオ）。ヘッドホンを抜き差しすると自動で切り替わる。Windows に見える出力は「スピーカー」の1つで、音量も共通。マイクは無い。1.1.x で、USB-C のテレビへの出力「Digital Output」を別に加えた。テレビをつないでいるときだけ一覧に出る（Tegra の HDA、48 kHz・16 ビット・ステレオ。`switchdisplay` 1.6 が要る） |
 | `switchsensor` | ACPI\SWOA0901 | R379 | 傾きセンサー（画面の自動回転）。明るさセンサーは、この本体では見つからず使えていない |
-| `switchdisplay` | ACPI\SWOA0E01 | R408 | 内蔵パネルの表示（WDDM の表示専用ドライバー。Basic Display の代わり）。回転（設定と SwitchCenter の自動回転）。画面オフのときにパネルをスリープさせ、表示コントローラーも止める。描画は今までどおり CPU（GPU による高速化は無い）。入れ替えは次の起動のとき（`kits/Switch-Display`）。1.4.x で USB-C のテレビ出力（本体と同じ画面をテレビに映す。Windows に入ってからの抜き差し、回転にも追従）。1.4.2 で、1.2.0 から起動直後に止められていた（エラー 43）のを直した。1.5.0 で、テレビが対応していれば 1920x1080 で出す。1.6.x で、テレビに音も送る（`switchaudio` 1.1 と組み合わせる）。1.6.2 で、起動をすぐ繰り返したあとに起動ループよけが働いたままになる不具合を直した。1.7.0 で、テレビを2つ目の画面として使える（設定の「ディスプレイ」で、拡張・複製・テレビだけを選ぶ） |
+| `switchdisplay` | ACPI\SWOA0E01 | R408 | 内蔵パネルの表示（WDDM の表示専用ドライバー。Basic Display の代わり）。回転（設定と SwitchCenter の自動回転）。画面オフのときにパネルをスリープさせ、表示コントローラーも止める。入れ替えは次の起動のとき（`kits/Switch-Display`）。1.4.x で USB-C のテレビ出力。1.5.0 で、テレビが対応していれば 1920x1080 で出す。1.6.x で、テレビに音も送る（`switchaudio` 1.1 と組み合わせる）。1.7.0 で、テレビを2つ目の画面として使える（設定の「ディスプレイ」で、拡張・複製・テレビだけを選ぶ）。1.8.0 で、GPU のコピーエンジンで画面を送る道（`GpuPresent`）と、vblank で切り替えるダブルバッファ（`DoubleBuffer`）を足した（どちらも初期状態はオフ。コントロールセンターでオンにする）。1.10.1 で、ダブルバッファの 2 枚とも GPU から書けるメモリにした |
+| `switchgpu` | ACPI\SWOA0F01 | R447H | GPU（GM20B、Maxwell）。実験的で、初期状態はオフ。コントロールセンターの「画面」で「GPU で画面を描く」をオンにして再起動すると、画面の転送を GPU で行う。GPU を 10 秒使わないと電源を切り、必要になると入れ直す。GPU のファームウェア（linux-firmware の `nvidia/gm20b`）は各自で用意（配布しない）。アプリの描画（Direct3D・Vulkan）はまだ（開発中） |
 | `swoadiag` | —（読み込んだときだけ） | — | USB（XUSB）のレジスタを読むだけの診断用 |
 | `nvtsdhc` | ACPI\NVDA0101 | —（SD のローダーがデバイスを足す） | Windows 11 を SD から起動するための SD ホスト（sdport）。SwitchPatcher が SD に入れる（`kits/Switch-Sd`）。起動できないときは、ブルースクリーンに診断用のコードを出す（下の「ブルースクリーンのストップコード」） |
 
 ## テレビ出力（USB-C DisplayPort Alt Mode）
 
-- **要るもの:** DP Alt に対応した USB-C ハブ、または USB-C → HDMI アダプター（電源の有無はどちらでもよい）、UEFI R444H 以降、`switchbattery` 1.0.0.8、`switchdisplay` 1.7.0。テレビから音も出すときは `switchaudio` 1.1.3 も。
+- **要るもの:** DP Alt に対応した USB-C ハブ、または USB-C → HDMI アダプター（電源の有無はどちらでもよい）、UEFI R444H 以降、`switchbattery` 1.0.0.8 以降、`switchdisplay` 1.7.0 以降。テレビから音も出すときは `switchaudio` 1.1.3 以降も。
 - **できること:** テレビを2つ目の画面として使う。テレビの EDID に 1920x1080@60 があれば 1920x1080、無ければ 1280x720。設定の「ディスプレイ」で、拡張、複製（本体と同じ画面。横向きならテレビいっぱいに、縦向きなら中央に縮めて出す）、テレビだけに表示、を選べる。起動時からつないでいれば UEFI の画面から映り、Windows に入ってからつないでも映る。抜くと2つ目の画面は消える。音は、サウンドの出力の一覧で「Digital Output」を選ぶ（テレビをつないでいるときだけ出る）。48 kHz・ステレオ。
 - **今後実装する予定:**
   - Nintendo 純正のドックでの確認
@@ -37,11 +38,18 @@ UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-fo
 
 ## 動作を確かめた OS
 
+- Windows 11 Arm64 23H2（ビルド 22631）
 - Windows 11 Arm64 22H2（ビルド 22621）
 
 Windows のイメージとライセンスは、各自で用意してください。このリポジトリには、Windows は含まれていません。
 
 ## 入れ方
+
+### SwitchPatcher で入れる（おすすめ）
+
+Switch の SD を PC に挿して、SwitchPatcher で入れます（下の「SwitchPatcher」）。ドライバー、テスト署名の設定、コントロールセンター、hekate の起動項目と UEFI、ファームウェアを、まとめて SD に入れられます。新しい SD に Windows のイメージを入れることもできます。
+
+### 手で入れる
 
 1. [Releases](https://github.com/hayato41200/Windows-for-Switch-Drivers/releases) から、最新の `SwitchDrivers-<版>.zip` と `SwitchCenter-<版>-arm64.zip` を取ってくる。
 2. **テスト署名の準備（最初の1回だけ）:**
@@ -58,21 +66,41 @@ Windows のイメージとライセンスは、各自で用意してください
    8. RTC
    9. センサー
    10. Bluetooth（UEFI R390 以降。キットの README を見て、ファームウェアのパッチを入れる）
-4. **コントロールセンターを使う:** `SwitchCenter-<版>-arm64.zip` を展開して、`SwitchCenter.exe` を起動する。通知領域のアイコンから、次のことができる。
-   - CPU のプロファイル
-   - 画面の明るさ
-   - 状態の確認
-   - 電源の設定
-   - ドライバーの一覧
+   11. 音声（UEFI R403 以降。hekate から起動するときは R445H 以降）
+   12. Wi-Fi（UEFI R405 以降。ファームウェアを入れる）
+   13. 画面（UEFI R408 以降。次の起動で入れ替わる）
+   14. GPU（任意・実験的。UEFI R447H 以降。ファームウェアを入れる）
+4. **コントロールセンターを使う:** `SwitchCenter-<版>-arm64.zip` を展開して、`SwitchCenter.exe` を起動する。
 
+### ファームウェア
+
+ファームウェアは配布していません。自分の Switchroot Linux のインストールファイルから取り出して、SwitchPatcher の「ファームウェア」か、コントロールセンターの「ドライバー」タブで入れてください。
+
+| ファイル（Switchroot の場所） | 使うもの |
+|---|---|
+| `tegra21x_xusb_firmware`（`/lib/firmware`） | UEFI（USB） |
+| `brcmfmac4356A3-pcie.bin/.txt`（`/lib/firmware/brcm`） | Wi-Fi |
+| `BCM4356A3.hcd`（`/lib/firmware/brcm`） | Bluetooth |
+| `nvidia/gm20b` 一式（linux-firmware） | GPU |
+
+## コントロールセンター（SwitchCenter）
+
+Switch の上で動くアプリ（.NET 8、WinForms、ARM64）。0.11.0 から、Windows 11 の設定アプリに近い明るい見た目で、画面の下（横向きなら左）の大きなボタンでページを切り替える。日本語と英語を切り替えられる。
+
+- **概要:** 主な状態の数値と、5 分間のグラフ
+- **パフォーマンス:** CPU のプロファイル、ファンの自動・手動
+- **画面:** 明るさ、自動回転、GPU（実験的）のオン・オフ
+- **電源:** 電池と USB-C の状態、電源の設定
+- **ドライバー:** 入っているドライバーの一覧、ドライバー・コントロールセンター・UEFI の更新（OTA）、ファームウェアの取り込み
+- **記録:** 動作の記録
 ## SwitchPatcher（PC で SD に入れる道具）
 
-Switch の SD を PC に挿して、SD の Windows にドライバー、テストモード、コントロールセンターを入れる道具。ARM64 の Windows のイメージを、SD に入れ直すこともできる。
+Switch の SD を PC に挿して、SD の Windows にドライバー、テストモード、コントロールセンターを入れる道具。ARM64 の Windows のイメージを、SD に入れ直すこともできる。hekate の起動項目と UEFI（`bl33.bin`）、各自で用意したファームウェアも入れられる。
 
 - **入手:** リリースの `SwitchPatcher-<版>-x64.zip`
 - **使い方:** `kits/Switch-Patcher/README-ja.md`
 - **設計:** `docs/Design-SwitchPatcher-ja.md`
-- **状態:** 本物の SD と Switch で動作を確かめた（0.3.0、Windows 11 Arm64 22H2）。
+- **状態:** 0.7.0 から、6 つのステップのウィザード（はじめに → SD カード → すること → 入れるもの → hekate → 確認と開始）。本物の SD と Switch では、0.6.1 で Windows 11 23H2 の新しい SD を作り、起動するところまで確かめた。0.7.0 の見た目は PC で確かめたが、0.7.0 で SD に書き込むことはまだ確かめていない。
 
 ## ブルースクリーンのストップコード
 
@@ -164,10 +192,10 @@ GPIO と I2C は、ほかのドライバーが使っているので、その場�
 | 場所 | 内容 |
 |---|---|
 | `drivers/` | 各ドライバーのソースと INF |
-| `kits/` | Switch で使う導入スクリプトと README（バイナリはリリースの ZIP に入る） |
+| `kits/` | Switch で使う導入スクリプトと README（バイナリはリリースの ZIP に入る）。`Switch-Gpu` は GPU の試験キット、`Switch-Sleep` はスリープの調査と電力の測定 |
 | `app/SwitchCenter/` | コントロールセンター（.NET 8、WinForms、win-arm64） |
 | `app/SwitchPatcher/` | SwitchPatcher（.NET 8、WinForms、win-x64、PC 用） |
-| `app/Shared/` | 両方で使う、リリースの読み込みと確かめ |
+| `app/Shared/` | 両方で使う、リリースの読み込みと確かめ、画面の部品（`Ui.cs`） |
 | `tools/` | `Build-Driver.ps1`（clang-cl + lld-link で KMDF をビルドし、テスト署名する）、テスト証明書の公開鍵 |
 | `release/` | `Make-Release.ps1` |
 | `docs/` | 設計のメモ |
