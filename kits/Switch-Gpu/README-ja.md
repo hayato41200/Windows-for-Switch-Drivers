@@ -1,4 +1,4 @@
-# SwitchGpu 0.18.0 実機テストキット
+# SwitchGpu 0.19.1 実機テストキット
 
 Nintendo Switch（Erista）の GM20B を Windows ARM64 で起動し、描画、割り込み、停止を確認するキットです。UEFI の GPU0（`ACPI\SWOA0F01`）が必要です。E3 の割り込み試験は **R447H 以降**で実行できます。
 
@@ -22,6 +22,13 @@ Nintendo Switch（Erista）の GM20B を Windows ARM64 で起動し、描画、�
 | H1 (0.16.0) | `Resident.cmd`（または `F3On.cmd` → 再起動）→ `Mem.cmd` | 2 つのプロセスが、それぞれ自分の GPU VA 空間に 1 MiB を 2 つ確保し、CE2 でコピーして全バイトを照合する（40 回）。両方とも最初のバッファが同じ GPU VA `0x40000000` になるが、中身はそれぞれのプロセスのもの。相手の VA や確保していない範囲からのコピーは拒否される。3 つ目のプロセスは解放せずに終了し、VA 空間がドライバーに戻ることを確かめる。最後に `H1 RESULT PASS` が出れば成功。 |
 | H2a (0.17.0) | `Resident.cmd`（または `F3On.cmd` → 再起動）→ `Chan.cmd` | 2 つのプロセスが、それぞれ自分の GPU VA 空間に GPU チャネルを 1 本ずつ作る（chid 1〜4。カーネルの常駐チャネル chid 0 と同じランリストに並ぶ）。自分で書いたプッシュバッファー（CE2 の 1 MiB コピー）を 40 回出し、フェンスを待って全バイトを照合する。自分のメモリーの外にあるプッシュバッファーは拒否される。3 つ目のプロセスはチャネルを消さずに終了し、後片付けを確かめる。最後に `H2 RESULT PASS` が出れば成功。 |
 | H2c (0.18.0) | `Resident.cmd`（または `F3On.cmd` → 再起動）→ `Fault.cmd` | 無実のプロセスが 1 MiB のコピーを続けている間に、2 つ目のプロセスが未マップの VA を読ませて MMU fault を起こし、そのあと 3 つ目が書かれないセマフォを待って止まる。悪い 2 つは `0xC0000185`（FAULTED）を受け取り、チャネルを作り直すと正常に動く。無実のプロセスのデータは最後まで正しい。回復が 2 回以上記録され、最後に `H2c RESULT PASS` が出れば成功。 |
+| H3a (0.19.0) | `Resident.cmd`（または `F3On.cmd` → 再起動）→ `H3.cmd` | Mesa NVK 用のカーネルの窓口（`swgpu-uapi.h`）を試す。1 つの VM に 2 つのコンテキストを作り、同じメモリーを 2 つの VA に bind して、20 回のコピーを交互に照合する。カーネルの窓（0x18000000）への bind は拒否される。別名の VA を unbind してから読ませると MMU fault になり、GPU の再起動で回復する。そのコンテキストは FAULTED、もう 1 つは LOST になり、VM の表は残るので、新しいコンテキストでコピーが通る。後片付けを忘れたプロセスも片付く。最後に `H3 RESULT PASS` が出れば成功。 |
+| H3b (0.19.1) | `H3.cmd` が通ったあと → `Vk.cmd` | キットの `vulkan` フォルダーの vulkaninfo を、Mesa NVK（`vulkan_nouveau.dll`）で動かす。`VK_DRIVER_FILES` で NVK を指定するので、システムには何も入れず、登録もしない（管理者として動かしても VK_DRIVER_FILES が効くように、キットの vulkan-1.dll は LOADER_USE_UNSAFE_FILE_SEARCH を付けてビルドしてある。試験専用）。`NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1` も設定する（NVK はそのままでは Tegra を断るため）。最後に `Vk RESULT PASS`（GM20B が出る）が出れば成功。出力の全文は `C:\SwitchWOA-Vulkaninfo.txt`、Mesa のログは `C:\SwitchWOA-Mesa.txt`。 |
+| H4 (0.19.1) | `Vk.cmd` が通ったあと → `Tri.cmd` | キットの `vulkan\vkh4.exe` で、NVK を通して GPU に初めて仕事をさせる。(1) compute シェーダーで 4096 個の値（i*3+7）を書かせて確かめる。(2) 256x256 の画像に赤・緑・青の三角形を描き、PNG（`C:\SwitchWOA-Tri.png`）に保存して、いくつかの画素の色を確かめる。シェーダーは NAK（NVK のコンパイラー）がその場で GM20B 用に変換する。最後に `H4 RESULT PASS` が出れば成功で、終わると PNG が開く。出力は `C:\SwitchWOA-Tri.txt`、Mesa のログは `C:\SwitchWOA-Mesa.txt`。 |
+| H5 (0.19.4) | `Tri.cmd` が通ったあと → `Cube.cmd` | キットの `vulkan\vkcube.exe`（Khronos の回る立方体）を、NVK を通してウィンドウに描く。500x500 と 960x540 で 300 フレームずつ動かし、終わると自分で閉じる。D3D12 が無いので、1 フレームごとに GPU の画像を CPU でウィンドウにコピーして表示する。最後に `H5 RESULT PASS` と fps が出て、立方体がテクスチャー付きで正しく回っていれば成功。NVK と switchgpu のやり取りを `C:\SwitchWOA-Trace-*.txt` に記録し、ログは共有フォルダーの `logs` に送る。実機（2026-11-29）: 500x500 で約 107 fps、960x540 で約 59 fps。 |
+| H5 診断 | `Feat.cmd` / `CubeDump.cmd` | `Feat.cmd`: `vulkan\vkh5.exe` で、三角形に vkcube の機能を 1 つずつ足して試す（デプス、テクスチャー、UBO、動的 UBO、push constant、compute の UBO/SSBO、バッファーのデバイスアドレス、ポインターをたどる読み込み、BaseInstance。全 14 種類）。フォルトしたら、その都度ドライバーのフォルト記録（アドレス、種類、GR の例外）を残す。`CubeDump.cmd`: vkcube を 3 フレームだけ、GPU へのコマンドを全部解読して書き出しながら動かす（`NVK_DEBUG=push_dump,push_sync`）。 |
+| H6 (0.19.5) | `D3D.cmd` | Direct3D 11 → DXVK 2.7.1（ARM64 版、キットの `vulkan` に `d3d11.dll` / `dxgi.dll` など）→ Vulkan → NVK。`vulkan\d3dh6.exe` が画面に出さずに三角形を描き、定数バッファーで画面外へ動かして、画素を確かめる。シェーダーは Windows の `d3dcompiler_47.dll` でコンパイルする。最後に `H6 RESULT PASS` が出れば成功。PNG は `C:\SwitchWOA-D3D.png`、DXVK のログは `C:\SwitchWOA-DXVK`。DXVK はアプリにはベンダー ID を AMD（0x1002）と見せる（DXVK の標準の動き）。実機（2026-11-29）: PASS、画素は GTX 1060 と同じ。続けて `vulkan\d3dh6w.exe` が 800x480 のウィンドウで三角形を回す（DXGI の FLIP_DISCARD スワップチェーン、毎フレーム書き換える定数バッファー、600 フレーム）。最後に `H6W RESULT PASS` と fps が出れば成功。実機: 約 80 fps。 |
+| W0 (0.20.0) | `VkInstall.cmd` → `VkMulti.cmd`（外すときは `VkRemove.cmd`） | `VkInstall.cmd`: NVK を `C:\Program Files\SwitchWOA\Vulkan` にコピーして、Vulkan のドライバー（ICD）として登録する（`HKLM\SOFTWARE\Khronos\Vulkan\Drivers`）。Windows に Vulkan ローダーが無ければ、Khronos の標準のローダーを `System32` に入れる（入れたことを記録し、`VkRemove.cmd` のときだけ消す）。登録すると、キットの設定なしで、管理者のアプリも含めて Vulkan と DXVK のアプリが GM20B を使える。ドライバー 0.20.0 で NVK 用のコンテキストは 11 個（チャンネル 5〜15）になり、複数のアプリが同時に使える。`VkMulti.cmd`: キットの設定を使わずに、vulkaninfo の確認と、vkcube と d3dh6w の同時実行を行う。最後に `W0 RESULT PASS` が出れば成功。実機（2026-11-30〜12-01）: 2 つのアプリの同時実行は 3 回とも成功（d3dh6w は約 65〜69 fps、GPU の障害なし）。 |
 
 F4 の `DoubleBuffer` は既定で 0 です。`F4Off.cmd` と再起動で従来の単一バッファに戻ります。パネルの標準画面は1枚 3,686,400 バイトで、4.5 MiB の予約領域には2枚入らないため、2枚目を 4 GiB 未満の物理連続 WC メモリに確保します。TV は現在のラスタと同じサイズの WC バッファを追加します。1080p では1枚 8,294,400 バイトです。確保に失敗した出力は単一バッファで動作します。
 
@@ -92,3 +99,27 @@ GM20B では GR と CE2 が同じランリストを使うので、1 本のチャ
 - **記録**: `switchgpu\Parameters` の `H2Recoveries`、`H2LastReason`（1 fault、2 hang、3 reset、4 G1）、`H2LastCulprit`、`H2LastMmuFault`、`H2LastFaultInst`、`H2LastRecoverUs`、`H2LastRebuilt` など。`Fault.cmd` が最後にまとめて表示します。
 
 `Fault.cmd` の各プロセスの行は `F1:`（無実）・`F2:`（MMU fault）・`F3:`（ハング）で始まります。
+
+## H3a: NVK 用のカーネルの窓口（0.19.0）
+
+Mesa の NVK（Vulkan）を switchgpu の上で動かすための IOCTL です。定義は `drivers/SwitchGpu/src/swgpu-uapi.h`（MIT）にあり、Mesa 側の `nvkmd/swgpu` も同じヘッダーを使います。
+
+- **VM**: ハンドル 1 つにつき VM が 1 つ。VA は `0x20000000` から 512 GiB（`2^39`）。ページの表は使う 128 MiB ごとに作ります。`0x18000000` からの 128 MiB は、カーネルの窓（GR の共有バッファーと、コンテキストごとのページ）です。
+- **メモリー**: `0x22E044` で確保し、呼び出したプロセスにライトコンバインでマップします。GPU からは SMMU の IOVA `0x50000000`〜`0x80000000`（768 MiB）で見えます。`0x22E048` で解放すると、この VM でそのメモリーを指す PTE を全部消し、L2 と TLB を flush してからページを返します。
+- **bind**: `0x22E04C` で、VA の範囲にメモリーを結び付けます（PTE の kind も指定）。外すこともできます（最大 64 件ずつ）。
+- **コンテキスト**: `0x22E050` / `0x22E054`。GR ランリストのチャネル（chid 5〜7）で、VM のページディレクトリーを共有します。
+- **提出と待ち**: `0x22E058` で最大 32 個のプッシュバッファーを出すと、64 ビットのタイムラインの値が返ります。`0x22E05C` でその値まで待ちます（呼び出したプロセスの中で待ちます）。
+- **障害**: GPU の再起動が起きると、H3 のコンテキストは全部失われます（LOST、Vulkan の device lost）。原因になったコンテキストは FAULTED です。VM の表とメモリーは残ります。
+- **いまの制限**: コンテキストは全体で 3 つまで（BAR1 の USERD は 1 ページで chid 0〜7）。大きいページ（64/128 KiB）と sparse はまだありません。
+
+## 0.19.1 の修正（レビューで見つかったもの）
+
+- VM_BIND の範囲チェックのオーバーフロー（他人のメモリーやページテーブルを GPU に書かせられた）を直した。
+- PTE を消したのに L2/TLB の flush が失敗したときは、VM に「flush が残っている」と記録し、flush が済むまでページを返さない。MEM_FREE は BlitGate を最大 10 秒待つ。
+- CTX_CREATE が途中で失敗したときは、そのコンテキストの PTE を消して flush してからブロックを返す。
+- quarantine（止められない GPU 処理が残った状態）のあいだは、IOVA・ページ・SMMU の PTE を返さず、新しい VM、ページテーブル、コンテキストも作らない。
+- VM は呼び出したプロセスの中で作る（INFO / MEM_ALLOC / VM_BIND / CTX_CREATE の受付時）。閉じかけのハンドルには VM を作らない。
+- プロセスが終わるときに、そのプロセスの VM のユーザーマップを外す（ハンドルを別のプロセスに複製した場合の対策）。
+- 新しい SMMU の PTE を書いたら、次に GPU を使う前に PTC/TLB を flush する。
+- ハングの判定で、フェンスが進んだことも「進んだ」と数える。
+- GPU がリセットされた状態でも、H3 の IOCTL はハンドラーまで届き、結果を構造体で返す。

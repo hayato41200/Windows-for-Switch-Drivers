@@ -2,3 +2,4 @@
 *.sh text eol=lf
 *.cer binary
 *.EFI binary
+*.patch text eol=lf

@@ -1,0 +1,45 @@
+; H5 compute: buf[i] = i * 3 + k, k read from a Uniform buffer (binding 1)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %Buf 0 Offset 0
+               OpDecorate %Buf Block
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+               OpMemberDecorate %SB 0 Offset 0
+               OpDecorate %SB Block
+               OpDecorate %src DescriptorSet 0
+               OpDecorate %src Binding 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+     %v3uint = OpTypeVector %uint 3
+        %pin = OpTypePointer Input %v3uint
+        %gid = OpVariable %pin Input
+        %rta = OpTypeRuntimeArray %uint
+        %Buf = OpTypeStruct %rta
+       %pbuf = OpTypePointer StorageBuffer %Buf
+        %buf = OpVariable %pbuf StorageBuffer
+        %psu = OpTypePointer StorageBuffer %uint
+         %SB = OpTypeStruct %uint
+       %psrc = OpTypePointer Uniform %SB
+        %src = OpVariable %psrc Uniform
+        %pku = OpTypePointer Uniform %uint
+         %c0 = OpConstant %int 0
+         %c3 = OpConstant %uint 3
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %g = OpLoad %v3uint %gid
+          %x = OpCompositeExtract %uint %g 0
+         %kp = OpAccessChain %pku %src %c0
+          %k = OpLoad %uint %kp
+          %m = OpIMul %uint %x %c3
+          %v = OpIAdd %uint %m %k
+          %p = OpAccessChain %psu %buf %c0 %x
+               OpStore %p %v
+               OpReturn
+               OpFunctionEnd

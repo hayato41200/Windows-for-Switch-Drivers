@@ -32,6 +32,9 @@ if ($NoSign) {
     Copy-Item (Join-Path $Build 'switchgpu.cat') $kit
     Copy-Item (Join-Path $Root 'tools\cert\SwitchWOA-Test.cer') $kit
 }
+# H3: Vulkan test files (mesa\buildenv\package.ps1), if staged.
+$vk = Join-Path $Root 'build\Vulkan-arm64'
+if (Test-Path (Join-Path $vk 'vulkan_nouveau.dll')) { Copy-Item $vk (Join-Path $kit 'vulkan') -Recurse }
 $display = New-Item -ItemType Directory -Path (Join-Path $kit 'display')
 foreach ($ext in 'sys', 'cat', 'inf') { Copy-Item (Join-Path $displayKit "switchdisplay.$ext") $display.FullName }
 $zip = "$kit.zip"

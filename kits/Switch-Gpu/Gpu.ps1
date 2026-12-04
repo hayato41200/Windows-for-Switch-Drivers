@@ -24,6 +24,11 @@
                  VA space, submit their own CE2 pushbuffers and wait on fences.
   -Mode Fault  : H2c (0.18.0). One channel keeps copying while another causes an
                  MMU fault and a third hangs; both are blamed and the GPU recovers.
+  -Mode H3     : H3a (0.19.0). The NVK kernel interface: one VM, two contexts,
+                 bind/unbind, fences, a recovered fault, cleanup on exit.
+  -Mode Vk     : H3b. vulkaninfo through Mesa NVK (kit folder 'vulkan').
+  -Mode Cube   : H5. vkcube in a window (500x500 then 960x540, 300 frames each) through Mesa NVK.
+  -Mode Tri    : H4. vkh4.exe: compute shader + triangle through Mesa NVK, PNG to C:\SwitchWOA-Tri.png.
 
   Log: C:\SwitchWOA-Gpu.txt
   This file must stay ASCII: Windows PowerShell 5.1 reads it as the ANSI code page.
@@ -33,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -52,7 +57,7 @@ function Sum([string]$s) { Log $s }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an elevated (Administrator) prompt.'; exit 1 }
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-if ($Mode -notmatch 'Worker$') {   # H1 workers print to stdout; the parent writes the log
+if ($Mode -notmatch 'Worker$' -and $Mode -ne 'H3Leak') {   # H1 workers print to stdout; the parent writes the log
   Log ''
   Log "=== Gpu $Mode  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 }
@@ -893,6 +898,179 @@ public static class SwGpuH1 {
     log.Add(p + "RESULT " + (ok ? "PASS" : "FAIL"));
     return log.ToArray();
   }
+  // ---- H3a (0.19.0): NVK kernel interface (swgpu-uapi.h) ----
+  public const UInt32 H3Info = 0x22E040u, H3Alloc = 0x22E044u, H3Free = 0x22E048u, H3Bind = 0x22E04Cu;
+  public const UInt32 H3CtxCreate = 0x22E050u, H3CtxDestroy = 0x22E054u, H3Exec = 0x22E058u, H3Wait = 0x22E05Cu;
+  static byte[] CallB(SafeFileHandle h, UInt32 code, byte[] inb, int outLen, out int err) {
+    byte[] outb = new byte[Math.Max(outLen, 1)];
+    UInt32 got; err = 0;
+    if (!DeviceIoControl(h, code, inb, (UInt32)inb.Length, outb, (UInt32)outLen, out got, IntPtr.Zero))
+      err = Marshal.GetLastWin32Error();
+    return outb;
+  }
+  static void P32(byte[] b, int o, UInt32 v) { BitConverter.GetBytes(v).CopyTo(b, o); }
+  static void P64(byte[] b, int o, UInt64 v) { BitConverter.GetBytes(v).CopyTo(b, o); }
+  static UInt32 G32(byte[] b, int o) { return BitConverter.ToUInt32(b, o); }
+  static UInt64 G64(byte[] b, int o) { return BitConverter.ToUInt64(b, o); }
+  public class H3Mem { public UInt32 Handle; public UInt64 Size; public IntPtr Cpu; public int Err; }
+  static H3Mem MemAlloc(SafeFileHandle h, UInt64 size) {
+    byte[] b = new byte[32]; P32(b, 0, 1u); P64(b, 8, size);
+    int err; byte[] o = CallB(h, H3Alloc, b, 32, out err);
+    H3Mem m = new H3Mem(); m.Err = err;
+    if (err == 0) { m.Handle = G32(o, 16); m.Size = G64(o, 8); m.Cpu = new IntPtr((long)G64(o, 24)); }
+    return m;
+  }
+  static int MemFree(SafeFileHandle h, UInt32 handle) {
+    byte[] b = new byte[8]; P32(b, 0, 1u); P32(b, 4, handle);
+    int err; CallB(h, H3Free, b, 0, out err); return err;
+  }
+  // ops: {op, mem, va, size}
+  static UInt32 Bind(SafeFileHandle h, UInt32 op, UInt32 mem, UInt64 va, UInt64 size) {
+    byte[] b = new byte[16 + 64 * 40]; P32(b, 0, 1u); P32(b, 4, 1u);
+    P32(b, 16, op); P32(b, 20, mem); P64(b, 24, va); P64(b, 32, size); P64(b, 40, 0u); P32(b, 48, 0u);
+    int err; byte[] o = CallB(h, H3Bind, b, b.Length, out err);
+    return err != 0 ? 0xE0000000u | (UInt32)err : G32(o, 8);
+  }
+  static UInt32 CtxCreate(SafeFileHandle h, out UInt32 ctx) {
+    DateTime end = DateTime.Now.AddSeconds(20);
+    while (true) {
+      byte[] b = new byte[16]; P32(b, 0, 1u); P32(b, 4, 0x1Fu);
+      int err; byte[] o = CallB(h, H3CtxCreate, b, 16, out err);
+      ctx = err == 0 ? G32(o, 8) : 0u;
+      UInt32 r = err != 0 ? 0xE0000000u | (UInt32)err : G32(o, 12);
+      if ((err == 170 || r == StNotReady) && DateTime.Now < end) { Thread.Sleep(err == 170 ? 2 : 100); continue; }
+      return r;
+    }
+  }
+  static int CtxDestroy(SafeFileHandle h, UInt32 ctx) {
+    byte[] b = new byte[8]; P32(b, 0, 1u); P32(b, 4, ctx);
+    int err; CallB(h, H3CtxDestroy, b, 0, out err); return err;
+  }
+  static UInt32 Exec(SafeFileHandle h, UInt32 ctx, UInt64 va, UInt32 dw, out UInt64 fence) {
+    DateTime end = DateTime.Now.AddSeconds(5);
+    while (true) {
+      byte[] b = new byte[24 + 32 * 16]; P32(b, 0, 1u); P32(b, 4, ctx); P32(b, 8, 1u);
+      P64(b, 24, va); P32(b, 32, dw); P32(b, 36, 0u);
+      int err; byte[] o = CallB(h, H3Exec, b, b.Length, out err);
+      fence = err == 0 ? G64(o, 16) : 0u;
+      UInt32 r = err != 0 ? 0xE0000000u | (UInt32)err : G32(o, 12);
+      if ((err == 170 || r == 0x80000011u) && DateTime.Now < end) { Thread.Sleep(1); continue; }
+      return r;
+    }
+  }
+  static UInt32 H3WaitFence(SafeFileHandle h, UInt32 ctx, UInt64 fence, UInt32 ms, out UInt64 done) {
+    byte[] b = new byte[32]; P32(b, 0, 1u); P32(b, 4, ctx); P64(b, 8, fence); P32(b, 16, ms);
+    int err; byte[] o = CallB(h, H3Wait, b, 32, out err);
+    done = err == 0 ? G64(o, 24) : 0u;
+    return err != 0 ? 0xE0000000u | (UInt32)err : G32(o, 20);
+  }
+  // CE2 copy with 64-bit VAs, CE semaphore + host acquire in the push memory.
+  static int BuildCopy64(IntPtr push, UInt64 pushVa, UInt64 src, UInt64 dst, UInt32 bytes, UInt32 payload) {
+    UInt64 sem = pushVa + 0xF000u;
+    UInt32[] w = new UInt32[] {
+      0x60010000u | (4u << 13), 0xB0B5u,
+      M(4, 0x240, 3), (UInt32)(sem >> 32), (UInt32)sem, payload,
+      M(4, 0x400, 8), (UInt32)(src >> 32), (UInt32)src, (UInt32)(dst >> 32), (UInt32)dst, 4096u, 4096u, 4096u, bytes / 4096u,
+      M(4, 0x300, 1), 0x38Eu,
+      M(0, 0x10, 4), (UInt32)(sem >> 32), (UInt32)sem, payload, 1u };
+    byte[] b = new byte[w.Length * 4]; Buffer.BlockCopy(w, 0, b, 0, b.Length);
+    Marshal.Copy(b, 0, push, b.Length);
+    Marshal.WriteInt32(push, 0xF000, 0);
+    return w.Length;
+  }
+  static bool H3Copy(SafeFileHandle h, UInt32 ctx, H3Mem push, UInt64 pushVa, UInt64 src, UInt64 dst, UInt32 bytes,
+                     UInt32 payload, List<string> log, string what, out UInt32 waitResult) {
+    int n = BuildCopy64(push.Cpu, pushVa, src, dst, bytes, payload);
+    UInt64 fence, done;
+    UInt32 r = Exec(h, ctx, pushVa, (UInt32)n, out fence);
+    waitResult = 0xFFFFFFFFu;
+    if (r != 0u) { log.Add("H3: " + what + ": exec result " + X(r)); return false; }
+    waitResult = H3WaitFence(h, ctx, fence, 10000u, out done);
+    if (waitResult != 0u) { log.Add("H3: " + what + String.Format(": wait result {0}, fence {1}, completed {2}", X(waitResult), fence, done)); return false; }
+    return true;
+  }
+  public static string[] H3Test(bool leak) {
+    List<string> log = new List<string>();
+    bool ok = true;
+    SafeFileHandle h = null;
+    const UInt32 MiB = 1u << 20;
+    try {
+      h = Open();
+      int err;
+      byte[] info = CallB(h, H3Info, new byte[112], 112, out err);
+      if (err != 0) { log.Add("H3: INFO failed, Win32 " + err + " (switchgpu 0.19.0 or later required)"); log.Add("H3: RESULT FAIL"); return log.ToArray(); }
+      log.Add(String.Format("H3: driver {0}, chipset {1}, GPC/TPC {2}/{3}, SM {4}, resident {5}, VA {6}-{7}, memory {8} MiB, timestamp {9}, classes 3D {10} compute {11} copy {12}",
+        X(G32(info, 4)), X(G32(info, 8)), G32(info, 12), G32(info, 16), G32(info, 20), G32(info, 24),
+        "0x" + G64(info, 32).ToString("X"), "0x" + G64(info, 40).ToString("X"), G64(info, 48) >> 20, G64(info, 56),
+        X(G32(info, 64)), X(G32(info, 68)), X(G32(info, 72))));
+      H3Mem src = MemAlloc(h, MiB), dst = MemAlloc(h, MiB), push = MemAlloc(h, 64 * 1024);
+      if (src.Err != 0 || dst.Err != 0 || push.Err != 0) { log.Add("H3: MEM_ALLOC failed"); log.Add("H3: RESULT FAIL"); return log.ToArray(); }
+      const UInt64 VA_SRC = 0x100000000ul, VA_ALIAS = 0x7F00000000ul, VA_DST = 0x300000000ul, VA_PUSH = 0x400000000ul;
+      UInt32 b1 = Bind(h, 1u, src.Handle, VA_SRC, MiB), b2 = Bind(h, 1u, src.Handle, VA_ALIAS, MiB);
+      UInt32 b3 = Bind(h, 1u, dst.Handle, VA_DST, MiB), b4 = Bind(h, 1u, push.Handle, VA_PUSH, 64 * 1024);
+      log.Add(String.Format("H3: bind src at 0x{0:X} and 0x{1:X} (alias), dst at 0x{2:X}, push at 0x{3:X}: {4} {5} {6} {7}",
+        VA_SRC, VA_ALIAS, VA_DST, VA_PUSH, X(b1), X(b2), X(b3), X(b4)));
+      ok = b1 == 0u && b2 == 0u && b3 == 0u && b4 == 0u;
+      UInt32 bad = Bind(h, 1u, src.Handle, 0x18000000ul, MiB);
+      log.Add("H3: bind into the kernel window (0x18000000): " + (bad != 0u ? "refused (OK)" : "NOT refused"));
+      ok &= bad != 0u;
+      UInt32 ca, cb;
+      UInt32 ra = CtxCreate(h, out ca), rb = CtxCreate(h, out cb);
+      log.Add(String.Format("H3: two contexts on one VM: {0} (chid {1}), {2} (chid {3})", X(ra), ca, X(rb), cb));
+      if (ra != 0u || rb != 0u) { if (ra == StNotReady) log.Add("H3: GPU is not resident: run Resident.cmd, or F3On.cmd and restart"); ok = false; }
+      UInt32 wr;
+      if (ok) {
+        int good = 0;
+        for (int r = 0; r < 20 && ok; ++r) {
+          Fill(src.Cpu, (int)MiB, 4, r);
+          Marshal.Copy(new byte[MiB], 0, dst.Cpu, (int)MiB);
+          bool useB = (r & 1) != 0;
+          ok = H3Copy(h, useB ? cb : ca, push, VA_PUSH, useB ? VA_ALIAS : VA_SRC, VA_DST, MiB, 0xC3000000u | (UInt32)r, log,
+                      String.Format("round {0} (context {1}, from {2})", r, useB ? "B" : "A", useB ? "alias" : "src"), out wr);
+          if (ok && Compare(src.Cpu, 0, dst.Cpu, 0, (int)MiB) >= 0) { log.Add("H3: round " + r + ": data MISMATCH"); ok = false; }
+          if (ok) ++good;
+        }
+        log.Add(String.Format("H3: {0}/20 rounds of 1 MiB copied, alternating the two contexts and the two VAs of the same memory", good));
+      }
+      if (ok) {
+        UInt32 ub = Bind(h, 2u, 0u, VA_ALIAS, MiB);
+        log.Add("H3: unbind the alias: " + X(ub));
+        DateTime t0 = DateTime.Now;
+        bool copied = H3Copy(h, cb, push, VA_PUSH, VA_ALIAS, VA_DST, 4096u, 0xC3FF0000u, log, "copy from the unbound alias", out wr);
+        log.Add(String.Format("H3: copy from the unbound VA after {0:F1} s: {1}", (DateTime.Now - t0).TotalSeconds,
+          !copied && wr == StFaulted ? "context faulted as expected (OK)" : (copied ? "NOT faulted" : "result " + X(wr))));
+        ok &= !copied && wr == StFaulted;
+        UInt64 f2;
+        UInt32 ex = Exec(h, ca, VA_PUSH, 1u, out f2);
+        log.Add("H3: the other context after the GPU restart: " + (ex == 0xC00002B6u ? "lost as expected (OK)" : "result " + X(ex)));
+        ok &= ex == 0xC00002B6u;
+        CtxDestroy(h, ca); CtxDestroy(h, cb);
+        UInt32 cc; UInt32 rc = CtxCreate(h, out cc);
+        log.Add(String.Format("H3: new context on the same VM: {0} (chid {1})", X(rc), cc));
+        if (rc == 0u) {
+          Fill(src.Cpu, (int)MiB, 4, 99);
+          bool again = H3Copy(h, cc, push, VA_PUSH, VA_SRC, VA_DST, MiB, 0xC3AA0000u, log, "copy after recovery", out wr) &&
+                       Compare(src.Cpu, 0, dst.Cpu, 0, (int)MiB) < 0;
+          log.Add("H3: VM tables survived the restart, copy on the new context: " + (again ? "OK" : "FAILED"));
+          ok &= again;
+          if (!leak) CtxDestroy(h, cc);
+        } else ok = false;
+      }
+      if (leak) {
+        keep = h; h = null;
+        log.Add("H3: leaving without CTX_DESTROY / MEM_FREE: process exit must clean up");
+      } else {
+        foreach (H3Mem m in new H3Mem[] { src, dst, push }) if (MemFree(h, m.Handle) != 0) { log.Add("H3: MEM_FREE failed"); ok = false; }
+      }
+    } catch (Exception e) {
+      log.Add("H3: error: " + e.Message);
+      ok = false;
+    } finally {
+      if (h != null) h.Dispose();
+    }
+    log.Add("H3: RESULT " + (ok ? "PASS" : "FAIL"));
+    return log.ToArray();
+  }
 }
 '@
   if (-not ('SwGpuH1' -as [type])) { Add-Type -TypeDefinition $src -Language CSharp }
@@ -1013,10 +1191,533 @@ function Invoke-H2Fault {
   Sum ('H2c RESULT ' + $(if ($pass) { 'PASS: a faulting and a hanging channel were blamed and recovered while another process kept its data correct' } else { 'FAIL (see the lines above)' }))
 }
 
+function Invoke-H3 {
+  # H3a (0.19.0): the kernel interface Mesa NVK will use (swgpu-uapi.h).
+  Initialize-H1
+  $lines = [SwGpuH1]::H3Test($false)
+  foreach ($l in $lines) { Sum $l }
+  $pass = [bool]($lines -match 'RESULT PASS')
+  $ps = Join-Path $PSHOME 'powershell.exe'
+  $self = $MyInvocation.PSCommandPath
+  if (-not $self) { $self = Join-Path $Here 'Gpu.ps1' }
+  $out = Join-Path $env:TEMP 'swgpu-h3-leak.txt'
+  Remove-Item $out -ErrorAction SilentlyContinue
+  $q0 = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  $c0 = if ($null -ne $q0.H3Cleanups) { [int]$q0.H3Cleanups } else { 0 }
+  $p = Start-Process -FilePath $ps -PassThru -NoNewWindow -RedirectStandardOutput $out `
+    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $self + '"'), '-Mode', 'H3Leak')
+  if (-not $p.WaitForExit(240000)) { $p.Kill(); $pass = $false }
+  foreach ($l in @(Get-Content $out -ErrorAction SilentlyContinue)) { Sum ('leak process: ' + $l) }
+  Start-Sleep -Milliseconds 500
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  $c1 = if ($null -ne $q.H3Cleanups) { [int]$q.H3Cleanups } else { 0 }
+  Sum ('H3 driver: cleanups this run {0}; last context create {1}; recoveries {2}, last culprit chid {3}, reason {4}, {5} us' -f ($c1 - $c0), (Hex $q.H3LastCtxCreate), $q.H2Recoveries, $q.H2LastCulprit, $q.H2LastReason, $q.H2LastRecoverUs)
+  if (($c1 - $c0) -lt 2) { Sum 'H3 expected the test process and the leaking process to be cleaned up'; $pass = $false }
+  Sum ('H3 RESULT ' + $(if ($pass) { 'PASS: two contexts shared one VM, aliases and unbind worked, a fault was recovered and the VM survived' } else { 'FAIL (see the lines above)' }))
+}
+
+function Invoke-Vk {
+  # H3b: Mesa NVK on switchgpu. vulkaninfo from the kit with the NVK ICD chosen
+  # through VK_DRIVER_FILES: nothing is installed or registered on the system.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'vulkaninfo.exe'
+  if (-not (Test-Path $exe)) { Sum 'Vk: the kit has no vulkan folder (vulkaninfo.exe, vulkan-1.dll, vulkan_nouveau.dll)'; return }
+  $out = 'C:\SwitchWOA-Vulkaninfo.txt'
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error,warn,driver'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'   # NVK refuses Tegra by default
+  $env:MESA_LOG = 'file'
+  $env:MESA_LOG_FILE = 'C:\SwitchWOA-Mesa.txt'
+  Remove-Item $out, 'C:\SwitchWOA-Mesa.txt' -ErrorAction SilentlyContinue
+  foreach ($args2 in @(@('--summary'), @())) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = ($args2 -join ' ')
+    $psi.WorkingDirectory = $vk
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
+    $stderr = $p.StandardError.ReadToEndAsync()
+    $finished = $p.WaitForExit(120000)
+    if (-not $finished) { $p.Kill(); Sum ('Vk: vulkaninfo {0} did not finish in 120 s (stopped)' -f $psi.Arguments) }
+    $text = $stdout.Result + "`r`n--- stderr ---`r`n" + $stderr.Result
+    Add-Content -Path $out -Value ("===== vulkaninfo " + $psi.Arguments + " (exit " + $(if ($finished) { $p.ExitCode } else { 'killed' }) + ")") -Encoding UTF8
+    Add-Content -Path $out -Value $text -Encoding UTF8
+    if ($args2.Count -gt 0) {
+      foreach ($l in ($text -split "`r?`n")) {
+        if ($l -match 'deviceName|driverName|driverInfo|apiVersion|deviceType|conformanceVersion|ERROR|error|NVK|nouveau|loader') { Sum ('  ' + $l.Trim()) }
+      }
+      $found = $text -match 'GM20B'
+      Sum ('Vk RESULT ' + $(if ($found) { 'PASS: vulkaninfo lists the GM20B through Mesa NVK' } else { 'FAIL: GM20B not listed (see ' + $out + ')' }))
+    }
+  }
+  if (Test-Path 'C:\SwitchWOA-Mesa.txt') { Sum 'Vk: Mesa log:'; Get-Content 'C:\SwitchWOA-Mesa.txt' -TotalCount 40 | ForEach-Object { Sum ('  ' + $_) } }
+  Sum ('Vk: full output in ' + $out)
+}
+
+function Invoke-Tri {
+  # H4: first GPU work through Mesa NVK. vkh4.exe runs a compute shader
+  # (buf[i] = i*3+7) and draws a red/green/blue triangle into an offscreen
+  # image, writes it as PNG and checks pixels. Nothing is installed.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'vkh4.exe'
+  if (-not (Test-Path $exe)) { Sum 'Tri: the kit has no vulkan\vkh4.exe'; return }
+  $png = 'C:\SwitchWOA-Tri.png'
+  $log = 'C:\SwitchWOA-Tri.txt'
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error,warn'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:MESA_LOG = 'file'
+  $env:MESA_LOG_FILE = 'C:\SwitchWOA-Mesa.txt'
+  Remove-Item $png, $log, 'C:\SwitchWOA-Mesa.txt' -ErrorAction SilentlyContinue
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe
+  $psi.Arguments = '"' + $png + '"'
+  $psi.WorkingDirectory = $vk
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $stdout = $p.StandardOutput.ReadToEndAsync()
+  $stderr = $p.StandardError.ReadToEndAsync()
+  $finished = $p.WaitForExit(180000)
+  if (-not $finished) { $p.Kill(); Sum 'Tri: vkh4.exe did not finish in 180 s (stopped)' }
+  $text = $stdout.Result + "`r`n--- stderr ---`r`n" + $stderr.Result
+  Set-Content -Path $log -Value $text -Encoding UTF8
+  $pass = $false
+  foreach ($l in ($stdout.Result -split "`r?`n")) {
+    if ($l -ne '') { Sum $l }
+    if ($l -match '^H4 RESULT PASS') { $pass = $true }
+  }
+  foreach ($l in ($stderr.Result -split "`r?`n")) { if ($l -match 'ERROR|error|NVK|fault|assert') { Sum ('  ' + $l.Trim()) } }
+  if (-not $finished) { Sum 'H4 RESULT FAIL (timeout)' }
+  elseif (-not ($stdout.Result -match 'H4 RESULT')) { Sum ('H4 RESULT FAIL: vkh4.exe exited with 0x{0:X8} before the end' -f $p.ExitCode) }
+  if (Test-Path 'C:\SwitchWOA-Mesa.txt') { Sum 'Tri: Mesa log:'; Get-Content 'C:\SwitchWOA-Mesa.txt' -TotalCount 40 | ForEach-Object { Sum ('  ' + $_) } }
+  Sum ('Tri: output in ' + $log + $(if (Test-Path $png) { ', image ' + $png } else { '' }))
+  if (Test-Path $png) { try { Start-Process -FilePath $png } catch { } }
+}
+
+function Invoke-Cube([bool]$Dump = $false) {
+  # H5: vkcube in a window through Mesa NVK. The Windows WSI path without
+  # D3D12 copies each frame with the CPU (StretchBlt). vkcube stops by itself
+  # after $frames frames; the frame rate comes from the wall time.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'vkcube.exe'
+  if (-not (Test-Path $exe)) { Sum 'Cube: the kit has no vulkan\vkcube.exe'; return }
+  $frames = 300
+  $sizes = @(@(500, 500), @(960, 540))
+  if ($Dump) {
+    # Every pushbuffer decoded to stderr, each submit waited for: the faulting one is the last dump.
+    $frames = 3; $sizes = @(,@(500, 500))
+    $env:NVK_DEBUG = 'push_dump,push_sync'
+  } else { Remove-Item Env:NVK_DEBUG -ErrorAction SilentlyContinue }
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:MESA_LOG = 'file'
+  $env:MESA_LOG_FILE = 'C:\SwitchWOA-Mesa.txt'
+  $env:RUST_BACKTRACE = '1'
+  Remove-Item 'C:\SwitchWOA-Mesa.txt', 'C:\SwitchWOA-Cube.txt' -ErrorAction SilentlyContinue
+  foreach ($size in $sizes) {
+    $trace = 'C:\SwitchWOA-Trace-{0}.txt' -f $size[0]
+    Remove-Item $trace -ErrorAction SilentlyContinue
+    $env:SWGPU_TRACE = $trace
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = ('--c {0} --width {1} --height {2}' -f $frames, $size[0], $size[1])
+    $psi.WorkingDirectory = $vk
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    # Stop early when the driver trace stops growing for 20 s (stuck).
+    $finished = $false; $lastLen = -1; $still = 0; $stuck = $false
+    while ($sw.Elapsed.TotalSeconds -lt 300) {
+      if ($p.WaitForExit(2000)) { $finished = $true; break }
+      $len = 0; try { $len = (Get-Item $trace -ErrorAction Stop).Length } catch { }
+      if ($len -eq $lastLen) { $still += 2 } else { $still = 0; $lastLen = $len }
+      if ($still -ge 20) { $stuck = $true; break }
+    }
+    $sw.Stop()
+    if (-not $finished) {
+      if ($stuck) { Sum ('Cube {0}x{1}: no GPU activity for 20 s after {2:N1} s (stuck)' -f $size[0], $size[1], $sw.Elapsed.TotalSeconds) }
+      $p.Kill(); [void]$p.WaitForExit(5000)
+    }
+    $text = $so.Result + "`r`n--- stderr ---`r`n" + $se.Result
+    Add-Content -Path 'C:\SwitchWOA-Cube.txt' -Value ('===== vkcube ' + $psi.Arguments) -Encoding UTF8
+    Add-Content -Path 'C:\SwitchWOA-Cube.txt' -Value $text -Encoding UTF8
+    $tail = @(($so.Result + "`n" + $se.Result) -split "`r?`n" | Where-Object { $_ -ne '' })
+    if ($tail.Count -gt 25) { $tail = $tail[($tail.Count - 25)..($tail.Count - 1)] }
+    $sec = $sw.Elapsed.TotalSeconds
+    if (-not $finished) {
+      $tail | ForEach-Object { Sum ('  ' + $_) }
+      Sum ('Cube {0}x{1}: did not finish {2} frames in 300 s (stopped)' -f $size[0], $size[1], $frames)
+      Sum 'H5 RESULT FAIL (timeout)'
+      break
+    }
+    if ($p.ExitCode -ne 0) {
+      Sum ('Cube {0}x{1}: vkcube exited with 0x{2:X8} after {3:N1} s' -f $size[0], $size[1], $p.ExitCode, $sec)
+      Sum 'Cube: last output lines of vkcube:'
+      $tail | ForEach-Object { Sum ('  ' + $_) }
+      Sum 'H5 RESULT FAIL'
+      break
+    }
+    Sum ('Cube {0}x{1}: {2} frames in {3:N1} s = {4:N1} fps (including start-up)' -f $size[0], $size[1], $frames, $sec, ($frames / $sec))
+    if ($size[0] -eq 960) { Sum 'H5 RESULT PASS (check that the cube turned smoothly and looked right)' }
+  }
+  if (Test-Path 'C:\SwitchWOA-Mesa.txt') { Sum 'Cube: Mesa log:'; Get-Content 'C:\SwitchWOA-Mesa.txt' -TotalCount 40 | ForEach-Object { Sum ('  ' + $_) } }
+  Sum 'Cube: full vkcube output in C:\SwitchWOA-Cube.txt, driver trace in C:\SwitchWOA-Trace-*.txt'
+  # Driver recovery state (fault address, GR/PBDMA status) from the trace values.
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  if ($q) {
+    $lines = @()
+    foreach ($n in ($q.PSObject.Properties | Where-Object { $_.Name -like 'H2Recover*' -or $_.Name -like 'H2Last*' -or $_.Name -like 'H3Last*' } | Sort-Object Name)) {
+      $lines += ('{0} = {1}' -f $n.Name, (Hex $n.Value))
+    }
+    $dv = 'unknown'
+    try { $dv = (Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceID -like 'ACPI\SWOA0F01*' } | Select-Object -First 1).DriverVersion } catch { }
+    $lines = @('switchgpu driver version ' + $dv) + $lines
+    Sum ('Cube: switchgpu driver version ' + $dv)
+    Set-Content -Path 'C:\SwitchWOA-CubeDriver.txt' -Value $lines -Encoding ascii
+    Sum ('Cube: driver recoveries {0}, last reason {1}, culprit chid {2}, MMU fault {3} at {4}:{5} info {6}' -f $q.H2Recoveries, $q.H2LastReason, $q.H2LastCulprit, (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo))
+  }
+  Send-Logs @($Log, 'C:\SwitchWOA-Cube.txt', 'C:\SwitchWOA-Mesa.txt', 'C:\SwitchWOA-Trace-500.txt', 'C:\SwitchWOA-Trace-960.txt', 'C:\SwitchWOA-CubeDriver.txt')
+}
+
+function Send-Logs([string[]]$Files) {
+  # Copy logs to <share>\logs on the PC (the share GetKit used), if reachable.
+  $saved = Join-Path $Here 'share.txt'
+  if (-not (Test-Path $saved)) { return }
+  $share = (Get-Content $saved -TotalCount 1).Trim()
+  try {
+    $dst = Join-Path $share 'logs'
+    if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force $dst | Out-Null }
+    $n = 0
+    foreach ($f in $Files) { if (Test-Path $f) { Copy-Item $f $dst -Force; $n++ } }
+    Set-Content -Path (Join-Path $dst 'LAST.txt') -Value ('Gpu ' + $Mode + ' ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding ascii
+    Sum ('logs: {0} file(s) copied to {1}' -f $n, $dst)
+  } catch { Sum ('logs: could not copy to the PC share: ' + $_.Exception.Message) }
+}
+
+$VkIcdDir = Join-Path $env:ProgramFiles 'SwitchWOA\Vulkan'
+$VkIcdKey = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+
+function Invoke-VkInstall {
+  # W0: register Mesa NVK as the system Vulkan driver (ICD) so apps use the
+  # GM20B without the kit. Files go to Program Files; the Khronos loader is
+  # put into System32 only when Windows has none (a marker file records that).
+  $src = Join-Path $Here 'vulkan'
+  foreach ($f in @('vulkan_nouveau.dll', 'nouveau_icd.json', 'NOTICE-vulkan.txt')) {
+    if (-not (Test-Path (Join-Path $src $f))) { Sum ('VkInstall: the kit has no vulkan\' + $f); return }
+  }
+  New-Item -ItemType Directory -Force $VkIcdDir | Out-Null
+  foreach ($f in @('vulkan_nouveau.dll', 'nouveau_icd.json', 'NOTICE-vulkan.txt')) {
+    try { Copy-Item (Join-Path $src $f) $VkIcdDir -Force -ErrorAction Stop }
+    catch { Sum ('VkInstall: could not copy ' + $f + ' (close Vulkan apps and try again): ' + $_.Exception.Message); return }
+  }
+  $json = Join-Path $VkIcdDir 'nouveau_icd.json'
+  if (-not (Test-Path $VkIcdKey)) { New-Item -Path $VkIcdKey -Force | Out-Null }
+  New-ItemProperty -Path $VkIcdKey -Name $json -Value 0 -PropertyType DWord -Force | Out-Null
+  Sum ('VkInstall: ICD registered: ' + $json)
+  $sysLoader = Join-Path $env:windir 'System32\vulkan-1.dll'
+  $marker = Join-Path $VkIcdDir 'installed-system-loader.txt'
+  if (-not (Test-Path $sysLoader)) {
+    Copy-Item (Join-Path $src 'system\vulkan-1.dll') $sysLoader
+    Set-Content -Path $marker -Value 'SwitchWOA put vulkan-1.dll into System32; VkRemove deletes it.' -Encoding ascii
+    Sum ('VkInstall: Windows had no Vulkan loader; installed the Khronos loader to ' + $sysLoader)
+  } elseif (Test-Path $marker) {
+    try { Copy-Item (Join-Path $src 'system\vulkan-1.dll') $sysLoader -Force -ErrorAction Stop; Sum 'VkInstall: updated the Khronos loader in System32 (installed by SwitchWOA)' }
+    catch { Sum 'VkInstall: the System32 loader is in use; kept the old one' }
+  } else {
+    Sum ('VkInstall: Windows already has ' + $sysLoader + ' (kept)')
+  }
+  Sum 'VkInstall: done. VkRemove.cmd undoes it.'
+  Send-Logs @($Log)
+}
+
+function Invoke-VkRemove {
+  if (Test-Path $VkIcdKey) {
+    $json = Join-Path $VkIcdDir 'nouveau_icd.json'
+    Remove-ItemProperty -Path $VkIcdKey -Name $json -ErrorAction SilentlyContinue
+  }
+  $marker = Join-Path $VkIcdDir 'installed-system-loader.txt'
+  if (Test-Path $marker) {
+    try { Remove-Item (Join-Path $env:windir 'System32\vulkan-1.dll') -Force -ErrorAction Stop; Sum 'VkRemove: removed the Khronos loader from System32' }
+    catch { Sum 'VkRemove: the System32 loader is in use; remove it after a restart' }
+  }
+  try { Remove-Item $VkIcdDir -Recurse -Force -ErrorAction Stop } catch { Sum ('VkRemove: could not remove ' + $VkIcdDir + ' (in use?)') }
+  Sum 'VkRemove: done.'
+}
+
+function Invoke-VkMulti {
+  # W0 test: without the kit's VK_DRIVER_FILES, vulkaninfo must find NVK through
+  # the registry, and vkcube (Vulkan) and d3dh6w (D3D11 via DXVK) must run at the
+  # same time on separate GPU contexts.
+  $vk = Join-Path $Here 'vulkan'
+  Remove-Item Env:VK_DRIVER_FILES, Env:VK_ICD_FILENAMES, Env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER, Env:NVK_DEBUG -ErrorAction SilentlyContinue
+  $env:VK_LOADER_DEBUG = 'error'
+  $q = Get-ItemProperty $VkIcdKey -ErrorAction SilentlyContinue
+  $reg = $q -and ($q.PSObject.Properties.Name -contains (Join-Path $VkIcdDir 'nouveau_icd.json'))
+  Sum ('VkMulti: ICD registered: ' + $reg)
+  if (-not $reg) { Sum 'VkMulti: run VkInstall.cmd first'; Sum 'W0 RESULT FAIL'; return }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = Join-Path $vk 'vulkaninfo.exe'
+  $psi.Arguments = ''   # the full report (Vk.cmd uses it too); --summary printed nothing here
+  $psi.WorkingDirectory = $vk
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+  if (-not $p.WaitForExit(60000)) { $p.Kill() }
+  $info = $so.Result + $se.Result
+  Set-Content -Path 'C:\SwitchWOA-Vulkaninfo-System.txt' -Value $info -Encoding UTF8
+  $found = $info -match 'GM20B'
+  Sum ('VkMulti: vulkaninfo exit 0x{0:X8}, {1} characters of output' -f $p.ExitCode, $info.Length)
+  ($info -split "`r?`n") | Where-Object { $_ -match 'deviceName|driverName|ERROR' } | ForEach-Object { Sum ('  vulkaninfo: ' + $_.Trim()) }
+  Sum ('VkMulti: vulkaninfo without the kit lists the GM20B: ' + $found)
+  $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+  $procs = @()
+  foreach ($a in @(@('vkcube.exe', '--c 900 --width 500 --height 400'), @('d3dh6w.exe', ''))) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $vk $a[0]
+    $psi.Arguments = $a[1]
+    $psi.WorkingDirectory = $vk
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $procs += ,@($a[0], $p, $p.StandardOutput.ReadToEndAsync(), $p.StandardError.ReadToEndAsync())
+  }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $ok = $true
+  foreach ($e in $procs) {
+    $left = [Math]::Max(1000, 240000 - [int]$sw.ElapsedMilliseconds)
+    if (-not $e[1].WaitForExit($left)) { $e[1].Kill(); Sum ('VkMulti: ' + $e[0] + ' did not finish (stopped)'); $ok = $false; continue }
+    $out = ($e[2].Result + $e[3].Result) -split "`r?`n" | Where-Object { $_ -match 'H6W|fps|RESULT|ERROR|error' }
+    $out | ForEach-Object { Sum ('  ' + $e[0] + ': ' + $_) }
+    Sum ('VkMulti: {0} exit 0x{1:X8} after {2:N1} s' -f $e[0], $e[1].ExitCode, $sw.Elapsed.TotalSeconds)
+    if ($e[1].ExitCode -ne 0) { $ok = $false }
+  }
+  $after = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+  if ($after -ne $before) { Sum ('VkMulti: GPU recoveries during the test: {0} -> {1}' -f $before, $after); $ok = $false }
+  Sum ('W0 RESULT ' + $(if ($ok -and $found) { 'PASS (both apps ran at the same time through the registered ICD)' } else { 'FAIL' }))
+  Send-Logs @($Log, 'C:\SwitchWOA-Vulkaninfo-System.txt')
+}
+
+function Invoke-GL {
+  # A: OpenGL -> Mesa WGL + Zink (kit vulkan\gl) -> Vulkan -> Mesa NVK.
+  # Runs twice: normally, then with every GPU command decoded and each
+  # submission waited for (NVK_DEBUG=push_dump,push_sync) plus the shaders
+  # (NAK_DEBUG=print), to see where a hang starts.
+  $gl = Join-Path $Here 'vulkan\gl'
+  $exe = Join-Path $gl 'glza.exe'
+  if (-not (Test-Path $exe)) { Sum 'GL: the kit has no vulkan\gl\glza.exe'; return }
+  $log = 'C:\SwitchWOA-GL.txt'
+  Remove-Item $log, 'C:\SwitchWOA-Trace-GL.txt' -ErrorAction SilentlyContinue
+  $env:VK_DRIVER_FILES = Join-Path $Here 'vulkan\nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:GALLIUM_DRIVER = 'zink'
+  $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-GL.txt'
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_DEBUG -ErrorAction SilentlyContinue
+  foreach ($zmode in @('normal', 'dump')) {
+    Remove-Item Env:ZINK_DESCRIPTORS, Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
+    if ($zmode -eq 'dump') { $env:NVK_DEBUG = 'push_dump,push_sync'; $env:NAK_DEBUG = 'print' }
+    Sum ('GL: --- ' + $zmode + ' ---')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.WorkingDirectory = $gl
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    $finished = $p.WaitForExit(60000)
+    if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
+    Add-Content -Path $log -Value ("===== $zmode`r`n" + $so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+    foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
+    foreach ($l in ($se.Result -split "`r?`n")) { if ($l -match 'ZINK|zink|MESA|error|ERROR') { Sum ('  ' + $l.Trim()) } }
+    if (-not $finished) { Sum 'GLZ RESULT FAIL (timeout)' }
+    elseif (-not ($so.Result -match 'GLZ RESULT')) { Sum ('GLZ RESULT FAIL: glza.exe exited with 0x{0:X8}' -f $p.ExitCode) }
+    $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+    if ($q.H2Recoveries -ne $before) {
+      $fault = ('GL: GPU FAULT: MMU {0} addr {1}:{2} info {3}; GR exc {4} trap {5}; GPC exc {6}' -f (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo), (Hex $q.H2LastGrException), (Hex $q.H2LastGrTrapAddr), (Hex $q.H2LastGpcException))
+      Sum $fault
+      Add-Content -Path $log -Value $fault -Encoding UTF8
+      # all recovery values (engine/PBDMA status, culprit) for the hang
+      foreach ($n in ($q.PSObject.Properties | Where-Object { $_.Name -like 'H2Last*' } | Sort-Object Name)) {
+        Add-Content -Path $log -Value ('{0} = {1}' -f $n.Name, (Hex $n.Value)) -Encoding UTF8
+      }
+      Start-Sleep -Seconds 13
+    }
+  }
+  Remove-Item Env:ZINK_DESCRIPTORS, Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
+  Send-Logs @($log, 'C:\SwitchWOA-Trace-GL.txt')
+}
+
+function Invoke-D3D {
+  # H6: Direct3D 11 -> DXVK (ARM64 build in vulkan\) -> Vulkan -> Mesa NVK.
+  # d3dh6.exe draws offscreen, checks pixels and writes C:\SwitchWOA-D3D.png.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'd3dh6.exe'
+  if (-not (Test-Path $exe)) { Sum 'D3D: the kit has no vulkan\d3dh6.exe'; return }
+  $log = 'C:\SwitchWOA-D3D.txt'
+  $dxvkLogDir = 'C:\SwitchWOA-DXVK'
+  Remove-Item $log, 'C:\SwitchWOA-D3D.png', 'C:\SwitchWOA-Trace-D3D.txt' -ErrorAction SilentlyContinue
+  if (Test-Path $dxvkLogDir) { Remove-Item (Join-Path $dxvkLogDir '*') -ErrorAction SilentlyContinue } else { New-Item -ItemType Directory -Force $dxvkLogDir | Out-Null }
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-D3D.txt'
+  $env:DXVK_LOG_LEVEL = 'info'
+  $env:DXVK_LOG_PATH = $dxvkLogDir
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe
+  $psi.WorkingDirectory = $vk
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $so = $p.StandardOutput.ReadToEndAsync()
+  $se = $p.StandardError.ReadToEndAsync()
+  $finished = $p.WaitForExit(120000)
+  if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
+  Set-Content -Path $log -Value ($so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+  foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
+  if (-not $finished) { Sum 'H6 RESULT FAIL (timeout)' }
+  elseif (-not ($so.Result -match 'H6 RESULT')) { Sum ('H6 RESULT FAIL: d3dh6.exe exited with 0x{0:X8}' -f $p.ExitCode) }
+  # H6 window: d3dh6w.exe turns a triangle in an 800x480 window (DXGI swap
+  # chain -> Vulkan swapchain -> CPU present) for 600 frames.
+  $exeW = Join-Path $vk 'd3dh6w.exe'
+  if (Test-Path $exeW) {
+    $psi.FileName = $exeW
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    $finished = $p.WaitForExit(180000)
+    if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
+    Add-Content -Path $log -Value ("===== d3dh6w`r`n" + $so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+    foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
+    if (-not $finished) { Sum 'H6W RESULT FAIL (timeout)' }
+    elseif (-not ($so.Result -match 'H6W RESULT')) { Sum ('H6W RESULT FAIL: d3dh6w.exe exited with 0x{0:X8}' -f $p.ExitCode) }
+  }
+  $dxlogs = @(Get-ChildItem $dxvkLogDir -Filter *.log -ErrorAction SilentlyContinue)
+  foreach ($f in $dxlogs) {
+    Sum ('D3D: ' + $f.Name + ' (last lines):')
+    Get-Content $f.FullName -Tail 12 | ForEach-Object { Sum ('  ' + $_) }
+  }
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  if ($q) { Sum ('D3D: driver recoveries {0}, last MMU fault {1} info {2}' -f $q.H2Recoveries, (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultInfo)) }
+  if (Test-Path 'C:\SwitchWOA-D3D.png') { try { Start-Process -FilePath 'C:\SwitchWOA-D3D.png' } catch { } }
+  Send-Logs (@($log, 'C:\SwitchWOA-D3D.png', 'C:\SwitchWOA-Trace-D3D.txt') + @($dxlogs | ForEach-Object { $_.FullName }))
+}
+
+function Invoke-Feat {
+  # H5: vkh5.exe draws the H4 triangle with one vkcube feature at a time
+  # (0 plain, 1 barrier first, 2 depth D16, 3 uniform buffer, 4 texture,
+  # 5 all), plus compute UBO/SSBO, push constants, dynamic UBO, buffer device
+  # addresses, pointer chases and BaseInstance. Each variant is its own
+  # process; after each one the driver's recovery counter and fault
+  # registers are logged.
+  $vk = Join-Path $Here 'vulkan'
+  $exe = Join-Path $vk 'vkh5.exe'
+  if (-not (Test-Path $exe)) { Sum 'Feat: the kit has no vulkan\vkh5.exe'; return }
+  $log = 'C:\SwitchWOA-Feat.txt'
+  Remove-Item $log, 'C:\SwitchWOA-Trace-Feat.txt' -ErrorAction SilentlyContinue
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-Feat.txt'
+  Remove-Item Env:NVK_DEBUG -ErrorAction SilentlyContinue
+  $env:MESA_SHADER_CACHE_DISABLE = 'true'   # the A/B options below change code generation
+  # arg, name, mode: 0 normal, 1 NVK_DEBUG=no_cbuf (descriptors read with global loads everywhere),
+  # 2 shader + pushbuffer dump (NAK_DEBUG=print, NVK_DEBUG=push_dump,push_sync)
+  # + [3] H3PteAperture (registry, read per GPU VM: 0 like nouveau, 3 sysmem non-coherent like nvgpu;
+  #       -1 leaves it as it is)
+  # + [4] 1 = NVK_SWGPU_CB_UPDATES (stock CB0 updates instead of the root table upload: the
+  #       H5 bug comes back, for diagnostics)
+  $runs = @(@(0, 'plain triangle', 0),
+            @(1, 'barrier first', 0),
+            @(2, 'depth D16', 0),
+            @(3, 'uniform buffer', 0),
+            @(4, 'texture', 0),
+            @(5, 'all (like vkcube)', 0),
+            @(6, 'compute reads a UBO', 0),
+            @(7, 'compute reads an SSBO', 0),
+            @(8, 'push constant', 0),
+            @(9, 'dynamic UBO', 0),
+            @(10, 'VS buffer device address', 0),
+            @(13, 'VS pointer chase, plain loads', 0),
+            @(14, 'VS pointer chase, read-only (constant) loads', 0),
+            @(18, 'BaseInstance (draw parameter in the root table)', 0))
+  $aperBefore = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H3PteAperture
+  $names = @($runs | ForEach-Object { $_[1] })
+  $results = @()
+  for ($r = 0; $r -lt $runs.Count; $r++) {
+    $i = $runs[$r][0]
+    Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
+    if ($runs[$r][2] -eq 1) { $env:NVK_DEBUG = 'no_cbuf' }
+    if ($runs[$r][2] -eq 2) { $env:NVK_DEBUG = 'push_dump,push_sync'; $env:NAK_DEBUG = 'print' }
+    if ($runs[$r].Count -gt 3 -and $runs[$r][3] -ge 0) { Set-ItemProperty -Path $Key -Name H3PteAperture -Value ([int]$runs[$r][3]) -Type DWord }
+    if ($runs[$r].Count -gt 4 -and $runs[$r][4]) { $env:NVK_SWGPU_CB_UPDATES = '1' } else { Remove-Item Env:NVK_SWGPU_CB_UPDATES -ErrorAction SilentlyContinue }
+    $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = "$i"
+    $psi.WorkingDirectory = $vk
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit(60000)) { $p.Kill(); [void]$p.WaitForExit(5000) }
+    Add-Content -Path $log -Value ("===== run $r variant $i " + $names[$r]) -Encoding UTF8
+    Add-Content -Path $log -Value ($so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+    $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+    $fault = ''
+    if ($q.H2Recoveries -ne $before) {
+      $fault = (' GPU FAULT: MMU {0} addr {1}:{2} info {3}; GR exc {4} trap {5}; GPC exc {6}' -f (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo), (Hex $q.H2LastGrException), (Hex $q.H2LastGrTrapAddr), (Hex $q.H2LastGpcException))
+      Add-Content -Path $log -Value $fault -Encoding UTF8
+      Start-Sleep -Seconds 13   # the driver allows 5 recoveries per minute
+    }
+    $ok = $so.Result -match 'H5 RESULT PASS'
+    $line = ('Feat {0} {1}: {2}{3}' -f $r, $names[$r], $(if ($ok) { 'OK' } else { 'FAILED' }), $fault)
+    Sum $line
+    $results += $ok
+    Start-Sleep -Seconds 1
+  }
+  Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_SHADER_CACHE_DISABLE, Env:NVK_SWGPU_CB_UPDATES -ErrorAction SilentlyContinue
+  if ($null -eq $aperBefore) { Remove-ItemProperty -Path $Key -Name H3PteAperture -ErrorAction SilentlyContinue }
+  else { Set-ItemProperty -Path $Key -Name H3PteAperture -Value ([int]$aperBefore) -Type DWord }
+  Sum ('H5 FEAT RESULT {0} of {1} OK' -f (@($results | Where-Object { $_ }).Count), $names.Count)
+  Send-Logs @($log, 'C:\SwitchWOA-Trace-Feat.txt')
+}
+
 switch ($Mode) {
   'Mem' { Invoke-H1Mem; Show-Device }
   'Chan' { Invoke-H1Mem 'ChanWorker' 'H2'; Show-Device }
   'Fault' { Invoke-H2Fault; Show-Device }
+  'H3' { Invoke-H3; Show-Device }
+  'Vk' { Invoke-Vk; Show-Device }
+  'Tri' { Invoke-Tri; Show-Device }
+  'Cube' { Invoke-Cube; Show-Device }
+  'CubeDump' { Invoke-Cube $true; Show-Device }
+  'D3D' { Invoke-D3D; Show-Device }
+  'GL' { Invoke-GL; Show-Device }
+  'VkInstall' { Invoke-VkInstall }
+  'VkRemove' { Invoke-VkRemove }
+  'VkMulti' { Invoke-VkMulti; Show-Device }
+  'Feat' { Invoke-Feat; Show-Device }
+  'H3Leak' { Initialize-H1; [SwGpuH1]::H3Test($true) | ForEach-Object { Write-Output $_ } }
   'FaultWorker' {
     Initialize-H1
     $readyName = if ($Seed -ge 1 -and $Seed -le 2) { 'Local\SwGpuH3Ready' + $Seed } else { '' }

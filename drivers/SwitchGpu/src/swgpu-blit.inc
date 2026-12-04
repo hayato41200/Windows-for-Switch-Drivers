@@ -76,13 +76,13 @@ static BOOLEAN F2Invalidate(PSWGPU_DEVICE Dev, PULONG PollCount)
     ULONG writes[2][3], i;
     ULONG pdb = (ULONG)(((g_GrVm.Iova + GR_VM_GPU_PGD_OFF) >> 12) << 4);
     *PollCount = 0u;
-    for (i = 0; i < 200u && !(Rd(b, 0x100C80u) & 0x00FF0000u); ++i) Us(5u);
+    for (i = 0; i < 4000u && !(Rd(b, 0x100C80u) & 0x00FF0000u); ++i) Us(5u);
     *PollCount = i;
-    if (i == 200u || !F2Write(Dev, b, 0x100CB8u, pdb, &writes[0]) ||
+    if (i == 4000u || !F2Write(Dev, b, 0x100CB8u, pdb, &writes[0]) ||
         !F2Write(Dev, b, 0x100CBCu, 0x80000001u, &writes[1])) return FALSE;
-    for (i = 0; i < 200u && !(Rd(b, 0x100C80u) & 0x00008000u); ++i) Us(5u);
+    for (i = 0; i < 4000u && !(Rd(b, 0x100C80u) & 0x00008000u); ++i) Us(5u);
     *PollCount += i;
-    return i != 200u;
+    return i != 4000u;
 }
 
 static BOOLEAN F2MdlValid(PMDL Mdl)
@@ -313,6 +313,7 @@ static BOOLEAN F2Abort(PSWGPU_DEVICE Dev, F2_RUN *Run)
     return !Dev->BlitUnsafe;
 }
 
+#define F2_L2_POLLS 4000u   /* x 5 us */
 static BOOLEAN F2L2(PSWGPU_DEVICE Dev, ULONG (*writes)[3], PULONG Polls)
 {
     ULONG i, step;
@@ -320,9 +321,10 @@ static BOOLEAN F2L2(PSWGPU_DEVICE Dev, ULONG (*writes)[3], PULONG Polls)
     *Polls = 0u;
     for (step = 0u; step < RTL_NUMBER_OF(offsets); ++step) {
         if (!F2Write(Dev, Dev->Bar0, offsets[step], 1u, &writes[step])) return FALSE;
-        for (i = 0u; i < 200u && (Rd(Dev->Bar0, offsets[step]) & 3u); ++i) Us(5u);
+        /* 0.19.2: up to 20 ms; 1 ms was too short while 3D work runs. */
+        for (i = 0u; i < F2_L2_POLLS && (Rd(Dev->Bar0, offsets[step]) & 3u); ++i) Us(5u);
         *Polls += i;
-        if (i == 200u) return FALSE;
+        if (i == F2_L2_POLLS) return FALSE;
     }
     return TRUE;
 }
