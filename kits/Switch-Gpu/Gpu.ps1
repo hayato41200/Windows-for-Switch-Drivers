@@ -38,11 +38,12 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL', 'Present')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL', 'Present', 'Soak', 'GLLoop')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
-  [switch]$Leak
+  [switch]$Leak,
+  [int]$Minutes = 30
 )
 
 $ErrorActionPreference = 'Continue'
@@ -1651,6 +1652,120 @@ function Invoke-D3D {
   Send-Logs (@($log, 'C:\SwitchWOA-D3D.png', 'C:\SwitchWOA-Trace-D3D.txt') + @($dxlogs | ForEach-Object { $_.FullName }))
 }
 
+function Invoke-SoakRun([string]$Name, [string]$Exe, [string]$ArgLine, [string]$Dir, [int]$TimeoutSec, [string]$Pass) {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Exe
+  $psi.Arguments = $ArgLine
+  $psi.WorkingDirectory = $Dir
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $before = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $so = $p.StandardOutput.ReadToEndAsync()
+  $se = $p.StandardError.ReadToEndAsync()
+  $finished = $p.WaitForExit($TimeoutSec * 1000)
+  if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
+  $sw.Stop()
+  $out = $so.Result + "`n" + $se.Result
+  $after = (Get-ItemProperty $Key -ErrorAction SilentlyContinue).H2Recoveries
+  $ok = $finished -and $p.ExitCode -eq 0 -and ($Pass -eq '' -or $out -match $Pass) -and $after -eq $before
+  $why = ''
+  if (-not $finished) { $why = ' TIMEOUT' }
+  elseif ($p.ExitCode -ne 0) { $why = (' exit 0x{0:X8}' -f $p.ExitCode) }
+  elseif ($Pass -ne '' -and -not ($out -match $Pass)) { $why = ' no PASS line' }
+  if ($after -ne $before) { $why += (' GPU recovery {0} -> {1}, MMU fault {2}' -f $before, $after, (Hex (Get-ItemProperty $Key).H2LastMmuFault)) }
+  if (-not $ok) {
+    Add-Content -Path 'C:\SwitchWOA-Soak.txt' -Value ("===== FAIL $Name $ArgLine`r`n" + $out) -Encoding UTF8
+  }
+  return [pscustomobject]@{ Ok = $ok; Sec = $sw.Elapsed.TotalSeconds; Why = $why }
+}
+
+function Invoke-Soak([int]$Minutes) {
+  # W2: run vkcube, the D3D11 window, OpenGL (Zink) and the cached-memory
+  # test in turn until $Minutes have passed. Every run must exit cleanly,
+  # print its PASS line and cause no GPU recovery. Free memory and the
+  # driver's pool use are logged each round to see leaks.
+  $vk = Join-Path $Here 'vulkan'
+  $gl = Join-Path $vk 'gl'
+  Remove-Item 'C:\SwitchWOA-Soak.txt', 'C:\SwitchWOA-Mesa.txt' -ErrorAction SilentlyContinue
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  $env:MESA_LOG = 'file'
+  $env:MESA_LOG_FILE = 'C:\SwitchWOA-Mesa.txt'
+  Remove-Item Env:SWGPU_TRACE, Env:SWGPU_PRESENT, Env:SWGPU_CACHED, Env:NVK_DEBUG, Env:NAK_DEBUG, Env:GALLIUM_DRIVER, Env:DXVK_LOG_PATH -ErrorAction SilentlyContinue
+  $env:DXVK_LOG_LEVEL = 'none'
+  $tests = @(
+    @('vkcube', (Join-Path $vk 'vkcube.exe'), '--c 3000 --width 960 --height 540', $vk, 180, ''),
+    @('d3d11 window', (Join-Path $vk 'd3dh6w.exe'), '', $vk, 180, 'H6W RESULT PASS'),
+    @('d3d11 offscreen', (Join-Path $vk 'd3dh6.exe'), '', $vk, 120, 'H6 RESULT PASS'),
+    @('opengl zink', (Join-Path $gl 'glza.exe'), '', $gl, 60, 'GLZ RESULT PASS'),
+    @('cached memory', (Join-Path $vk 'vkh5.exe'), '19', $vk, 120, 'H5 RESULT PASS'))
+  foreach ($t in $tests) { if (-not (Test-Path $t[1])) { Sum ('Soak: the kit has no ' + $t[1]); return } }
+  $dv = 'unknown'
+  try { $dv = (Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceID -like 'ACPI\SWOA0F01*' } | Select-Object -First 1).DriverVersion } catch { }
+  Sum ('Soak: switchgpu ' + $dv + ', ' + $Minutes + ' minutes, start ' + (Get-Date -Format 'HH:mm:ss'))
+  $stat = @{}
+  foreach ($t in $tests) { $stat[$t[0]] = @(0, 0) }
+  $total = [System.Diagnostics.Stopwatch]::StartNew()
+  $round = 0; $fails = 0
+  while ($total.Elapsed.TotalMinutes -lt $Minutes) {
+    $round++
+    $line = ('round {0,3} {1,5:N1} min:' -f $round, $total.Elapsed.TotalMinutes)
+    foreach ($t in $tests) {
+      $r = Invoke-SoakRun $t[0] $t[1] $t[2] $t[3] $t[4] $t[5]
+      $s = $stat[$t[0]]
+      if ($r.Ok) { $s[0]++ } else { $s[1]++; $fails++; Sum ('  FAIL ' + $t[0] + $r.Why) }
+      $line += (' {0} {1:N0}s{2}' -f $t[0].Split(' ')[0], $r.Sec, $(if ($r.Ok) { '' } else { '!' }))
+      if ($total.Elapsed.TotalMinutes -ge $Minutes) { break }
+    }
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $np = 0; try { $np = [math]::Round((Get-Counter '\Memory\Pool Nonpaged Bytes' -ErrorAction Stop).CounterSamples[0].CookedValue / 1MB, 1) } catch { }
+    $temp = ''
+    try { $z = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | Select-Object -First 1; $temp = (' {0:N0}C' -f ($z.CurrentTemperature / 10 - 273.15)) } catch { }
+    $line += (' | free {0:N0} MB, nonpaged {1} MB{2}' -f ($os.FreePhysicalMemory / 1KB), $np, $temp)
+    Sum $line
+    if ($fails -ge 5) { Sum 'Soak: 5 failures, stopping early'; break }
+  }
+  Sum ('Soak: ' + $round + ' rounds in ' + ('{0:N1}' -f $total.Elapsed.TotalMinutes) + ' min')
+  foreach ($t in $tests) { Sum ('  {0}: {1} pass, {2} fail' -f $t[0], $stat[$t[0]][0], $stat[$t[0]][1]) }
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  Sum ('Soak: driver recoveries {0}' -f $q.H2Recoveries)
+  if ($fails -eq 0) { Sum 'W2 SOAK RESULT PASS' } else { Sum ('W2 SOAK RESULT FAIL (' + $fails + ' failed runs, output in C:\SwitchWOA-Soak.txt)') }
+  Send-Logs @($Log, 'C:\SwitchWOA-Soak.txt', 'C:\SwitchWOA-Mesa.txt')
+}
+
+function Invoke-GLLoop {
+  # W2: glza.exe sometimes reads back the clear colour without the triangle.
+  # Run it 15 times in each setting: default (only the WSI readback buffer
+  # is cached), SWGPU_CACHED=all (every HOST_CACHED allocation cached, the
+  # first W1 build) and SWGPU_CACHED=0 (write-combined everywhere).
+  $gl = Join-Path $Here 'vulkan\gl'
+  $exe = Join-Path $gl 'glza.exe'
+  if (-not (Test-Path $exe)) { Sum 'GLLoop: the kit has no vulkan\gl\glza.exe'; return }
+  Remove-Item 'C:\SwitchWOA-Soak.txt' -ErrorAction SilentlyContinue
+  $env:VK_DRIVER_FILES = Join-Path $Here 'vulkan\nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  Remove-Item Env:SWGPU_TRACE, Env:SWGPU_PRESENT, Env:NVK_DEBUG, Env:NAK_DEBUG, Env:GALLIUM_DRIVER -ErrorAction SilentlyContinue
+  foreach ($set in @('default', 'all', 'wc')) {
+    Remove-Item Env:SWGPU_CACHED, Env:NVK_DEBUG -ErrorAction SilentlyContinue
+    if ($set -eq 'wc') { $env:SWGPU_CACHED = '0' }
+    if ($set -eq 'all') { $env:SWGPU_CACHED = 'all' }
+    $pass = 0; $fail = 0; $other = 0
+    for ($i = 0; $i -lt 15; $i++) {
+      $r = Invoke-SoakRun ('opengl ' + $set) $exe '' $gl 60 'GLZ RESULT PASS'
+      if ($r.Ok) { $pass++ } else { $fail++; if ($r.Why -notlike '*no PASS*' -and $r.Why -notlike '*exit 0x00000001*') { $other++; Sum ('  ' + $set + ':' + $r.Why) } }
+    }
+    Sum ('GLLoop {0,-12}: {1} pass, {2} fail ({3} not just a wrong picture)' -f $set, $pass, $fail, $other)
+  }
+  Remove-Item Env:SWGPU_CACHED, Env:NVK_DEBUG -ErrorAction SilentlyContinue
+  Sum 'W2 GLLOOP RESULT DONE'
+  Send-Logs @($Log, 'C:\SwitchWOA-Soak.txt')
+}
+
 function Invoke-Feat {
   # H5: vkh5.exe draws the H4 triangle with one vkcube feature at a time
   # (0 plain, 1 barrier first, 2 depth D16, 3 uniform buffer, 4 texture,
@@ -1745,6 +1860,8 @@ switch ($Mode) {
   'D3D' { Invoke-D3D; Show-Device }
   'GL' { Invoke-GL; Show-Device }
   'Present' { Invoke-Cube $false $true }
+  'Soak' { Invoke-Soak $Minutes; Show-Device }
+  'GLLoop' { Invoke-GLLoop; Show-Device }
   'VkInstall' { Invoke-VkInstall }
   'VkRemove' { Invoke-VkRemove }
   'VkMulti' { Invoke-VkMulti; Show-Device }

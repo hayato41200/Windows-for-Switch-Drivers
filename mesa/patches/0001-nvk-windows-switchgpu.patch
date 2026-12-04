@@ -440,11 +440,14 @@ index 5359e66..67cdc51 100644
  
     struct nvk_upload_queue upload;
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
-index c035c47..75a853f 100644
+index c035c47..63b9ac2 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
-@@ -13,7 +13,9 @@
+@@ -11,9 +11,12 @@
+ #include "nvkmd/nvkmd.h"
+ 
  #include "util/u_atomic.h"
++#include "vk_internal_exts.h"
  
  #include <inttypes.h>
 +#ifndef _WIN32
@@ -453,7 +456,7 @@ index c035c47..75a853f 100644
  
  /* Supports opaque fd only */
  const VkExternalMemoryProperties nvk_opaque_fd_mem_props = {
-@@ -58,6 +60,8 @@ nvk_memory_type_flags(const VkMemoryType *type,
+@@ -58,6 +61,8 @@ nvk_memory_type_flags(const VkMemoryType *type,
  
     if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
        flags |= NVKMD_MEM_COHERENT;
@@ -462,6 +465,34 @@ index c035c47..75a853f 100644
  
     if (handle_types != 0)
        flags |= NVKMD_MEM_SHARED;
+@@ -203,8 +208,26 @@ nvk_AllocateMemory(VkDevice device,
+       }
+    }
+ 
+-   const enum nvkmd_mem_flags flags =
++   enum nvkmd_mem_flags flags =
+       nvk_memory_type_flags(type, handle_types, pinned_to_vram);
++#ifdef _WIN32
++   /* switchgpu W1/W2: only the WSI readback buffer gets a cacheable CPU
++    * mapping. Zink read back stale pixels from cached staging memory in
++    * about half of the runs (W2 soak), so other HOST_CACHED allocations
++    * stay write-combined as before W1. SWGPU_CACHED=all caches them too
++    * (diagnostics). */
++   if (flags & NVKMD_MEM_CLIENT_NONCOHERENT) {
++      static int cache_all = -1;
++      if (cache_all < 0) {
++         const char *e = getenv("SWGPU_CACHED");
++         cache_all = e != NULL && strcmp(e, "all") == 0;
++      }
++      if (!cache_all &&
++          vk_find_struct_const(pAllocateInfo->pNext,
++                               WSI_MEMORY_ALLOCATE_INFO_MESA) == NULL)
++         flags &= ~NVKMD_MEM_CLIENT_NONCOHERENT;
++   }
++#endif
+ 
+    const uint64_t aligned_size =
+       align64(pAllocateInfo->allocationSize, alignment);
 diff --git a/src/nouveau/vulkan/nvk_format.c b/src/nouveau/vulkan/nvk_format.c
 index 7307884..1bc3578 100644
 --- a/src/nouveau/vulkan/nvk_format.c
