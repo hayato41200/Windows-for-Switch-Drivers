@@ -147,7 +147,7 @@ namespace SwitchCenter
 
         public static bool BtPresent(string windowsRoot) => File.Exists(Path.Combine(windowsRoot, BtDir, BtName));
 
-        static bool IsTestedWifi(string path)
+        public static bool IsTestedWifi(string path)
         {
             using FileStream s = File.OpenRead(path);
             return Convert.ToHexString(SHA256.HashData(s)).Equals(TestedWifiSha256, StringComparison.OrdinalIgnoreCase);

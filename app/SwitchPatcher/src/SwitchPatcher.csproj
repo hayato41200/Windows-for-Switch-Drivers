@@ -12,7 +12,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>SwitchPatcher</AssemblyName>
     <RootNamespace>SwitchPatcher</RootNamespace>
-    <Version>0.7.0</Version>
+    <Version>0.7.1</Version>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
@@ -27,6 +27,11 @@
     <!-- Release reading and checking, and the UI language, shared with SwitchCenter. -->
     <Compile Include="..\..\Shared\*.cs" />
     <Compile Include="..\..\SwitchCenter\src\Lang.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- .zst files in Switchroot's /lib/firmware (the GPU firmware); MIT licence. -->
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.1" />
   </ItemGroup>
 
 </Project>
