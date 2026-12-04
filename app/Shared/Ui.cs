@@ -388,7 +388,12 @@ namespace SwitchCenter
 
         protected override void OnLayout(LayoutEventArgs e)
         {
-            int total = UiLayout.Column(this, ClientSize.Width, Padding.Top, Gap, false, true, AutoScrollPosition.Y);
+            // When the content becomes taller than the page, leave room for the vertical scroll bar now:
+            // otherwise the cards are a bar too wide for a moment and a horizontal scroll bar stays.
+            int width = ClientSize.Width;
+            if (!VerticalScroll.Visible && UiLayout.Column(this, width, Padding.Top, Gap, false, false) > ClientSize.Height)
+                width -= SystemInformation.VerticalScrollBarWidth;
+            int total = UiLayout.Column(this, width, Padding.Top, Gap, false, true, AutoScrollPosition.Y);
             if (AutoScrollMinSize.Height != total) AutoScrollMinSize = new Size(0, total);
             base.OnLayout(e);     // ScrollableControl: shows or hides the scroll bar
         }

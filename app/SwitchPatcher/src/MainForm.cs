@@ -55,6 +55,11 @@ namespace SwitchPatcher
         readonly TextBox firmwarePath = new TextBox { ReadOnly = true };
         readonly UiButton firmwareBrowse = new UiButton { Glyph = Glyphs.Folder };
         readonly Label firmwareNote = Theme.Note("");
+        // 0.7.1: what the folder has, row by row; how to collect it; drop a folder anywhere on the window.
+        readonly FirmwareChecklist firmwareList = new FirmwareChecklist();
+        readonly UiButton firmwareClear = new UiButton { AutoSize = true };
+        readonly UiButton firmwareHelpButton = new UiButton { AutoSize = true };
+        readonly Label firmwareHelp = new Label { Visible = false };
         readonly ToggleSwitch hekateBoot = new ToggleSwitch { Checked = false };
         readonly ToggleSwitch hekateInstall = new ToggleSwitch { Checked = true, Margin = new Padding(Theme.Px(24) + 3, 3, 3, 3) };
         readonly TextBox bl31Path = new TextBox { ReadOnly = true };
@@ -109,8 +114,36 @@ namespace SwitchPatcher
             controlCenter.Text = T("コントロールセンター（ログインしたときに起動）", "Control center (starts at login)");
             firmwareBrowse.Text = T("選ぶ…", "Browse...");
             firmwareBrowse.Click += (_, _) => ChooseFirmware();
-            firmwareNote.Text = T("任意: 自分の Switchroot Linux からコピーしたファームウェアのフォルダー（tegra21x_xusb_firmware、brcmfmac4356A3-pcie.bin/.txt、BCM4356A3.hcd、wifi-mac.txt、nvidia\\gm20b）。USB・Wi-Fi・Bluetooth・GPU に使います。",
-                                  "Optional: a folder with firmware copied from your own Switchroot Linux (tegra21x_xusb_firmware, brcmfmac4356A3-pcie.bin/.txt, BCM4356A3.hcd, wifi-mac.txt, nvidia\\gm20b), for USB, Wi-Fi, Bluetooth and the GPU.");
+            firmwareNote.Text = T("自分の Switchroot Linux から集めたファイルを 1 つのフォルダーに入れて、「フォルダーを選ぶ」で選ぶか、このウィンドウにドラッグしてください。どれも任意で、あるものだけ入れます。",
+                                  "Put the files collected from your own Switchroot Linux in one folder, then choose it with \"Choose folder\" or drag it onto this window. Each is optional; only what is there is added.");
+            firmwareBrowse.Text = T("フォルダーを選ぶ…", "Choose folder...");
+            firmwareClear.Text = T("外す", "Remove");
+            firmwareClear.Click += (_, _) => SetFirmware(null, true);
+            firmwareHelpButton.Text = T("集め方を見る", "How to collect them");
+            firmwareHelpButton.Click += (_, _) =>
+            {
+                firmwareHelp.Visible = !firmwareHelp.Visible;
+                firmwareHelpButton.Text = firmwareHelp.Visible ? T("集め方を閉じる", "Hide how to collect them") : T("集め方を見る", "How to collect them");
+            };
+            firmwareHelp.Font = Theme.Small;
+            firmwareHelp.ForeColor = Theme.Text;
+            firmwareHelp.Text = T(
+                "1. Switchroot Linux を起動して、次のファイルを USB メモリなどの 1 つのフォルダーにコピーします。\n" +
+                "    ・/lib/firmware/tegra21x_xusb_firmware（USB）\n" +
+                "    ・/lib/firmware/brcm/ の brcmfmac4356A3-pcie.bin と brcmfmac4356A3-pcie.txt（Wi-Fi）、BCM4356A3.hcd（Bluetooth）\n" +
+                "    ・GPU を使うなら、linux-firmware の nvidia/gm20b フォルダー（nvidia フォルダーごと）\n" +
+                "2. 本体の MAC アドレスを使うなら、Switchroot で見た Wi-Fi の MAC アドレス（xx:xx:xx:xx:xx:xx）を 1 行だけ書いた wifi-mac.txt を、同じフォルダーに置きます。\n" +
+                "3. そのフォルダーを PC に持ってきて選びます。firmware、brcm、lib/firmware などのサブフォルダーに入ったままでも見つけます。\n" +
+                "4. 足りないものは、あとからでも入れられます（Wi-Fi と Bluetooth は、コントロールセンターの「ドライバー」ページからも入れられます）。\n" +
+                "※ ファイル名は Switchroot の版によって少し違うことがあります。brcmfmac4356-pcie.bin / .txt の名前でも見つけます。",
+                "1. Start Switchroot Linux and copy these files into one folder, e.g. on a USB stick:\n" +
+                "    - /lib/firmware/tegra21x_xusb_firmware (USB)\n" +
+                "    - from /lib/firmware/brcm/: brcmfmac4356A3-pcie.bin and brcmfmac4356A3-pcie.txt (Wi-Fi), BCM4356A3.hcd (Bluetooth)\n" +
+                "    - for the GPU, linux-firmware's nvidia/gm20b folder (copy the whole nvidia folder)\n" +
+                "2. For the console's own MAC address, put a wifi-mac.txt in the same folder with one line: the Wi-Fi MAC address shown in Switchroot (xx:xx:xx:xx:xx:xx).\n" +
+                "3. Bring the folder to this PC and choose it. Files inside sub-folders such as firmware, brcm or lib/firmware are found too.\n" +
+                "4. Anything missing can be added later (Wi-Fi and Bluetooth also from the control center's Drivers page).\n" +
+                "Note: file names differ a little between Switchroot versions; brcmfmac4356-pcie.bin / .txt are found too.");
             hekateBoot.Text = T("hekate から起動できるようにする", "Boot from hekate");
             hekateBoot.Description = T("UEFI と hekate の起動項目を ESP に置きます。", "Puts the UEFI and a hekate menu entry on the ESP.");
             hekateInstall.Text = T("hekate も入れる・新しくする（公式の最新リリースから）", "Also add or update hekate (latest official release)");
@@ -183,8 +216,11 @@ namespace SwitchPatcher
             addCard.Controls.Add(testMode);
             addCard.Controls.Add(controlCenter);
             var fwCard = new Card { Title = T("ファームウェア（任意）", "Firmware (optional)") };
-            fwCard.Controls.Add(new FieldRow(firmwarePath, firmwareBrowse));
             fwCard.Controls.Add(firmwareNote);
+            fwCard.Controls.Add(new FieldRow(firmwarePath, firmwareBrowse));
+            fwCard.Controls.Add(firmwareList);
+            fwCard.Controls.Add(new Row(firmwareHelpButton, firmwareClear));
+            fwCard.Controls.Add(firmwareHelp);
             add.Controls.Add(addCard);
             add.Controls.Add(fwCard);
             AddStep(add, T("入れるもの", "What to add"), T("SD の Windows に入れるものを選んでください。", "Choose what to add to the Windows on the SD."));
@@ -274,6 +310,8 @@ namespace SwitchPatcher
 
             if (state != null) Restore(state);
             UpdateEnabled();
+            if (state == null && LastFirmwareFolder is string last && Directory.Exists(last) && SwitchFirmware.Find(last).Any) SetFirmware(last, false);
+            else if (state == null) SetFirmware(null, false);
             Go(state?.Step ?? (NoticeAccepted ? StepSd : StepNotice));
             Shown += async (_, _) => await LoadDisks();
             FormClosing += (_, e) =>
@@ -322,11 +360,7 @@ namespace SwitchPatcher
             bl33Path.Text = s.Bl33;
             editionBox.Items.AddRange(s.Editions);
             if (s.Edition >= 0 && s.Edition < editionBox.Items.Count) editionBox.SelectedIndex = s.Edition;
-            if (!string.IsNullOrEmpty(s.Firmware))
-            {
-                firmwarePath.Text = s.Firmware;
-                firmwareNote.Text = string.Join(T("、", ", "), SwitchFirmware.Describe(SwitchFirmware.Find(s.Firmware), true));
-            }
+            SetFirmware(string.IsNullOrEmpty(s.Firmware) ? null : s.Firmware, false);
         }
 
         void AddStep(Control page, string title, string hint)
@@ -495,16 +529,82 @@ namespace SwitchPatcher
                 Description = T("自分の Switchroot Linux からコピーしたファームウェアのフォルダーを選んでください。", "Choose the folder with firmware copied from your own Switchroot Linux."),
                 UseDescriptionForTitle = true,
             };
+            if (firmwarePath.Text.Length > 0) dlg.InitialDirectory = firmwarePath.Text;
             if (dlg.ShowDialog(this) != DialogResult.OK) return;
-            FirmwareSet f = SwitchFirmware.Find(dlg.SelectedPath);
-            if (!f.Any)
+            SetFirmware(dlg.SelectedPath, true);
+        }
+
+        /// <summary>Use this folder's firmware (null: none). The list shows what it has; a folder with
+        /// nothing usable is not taken, but its list still shows why. Remembered for the next start.</summary>
+        void SetFirmware(string folder, bool remember)
+        {
+            if (folder == null)
             {
-                MessageBox.Show(this, T("このフォルダーには、使えるファームウェアがありません。", "This folder has no usable firmware.") + "\n\n" +
-                                string.Join("\n", SwitchFirmware.Describe(f, true)), Text);
+                firmwarePath.Text = "";
+                firmwareList.SetFolder(null);
+                if (remember) LastFirmwareFolder = null;      // "Remove": not offered at the next start either
+                firmwareClear.Visible = false;
                 return;
             }
-            firmwarePath.Text = dlg.SelectedPath;
-            firmwareNote.Text = string.Join(T("、", ", "), SwitchFirmware.Describe(f, true));
+            FirmwareSet f = SwitchFirmware.Find(folder);
+            firmwareList.SetFolder(f);
+            if (!f.Any)
+            {
+                firmwarePath.Text = "";
+                firmwareClear.Visible = false;
+                MessageBox.Show(this, T("このフォルダーには、使えるファームウェアがありません。一覧の「見つかりません」のファイルを入れてから、もう一度選んでください。",
+                                        "This folder has no usable firmware. Add the files marked \"not found\" in the list and choose it again."), Text);
+                return;
+            }
+            firmwarePath.Text = folder;
+            firmwareClear.Visible = true;
+            if (remember) LastFirmwareFolder = folder;
+        }
+
+        static string LastFirmwareFolder
+        {
+            get
+            {
+                using RegistryKey k = Registry.CurrentUser.OpenSubKey(Key);
+                return k?.GetValue("FirmwareFolder") as string;
+            }
+            set
+            {
+                using RegistryKey k = Registry.CurrentUser.CreateSubKey(Key);
+                if (value == null) k.DeleteValue("FirmwareFolder", false);
+                else k.SetValue("FirmwareFolder", value);
+            }
+        }
+
+        // Drag and drop from Explorer. SwitchPatcher runs as administrator, and Windows blocks OLE drag
+        // and drop from the (not elevated) Explorer into it; the old WM_DROPFILES works once its
+        // messages are let through the filter.
+        [System.Runtime.InteropServices.DllImport("shell32.dll")] static extern void DragAcceptFiles(IntPtr hWnd, bool accept);
+        [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern uint DragQueryFile(IntPtr hDrop, uint index, System.Text.StringBuilder file, uint size);
+        [System.Runtime.InteropServices.DllImport("shell32.dll")] static extern void DragFinish(IntPtr hDrop);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr info);
+        const int WM_DROPFILES = 0x233, WM_COPYDATA = 0x4A, WM_COPYGLOBALDATA = 0x49;
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            foreach (uint m in new uint[] { WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA }) ChangeWindowMessageFilterEx(Handle, m, 1, IntPtr.Zero);   // MSGFLT_ALLOW
+            DragAcceptFiles(Handle, true);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg != WM_DROPFILES) { base.WndProc(ref m); return; }
+            var name = new System.Text.StringBuilder(1024);
+            string path = DragQueryFile(m.WParam, 0, name, (uint)name.Capacity) > 0 ? name.ToString() : null;
+            DragFinish(m.WParam);
+            if (path == null || running) return;
+            // A folder, or a file in it (one of the firmware files).
+            string folder = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+            if (folder == null) return;
+            Go(StepAdd);
+            SetFirmware(folder, true);
         }
 
         /// <summary>The options from the steps, or why they cannot be used yet (and the step to fix it).</summary>
