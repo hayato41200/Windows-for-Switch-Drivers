@@ -440,7 +440,7 @@ index 5359e66..67cdc51 100644
  
     struct nvk_upload_queue upload;
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
-index c035c47..0e7aea5 100644
+index c035c47..75a853f 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
 @@ -13,7 +13,9 @@
@@ -453,6 +453,15 @@ index c035c47..0e7aea5 100644
  
  /* Supports opaque fd only */
  const VkExternalMemoryProperties nvk_opaque_fd_mem_props = {
+@@ -58,6 +60,8 @@ nvk_memory_type_flags(const VkMemoryType *type,
+ 
+    if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+       flags |= NVKMD_MEM_COHERENT;
++   else if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
++      flags |= NVKMD_MEM_CLIENT_NONCOHERENT;
+ 
+    if (handle_types != 0)
+       flags |= NVKMD_MEM_SHARED;
 diff --git a/src/nouveau/vulkan/nvk_format.c b/src/nouveau/vulkan/nvk_format.c
 index 7307884..1bc3578 100644
 --- a/src/nouveau/vulkan/nvk_format.c
@@ -700,7 +709,7 @@ index ae36a88..6e0953e 100644
     result = wsi_device_init(&pdev->wsi_device,
                              nvk_physical_device_to_handle(pdev),
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
-index 3dacb0a..fdecf5a 100644
+index 3dacb0a..50c9863 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.c
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
 @@ -4,7 +4,11 @@
@@ -729,11 +738,56 @@ index 3dacb0a..fdecf5a 100644
  }
  
  VkResult MUST_CHECK
+@@ -451,6 +460,14 @@ nvkmd_mem_unmap(struct nvkmd_mem *mem, enum nvkmd_mem_map_flags flags)
+    }
+ }
+ 
++/* Windows on ARM64 does not let user mode run DC CVAC/CIVAC (switchgpu W1):
++ * the kernel driver does the cache maintenance through mem->ops. */
++#if defined(_WIN32)
++#define NVKMD_NO_EL0_CACHE_OPS 1
++#else
++#define NVKMD_NO_EL0_CACHE_OPS 0
++#endif
++
+ void
+ nvkmd_mem_sync_to_gpu(struct nvkmd_mem *mem, bool client_map,
+                       uint64_t offset_B, uint64_t range_B)
+@@ -462,7 +479,7 @@ nvkmd_mem_sync_to_gpu(struct nvkmd_mem *mem, bool client_map,
+    assert(util_is_aligned(offset_B, atom_size_B));
+    assert(util_is_aligned(range_B, atom_size_B));
+ 
+-   if (util_has_cache_ops()) {
++   if (util_has_cache_ops() && !NVKMD_NO_EL0_CACHE_OPS) {
+       void *map = client_map ? mem->client_map : mem->map;
+       util_flush_range(map + offset_B, range_B);
+    } else {
+@@ -481,7 +498,7 @@ nvkmd_mem_sync_from_gpu(struct nvkmd_mem *mem, bool client_map,
+    assert(util_is_aligned(offset_B, atom_size_B));
+    assert(util_is_aligned(range_B, atom_size_B));
+ 
+-   if (util_has_cache_ops()) {
++   if (util_has_cache_ops() && !NVKMD_NO_EL0_CACHE_OPS) {
+       void *map = client_map ? mem->client_map : mem->map;
+       util_flush_inval_range(map + offset_B, range_B);
+    } else {
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 06f602f..aebd149 100644
+index 06f602f..6a4514a 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
-@@ -150,6 +150,10 @@ struct nvkmd_pdev {
+@@ -55,6 +55,11 @@ enum nvkmd_mem_flags {
+ 
+    /** This memory object has coherent CPU maps */
+    NVKMD_MEM_COHERENT   = 1 << 5,
++
++   /** switchgpu (W1): a client vkAllocateMemory of a HOST_CACHED type that
++    *  is not HOST_COHERENT; the app calls Flush/Invalidate. Internal NVK
++    *  allocations never set it (they write without flushing). */
++   NVKMD_MEM_CLIENT_NONCOHERENT = 1 << 6,
+ };
+ 
+ #define NVKMD_MEM_PLACEMENT_FLAGS \
+@@ -150,6 +155,10 @@ struct nvkmd_pdev {
      */
     uint32_t bind_align_B;
  
@@ -746,10 +800,10 @@ index 06f602f..aebd149 100644
        dev_t primary_dev;
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
 new file mode 100644
-index 0000000..8984274
+index 0000000..a989b7e
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
-@@ -0,0 +1,1305 @@
+@@ -0,0 +1,1349 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -763,6 +817,7 @@ index 0000000..8984274
 + * fence) plus Mesa's emulated timeline on top of it.
 + */
 +#include "nvkmd_swgpu.h"
++#include "util/cache_ops.h"
 +
 +#include "util/os_misc.h"
 +#include "util/u_memory.h"
@@ -1692,7 +1747,32 @@ index 0000000..8984274
 +   return nvkmd_swgpu_mem(_mem)->handle;
 +}
 +
++/* W1: EL0 cannot run DC CIVAC on Windows (illegal instruction), so the
++ * driver does the cache maintenance of CACHED objects. Whole object. */
++static void
++nvkmd_swgpu_mem_sync(struct nvkmd_mem *_mem, uint32_t op)
++{
++   struct nvkmd_swgpu_mem *mem = nvkmd_swgpu_mem(_mem);
++   struct nvkmd_swgpu_dev *dev = nvkmd_swgpu_dev(_mem->dev);
++   struct swgpu_h3_mem_sync s = { .version = SWGPU_UAPI_VERSION, .handle = mem->handle, .op = op };
++   (void)nvkmd_swgpu_ioctl(dev->h, SWGPU_IOCTL_H3_MEM_SYNC, &s, sizeof(s), 0);
++}
++
++static void
++nvkmd_swgpu_mem_sync_to_gpu(struct nvkmd_mem *mem, uint64_t offset_B, uint64_t range_B)
++{
++   nvkmd_swgpu_mem_sync(mem, SWGPU_H3_SYNC_CLEAN);
++}
++
++static void
++nvkmd_swgpu_mem_sync_from_gpu(struct nvkmd_mem *mem, uint64_t offset_B, uint64_t range_B)
++{
++   nvkmd_swgpu_mem_sync(mem, SWGPU_H3_SYNC_INVALIDATE);
++}
++
 +const struct nvkmd_mem_ops nvkmd_swgpu_mem_ops = {
++   .sync_to_gpu = nvkmd_swgpu_mem_sync_to_gpu,
++   .sync_from_gpu = nvkmd_swgpu_mem_sync_from_gpu,
 +   .free = nvkmd_swgpu_mem_free,
 +   .map = nvkmd_swgpu_mem_map,
 +   .unmap = nvkmd_swgpu_mem_unmap,
@@ -1713,9 +1793,21 @@ index 0000000..8984274
 +   align_B = MAX2(align_B, _dev->pdev->bind_align_B);
 +   size_B = align64(size_B, align_B);
 +
-+   struct swgpu_h3_mem_alloc a = { .version = SWGPU_UAPI_VERSION, .size = size_B };
++   /* W1: memory types without HOST_COHERENT (HOST_CACHED, e.g. the WSI
++    * readback buffer) get a cacheable CPU mapping (driver 0.21.1+); Flush/
++    * Invalidate then go to the driver (SWGPU_IOCTL_H3_MEM_SYNC), which runs
++    * DC CVAC/CIVAC. SWGPU_CACHED=0 goes back to write-combined. */
++   static int cached_env = -1;
++   if (cached_env < 0) {
++      const char *e = getenv("SWGPU_CACHED");
++      cached_env = !(e != NULL && e[0] == '0');
++   }
++   const bool cached = cached_env && (flags & NVKMD_MEM_CLIENT_NONCOHERENT);
++   struct swgpu_h3_mem_alloc a = { .version = SWGPU_UAPI_VERSION, .size = size_B,
++                                   .flags = cached ? SWGPU_H3_MEM_CACHED : 0 };
 +   bool alloc_ok = nvkmd_swgpu_ioctl(dev->h, SWGPU_IOCTL_H3_MEM_ALLOC, &a, sizeof(a), sizeof(a));
-+   swgpu_trace("MEM_ALLOC 0x%llx kind %u -> %s handle %u (err %lu)", (unsigned long long)size_B, pte_kind,
++   swgpu_trace("MEM_ALLOC 0x%llx kind %u%s -> %s handle %u (err %lu)", (unsigned long long)size_B, pte_kind,
++               cached ? " cached" : "",
 +               alloc_ok ? "ok" : "FAILED", a.handle, alloc_ok ? 0ul : GetLastError());
 +   if (!alloc_ok || a.handle == 0)
 +      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "switchgpu MEM_ALLOC failed");
@@ -1727,10 +1819,16 @@ index 0000000..8984274
 +      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
 +   }
 +   /* Write-combined CPU maps: nothing to flush or invalidate. */
-+   flags |= NVKMD_MEM_COHERENT;
++   if (!cached)
++      flags |= NVKMD_MEM_COHERENT;
 +   nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_swgpu_mem_ops, flags, a.size, align_B);
 +   mem->handle = a.handle;
 +   mem->cpu = (void *)(uintptr_t)a.cpu_ptr;
++   if (cached) {
++      /* Write back and drop the lines of the zero fill, so that no dirty
++       * line can later be evicted over what the GPU wrote. */
++      nvkmd_swgpu_mem_sync(&mem->base, SWGPU_H3_SYNC_INVALIDATE);
++   }
 +
 +   result = nvkmd_dev_alloc_va(&dev->base, log_obj, 0, pte_kind, a.size, align_B, 0, &mem->base.va);
 +   if (result != VK_SUCCESS)
@@ -2182,10 +2280,10 @@ index 0000000..f5e5091
 +#endif
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h
 new file mode 100644
-index 0000000..d0d3985
+index 0000000..e7a3556
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,149 @@
 +/* switchgpu user interface for H3 (0.19.0): the GM20B "kernel mode driver"
 + * calls that Mesa NVK's nvkmd backend (nvkmd/swgpu) needs.
 + *
@@ -2221,6 +2319,7 @@ index 0000000..d0d3985
 +#define SWGPU_IOCTL_H3_CTX_DESTROY   SWGPU_IOCTL(0x815)   /* 0x22E054 */
 +#define SWGPU_IOCTL_H3_EXEC          SWGPU_IOCTL(0x816)   /* 0x22E058 */
 +#define SWGPU_IOCTL_H3_WAIT          SWGPU_IOCTL(0x817)   /* 0x22E05C */
++#define SWGPU_IOCTL_H3_MEM_SYNC      SWGPU_IOCTL(0x818)   /* 0x22E060, driver 0.21.0 */
 +
 +#define SWGPU_H3_STATUS_LOST     0xC00002B6u  /* STATUS_DEVICE_REMOVED: GPU restarted, context gone */
 +#define SWGPU_H3_STATUS_FAULTED  0xC0000185u  /* STATUS_IO_DEVICE_ERROR: this context faulted or hung */
@@ -2247,7 +2346,7 @@ index 0000000..d0d3985
 +
 +struct swgpu_h3_mem_alloc {        /* in/out */
 +   uint32_t version;
-+   uint32_t flags;                 /* reserved, 0 */
++   uint32_t flags;                 /* SWGPU_H3_MEM_* */
 +   uint64_t size;                  /* in: bytes, out: rounded to pages */
 +   uint32_t handle;                /* out */
 +   uint32_t pad;
@@ -2291,6 +2390,23 @@ index 0000000..d0d3985
 +};
 +
 +#define SWGPU_H3_EXEC_NO_PREFETCH 1u
++
++/* swgpu_h3_mem_alloc.flags. CACHED (W1, driver 0.21.0): the CPU mapping is
++ * cacheable. The GPU does not snoop the CPU caches, so the caller cleans and
++ * invalidates (DC CIVAC) around GPU access. Without it: write-combined. */
++#define SWGPU_H3_MEM_CACHED 1u
++
++/* Cache maintenance for a CACHED memory object (EL0 cannot run DC CIVAC on
++ * Windows). INVALIDATE before the CPU reads what the GPU wrote, CLEAN after
++ * the CPU wrote and before the GPU reads. Whole object. */
++#define SWGPU_H3_SYNC_CLEAN      1u
++#define SWGPU_H3_SYNC_INVALIDATE 2u
++struct swgpu_h3_mem_sync {         /* in */
++   uint32_t version;
++   uint32_t handle;
++   uint32_t op;                    /* SWGPU_H3_SYNC_* */
++   uint32_t pad;
++};
 +struct swgpu_h3_exec_entry {
 +   uint64_t va;
 +   uint32_t size_dw;               /* dwords */
@@ -2362,7 +2478,7 @@ index 4518281..5417902 100644
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index f40f078..2723595 100644
+index f40f078..cbb5e9e 100644
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
 @@ -87,6 +87,7 @@ wsi_device_init(struct wsi_device *wsi,
@@ -2373,7 +2489,15 @@ index f40f078..2723595 100644
     wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
     wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
     wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
-@@ -562,15 +563,19 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+@@ -234,6 +235,7 @@ wsi_device_init(struct wsi_device *wsi,
+    WSI_GET_CB(SetDebugUtilsObjectNameEXT);
+    WSI_GET_CB(WaitForFences);
+    WSI_GET_CB(MapMemory);
++   WSI_GET_CB(InvalidateMappedMemoryRanges);
+    WSI_GET_CB(UnmapMemory);
+    if (wsi->has_present_wait)
+       WSI_GET_CB(WaitSemaphores);
+@@ -562,15 +564,19 @@ wsi_swapchain_init(const struct wsi_device *wsi,
           };
           result = wsi->CreateCommandPool(_device, &cmd_pool_info, &chain->alloc,
                                         &chain->cmd_pools[i]);
@@ -2395,7 +2519,7 @@ index f40f078..2723595 100644
  
  #ifdef HAVE_LIBDRM
     result = wsi_drm_init_swapchain_implicit_sync(chain);
-@@ -892,17 +897,25 @@ wsi_create_image(const struct wsi_swapchain *chain,
+@@ -892,17 +898,25 @@ wsi_create_image(const struct wsi_swapchain *chain,
  
     result = wsi->CreateImage(chain->device, &info->create,
                               &chain->alloc, &image->image);
@@ -2424,7 +2548,20 @@ index f40f078..2723595 100644
  
     if (info->finish_create) {
        result = info->finish_create(chain, info, image);
-@@ -3584,13 +3597,17 @@ wsi_create_cpu_buffer_image_mem(const struct wsi_swapchain *chain,
+@@ -3086,6 +3100,12 @@ wsi_select_host_memory_type(const struct wsi_device *wsi,
+    if (wsi->sw)
+       req_props |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 
++   /* switchgpu (W1): the CPU reads the whole readback buffer every frame;
++    * a write-combined (coherent) mapping reads at ~200 MB/s. Take the cached
++    * type; wsi_win32_queue_present invalidates before reading. */
++   if (wsi->win32_no_dxgi)
++      req_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++
+    return wsi_select_memory_type(wsi, req_props, 0 /* deny_props */, type_bits);
+ }
+ 
+@@ -3584,13 +3604,17 @@ wsi_create_cpu_buffer_image_mem(const struct wsi_swapchain *chain,
     VkResult result;
  
     result = wsi_create_buffer_blit_context(chain, info, image, 0);
@@ -2445,7 +2582,7 @@ index f40f078..2723595 100644
     return VK_SUCCESS;
  }
 diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
-index cfb921d..e4510e4 100644
+index cfb921d..d02adae 100644
 --- a/src/vulkan/wsi/wsi_common.h
 +++ b/src/vulkan/wsi/wsi_common.h
 @@ -164,6 +164,7 @@ struct wsi_device {
@@ -2456,7 +2593,15 @@ index cfb921d..e4510e4 100644
  
     /* Set to true if the implementation is ok with linear WSI images. */
     bool wants_linear;
-@@ -267,6 +268,8 @@ struct wsi_device_options {
+@@ -254,6 +255,7 @@ struct wsi_device {
+    WSI_CB(SetDebugUtilsObjectNameEXT);
+    WSI_CB(WaitForFences);
+    WSI_CB(MapMemory);
++   WSI_CB(InvalidateMappedMemoryRanges);
+    WSI_CB(UnmapMemory);
+    WSI_CB(WaitSemaphores);
+ #undef WSI_CB
+@@ -267,6 +269,8 @@ struct wsi_device_options {
     bool sw_device;
     bool extra_xwayland_image;
     bool emulate_24as32;
@@ -2466,10 +2611,79 @@ index cfb921d..e4510e4 100644
  
  VkResult
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index 0622857..265d7a4 100644
+index 0622857..359ef01 100644
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
-@@ -838,6 +838,20 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -823,6 +823,68 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
++/* switchgpu W1: SWGPU_PRESENT=stats[,nowait][,nocopy][,noblt] measures the
++ * CPU present path (fence wait, copy out of the write-combined GPU mapping,
++ * StretchBlt) and can skip each step to see what limits the frame rate. */
++enum {
++   SWGPU_PRESENT_STATS  = 1,
++   SWGPU_PRESENT_NOWAIT = 2,
++   SWGPU_PRESENT_NOCOPY = 4,
++   SWGPU_PRESENT_NOBLT  = 8,
++};
++
++static unsigned
++swgpu_present_flags(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = getenv("SWGPU_PRESENT");
++      v = 0;
++      if (e) {
++         if (strstr(e, "stats"))  v |= SWGPU_PRESENT_STATS;
++         if (strstr(e, "nowait")) v |= SWGPU_PRESENT_NOWAIT;
++         if (strstr(e, "nocopy")) v |= SWGPU_PRESENT_NOCOPY;
++         if (strstr(e, "noblt"))  v |= SWGPU_PRESENT_NOBLT;
++      }
++   }
++   return v;
++}
++
++static double
++swgpu_now_ms(void)
++{
++   static LARGE_INTEGER freq;
++   LARGE_INTEGER c;
++   if (!freq.QuadPart)
++      QueryPerformanceFrequency(&freq);
++   QueryPerformanceCounter(&c);
++   return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
++}
++
++static struct {
++   unsigned n, total;
++   double last, frame, wait, copy, blt;
++} swgpu_ps;
++
++static void
++swgpu_present_probe(char *wc, size_t size)
++{
++   /* Once: read speed of the write-combined mapping vs. normal memory. */
++   char *a = (char *)malloc(size), *b = (char *)malloc(size);
++   if (!a || !b) { free(a); free(b); return; }
++   memset(a, 1, size); memset(b, 2, size);
++   double t0 = swgpu_now_ms();
++   memcpy(a, wc, size);
++   double t1 = swgpu_now_ms();
++   memcpy(b, a, size);
++   double t2 = swgpu_now_ms();
++   fprintf(stderr, "wsi-stats: probe %zu KB: read from GPU mapping %.2f ms (%.0f MB/s), "
++           "normal memory %.2f ms (%.0f MB/s)\n", size >> 10,
++           t1 - t0, size / 1048.576 / (t1 - t0 + 1e-9),
++           t2 - t1, size / 1048.576 / (t2 - t1 + 1e-9));
++   free(a); free(b);
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -838,17 +900,73 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
     if (chain->dxgi)
        return wsi_win32_queue_present_dxgi(chain, image, damage);
  
@@ -2477,7 +2691,9 @@ index 0622857..265d7a4 100644
 +    * switchgpu): the GPU render and the blit into cpu_map must be finished
 +    * before we read it. wsi_common only waits for software devices.
 +    */
-+   if (!chain->wsi->wsi->sw) {
++   const unsigned pf = swgpu_present_flags();
++   double t_start = (pf & SWGPU_PRESENT_STATS) ? swgpu_now_ms() : 0;
++   if (!chain->wsi->wsi->sw && !(pf & SWGPU_PRESENT_NOWAIT)) {
 +      VkResult wr = chain->wsi->wsi->WaitForFences(chain->base.device, 1,
 +                                                    &chain->base.fences[image_index],
 +                                                    true, UINT64_MAX);
@@ -2490,7 +2706,63 @@ index 0622857..265d7a4 100644
     char *ptr = (char *)image->base.cpu_map;
     char *dptr = (char *)image->sw.ppvBits;
  
-@@ -983,10 +997,15 @@ wsi_win32_surface_create_swapchain(
+-   for (unsigned h = 0; h < chain->extent.height; h++) {
+-      memcpy(dptr, ptr, chain->extent.width * 4);
+-      dptr += image->sw.bmp_row_pitch;
+-      ptr += image->base.row_pitches[0];
++   /* The blit buffer may be HOST_CACHED without HOST_COHERENT (switchgpu
++    * cached memory, W1): drop stale CPU cache lines before reading what the
++    * GPU wrote. A no-op for coherent memory. */
++   if (!chain->wsi->wsi->sw && image->base.blit.memory != VK_NULL_HANDLE) {
++      const VkMappedMemoryRange range = {
++         VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL,
++         image->base.blit.memory, 0, VK_WHOLE_SIZE,
++      };
++      chain->wsi->wsi->InvalidateMappedMemoryRanges(chain->base.device, 1, &range);
++   }
++   double t_waited = (pf & SWGPU_PRESENT_STATS) ? swgpu_now_ms() : 0;
++   if ((pf & SWGPU_PRESENT_STATS) && swgpu_ps.total == 10)
++      swgpu_present_probe(ptr, (size_t)image->base.row_pitches[0] * chain->extent.height);
++   if (!(pf & SWGPU_PRESENT_NOCOPY)) {
++      for (unsigned h = 0; h < chain->extent.height; h++) {
++         memcpy(dptr, ptr, chain->extent.width * 4);
++         dptr += image->sw.bmp_row_pitch;
++         ptr += image->base.row_pitches[0];
++      }
+    }
+-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
++   double t_copied = (pf & SWGPU_PRESENT_STATS) ? swgpu_now_ms() : 0;
++   if (!(pf & SWGPU_PRESENT_NOBLT) &&
++       !StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+ 
++   if (pf & SWGPU_PRESENT_STATS) {
++      double t_end = swgpu_now_ms();
++      if (swgpu_ps.total++ >= 10) {   /* skip start-up frames */
++         if (swgpu_ps.last != 0)
++            swgpu_ps.frame += t_start - swgpu_ps.last;
++         swgpu_ps.wait += t_waited - t_start;
++         swgpu_ps.copy += t_copied - t_waited;
++         swgpu_ps.blt += t_end - t_copied;
++         if (++swgpu_ps.n == 100) {
++            fprintf(stderr, "wsi-stats: %ux%u avg over 100 presents: frame %.2f ms (%.1f fps), "
++                    "fence wait %.2f ms, copy %.2f ms, StretchBlt %.2f ms\n",
++                    chain->extent.width, chain->extent.height,
++                    swgpu_ps.frame / 99, 99000.0 / (swgpu_ps.frame + 1e-9),
++                    swgpu_ps.wait / 100, swgpu_ps.copy / 100, swgpu_ps.blt / 100);
++            swgpu_ps.n = 0; swgpu_ps.frame = swgpu_ps.wait = swgpu_ps.copy = swgpu_ps.blt = 0;
++            swgpu_ps.last = 0;
++            wsi_win32_set_image_idle(chain, image);
++            return chain->status;
++         }
++      }
++      swgpu_ps.last = t_start;
++   }
++
+    wsi_win32_set_image_idle(chain, image);
+ 
+    return chain->status;
+@@ -983,10 +1101,15 @@ wsi_win32_surface_create_swapchain(
     struct wsi_base_image_params *image_params = supports_dxgi ?
        &dxgi_image_params.base : &cpu_image_params.base;
  
@@ -2506,7 +2778,7 @@ index 0622857..265d7a4 100644
        u_cnd_monotonic_destroy(&chain->acquire_cond);
        mtx_destroy(&chain->acquire_mutex);
        vk_free(allocator, chain);
-@@ -1016,8 +1035,10 @@ wsi_win32_surface_create_swapchain(
+@@ -1016,8 +1139,10 @@ wsi_win32_surface_create_swapchain(
        result = wsi_win32_image_init(device, chain,
                                      create_info, allocator,
                                      &chain->images[image]);
@@ -2518,7 +2790,7 @@ index 0622857..265d7a4 100644
  
        chain->base.image_count++;
     }
-@@ -1109,7 +1130,12 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+@@ -1109,7 +1234,12 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
     wsi->alloc = alloc;
     wsi->wsi = wsi_device;
  

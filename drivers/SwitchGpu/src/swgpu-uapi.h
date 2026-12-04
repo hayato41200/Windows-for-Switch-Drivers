@@ -33,6 +33,7 @@
 #define SWGPU_IOCTL_H3_CTX_DESTROY   SWGPU_IOCTL(0x815)   /* 0x22E054 */
 #define SWGPU_IOCTL_H3_EXEC          SWGPU_IOCTL(0x816)   /* 0x22E058 */
 #define SWGPU_IOCTL_H3_WAIT          SWGPU_IOCTL(0x817)   /* 0x22E05C */
+#define SWGPU_IOCTL_H3_MEM_SYNC      SWGPU_IOCTL(0x818)   /* 0x22E060, driver 0.21.0 */
 
 #define SWGPU_H3_STATUS_LOST     0xC00002B6u  /* STATUS_DEVICE_REMOVED: GPU restarted, context gone */
 #define SWGPU_H3_STATUS_FAULTED  0xC0000185u  /* STATUS_IO_DEVICE_ERROR: this context faulted or hung */
@@ -59,7 +60,7 @@ struct swgpu_h3_info {             /* out */
 
 struct swgpu_h3_mem_alloc {        /* in/out */
    uint32_t version;
-   uint32_t flags;                 /* reserved, 0 */
+   uint32_t flags;                 /* SWGPU_H3_MEM_* */
    uint64_t size;                  /* in: bytes, out: rounded to pages */
    uint32_t handle;                /* out */
    uint32_t pad;
@@ -103,6 +104,23 @@ struct swgpu_h3_ctx_destroy {      /* in */
 };
 
 #define SWGPU_H3_EXEC_NO_PREFETCH 1u
+
+/* swgpu_h3_mem_alloc.flags. CACHED (W1, driver 0.21.0): the CPU mapping is
+ * cacheable. The GPU does not snoop the CPU caches, so the caller cleans and
+ * invalidates (DC CIVAC) around GPU access. Without it: write-combined. */
+#define SWGPU_H3_MEM_CACHED 1u
+
+/* Cache maintenance for a CACHED memory object (EL0 cannot run DC CIVAC on
+ * Windows). INVALIDATE before the CPU reads what the GPU wrote, CLEAN after
+ * the CPU wrote and before the GPU reads. Whole object. */
+#define SWGPU_H3_SYNC_CLEAN      1u
+#define SWGPU_H3_SYNC_INVALIDATE 2u
+struct swgpu_h3_mem_sync {         /* in */
+   uint32_t version;
+   uint32_t handle;
+   uint32_t op;                    /* SWGPU_H3_SYNC_* */
+   uint32_t pad;
+};
 struct swgpu_h3_exec_entry {
    uint64_t va;
    uint32_t size_dw;               /* dwords */
