@@ -1,0 +1,16 @@
+[binaries]
+c = '@LLVM_MINGW_BIN@/aarch64-w64-mingw32-clang.exe'
+cpp = '@LLVM_MINGW_BIN@/aarch64-w64-mingw32-clang++.exe'
+ar = '@LLVM_MINGW_BIN@/llvm-ar.exe'
+strip = '@LLVM_MINGW_BIN@/llvm-strip.exe'
+windres = '@LLVM_MINGW_BIN@/aarch64-w64-mingw32-windres.exe'
+glslang = 'C:/msys64/mingw64/bin/glslangValidator.exe'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'windows'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
