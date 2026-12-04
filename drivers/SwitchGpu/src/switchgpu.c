@@ -38,9 +38,8 @@
 #include <wdf.h>
 #include <spb.h>
 #include "swgpu-blit.h"
-#include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001400u   /* 0.20.0 */
+#define SWGPU_VERSION      0x00000F02u   /* 0.15.2 */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u
@@ -50,7 +49,7 @@
 #define MC_LEN             0x1000u
 #define BAR0_MAP_LEN       0x1000000u   /* Claude: full 16 MB BAR0 (ACPI); GR/FECS are at 0x400000+ */
 #define BAR1_D3_LOW_VA     0x00100000u
-#define BAR1_D3_MAP_LEN    (BAR1_D3_LOW_VA + 2u * PAGE_SIZE)   /* 0.20.0: USERD pages for chid 0..7 and 8..15 */
+#define BAR1_D3_MAP_LEN    (BAR1_D3_LOW_VA + PAGE_SIZE)
 
 #define CAR_CLK_OUT_ENB_H  0x014
 #define CAR_CLK_ENB_H_SET  0x328
@@ -283,10 +282,6 @@ typedef struct _SWGPU_DEVICE {
     BOOLEAN        CopyInFlight;
     volatile LONG  BlitGate;
     volatile LONG  BlitOnline;
-    volatile LONG  H2Channels;   /* Claude 0.17.0: user channels alive; G1 keeps the GPU on */
-    ULONG          ResidentGen;  /* bumped by every resident shutdown: H2 channels are lost */
-    BOOLEAN        AbortValid;   /* 0.18.0: registers F2Abort saw before its reset (H2c culprit) */
-    ULONG          AbortMmu, AbortEngine, AbortInst, AbortPbdmaChan;
     /* G1 scheduler fields under PowerLock. Hardware state under BlitGate. */
     WDFTIMER       PowerTimer;
     WDFWORKITEM    PowerWork;
@@ -704,9 +699,6 @@ static BOOLEAN PmuBindInst(volatile UCHAR *B, ULONGLONG instAddress,
 #define GR_VM_INST_OFF     0x1D0000u
 #define GR_VM_SMMU_PGT_OFF 0x1D1000u
 #define GR_VM_D2_USERD_OFF 0x1D2000u
-#define GR_VM_D2_USERD2_OFF 0x1DB000u /* 0.20.0: USERD for chid 8..15 (BAR1 VA + 0x1000) */
-/* USERD of a channel: 0x200 bytes each, chid 0..7 in the first page, 8..15 in the second. */
-#define SWGPU_USERD_OFF(chid) (((chid) < 8u ? GR_VM_D2_USERD_OFF : GR_VM_D2_USERD2_OFF) + ((chid) & 7u) * 0x200u)
 #define GR_VM_D2_GPFIFO_OFF 0x1D3000u
 #define GR_VM_D2_RUNLIST_OFF 0x1D4000u
 #define GR_VM_D2_PUSHBUF_OFF 0x1D5000u
@@ -725,7 +717,6 @@ static BOOLEAN PmuBindInst(volatile UCHAR *B, ULONGLONG instAddress,
 
 C_ASSERT(GR_VM_D2_RT_OFF + 64u * 64u * sizeof(ULONG) <= GR_VM_F1_PUSH_OFF);
 C_ASSERT(GR_VM_F1_PUSH_OFF + PAGE_SIZE <= GR_VM_F1_SRC_OFF);
-C_ASSERT(GR_VM_F1_PUSH_OFF + PAGE_SIZE <= GR_VM_D2_USERD2_OFF && GR_VM_D2_USERD2_OFF + PAGE_SIZE <= GR_VM_F1_SRC_OFF);
 C_ASSERT(GR_VM_F1_SRC_OFF + GR_VM_F1_BYTES <= GR_VM_F1_DST_OFF);
 C_ASSERT(GR_VM_F1_DST_OFF + GR_VM_F1_BYTES <= GR_VM_ARENA_SIZE);
 C_ASSERT(GR_VM_F1_DST_OFF + GR_VM_F1_BYTES <= GR_VM_BLIT_GPU_PGT);
@@ -2576,9 +2567,6 @@ static ULONG B3cPrepareGrContext(PSWGPU_DEVICE Dev, ULONG goldenBytes,
     bar1PteExpected = ((g_GrVm.Iova + GR_VM_D2_USERD_OFF) >> 8) | 1ull;
     gpuPgd[bar1PdeIndex] = bar1PdeExpected;
     bar1GpuPgt[bar1PteIndex] = bar1PteExpected;
-    /* 0.20.0: second USERD page (chid 8..15) right after the first in BAR1. */
-    RtlZeroMemory((PUCHAR)g_GrVm.Arena + GR_VM_D2_USERD2_OFF, PAGE_SIZE);
-    bar1GpuPgt[bar1PteIndex + 1u] = ((g_GrVm.Iova + GR_VM_D2_USERD2_OFF) >> 8) | 1ull;
     gpuPdb = ((g_GrVm.Iova + GR_VM_GPU_PGD_OFF) & ~0xFFFULL) | 4u;
     inst[0x200 / sizeof(ULONGLONG)] = gpuPdb;
     inst[0x208 / sizeof(ULONGLONG)] = 0xFFFFFFFFFFULL;
@@ -8233,7 +8221,6 @@ static ULONG B3eResidentShutdown(PSWGPU_DEVICE Dev, BOOLEAN DrainIsrs)
         Dev->ResidentIdleRefHeld = FALSE;
     }
     Dev->ResidentActive = FALSE;
-    ++Dev->ResidentGen;
     g_ResidentOwner = NULL;
     Dev->ResidentShutdownResult = error;
     TraceDurable(L"B3eShutdownResult", error);
@@ -8242,9 +8229,6 @@ static ULONG B3eResidentShutdown(PSWGPU_DEVICE Dev, BOOLEAN DrainIsrs)
 }
 
 #include "swgpu-idle.inc"
-#include "swgpu-h1.inc"
-#include "swgpu-h2.inc"
-#include "swgpu-h3.inc"
 
 static VOID B3eResidentStatus(PSWGPU_DEVICE Dev, PSWGPU_RESIDENT_STATUS Out)
 {
@@ -8305,63 +8289,9 @@ static VOID SwGpuDispatchIoctl(WDFQUEUE Queue, WDFREQUEST Request,
     PSWGPU_E3_RESULT e3Out = NULL;
     NTSTATUS status;
     UNREFERENCED_PARAMETER(InputBufferLength);
-    /* Claude 0.19.0: H3 handlers cope with a reset GPU themselves and report
-     * LOST/NOT_READY in their result field. */
-    if (H3Queue(Dev, Request, IoControlCode)) return;
     if (Dev->BlitReset && IoControlCode != IOCTL_SWGPU_RESIDENT_STATUS &&
         IoControlCode != IOCTL_SWGPU_RESIDENT_STOP) {
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
-        return;
-    }
-    if (IoControlCode == IOCTL_SWGPU_H1_COPY) {
-        /* Claude 0.16.0 (H1): CE2 copy inside the caller's own VA space. */
-        SWGPU_H1_COPY_IN copyIn;
-        PVOID in = NULL, outBuf = NULL;
-        WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
-        status = file == NULL ? STATUS_INVALID_DEVICE_REQUEST :
-            WdfRequestRetrieveInputBuffer(Request, sizeof(SWGPU_H1_COPY_IN), &in, NULL);
-        if (NT_SUCCESS(status))
-            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(SWGPU_H1_COPY_OUT), &outBuf, NULL);
-        if (!NT_SUCCESS(status)) { WdfRequestComplete(Request, status); return; }
-        copyIn = *(SWGPU_H1_COPY_IN *)in;
-        (VOID)H1Copy(Dev, SwGpuH1File(file), &copyIn, (SWGPU_H1_COPY_OUT *)outBuf);
-        /* The result is in the output; the IOCTL itself succeeds. */
-        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(SWGPU_H1_COPY_OUT));
-        return;
-    }
-    if (IoControlCode == IOCTL_SWGPU_H2_CHANNEL || IoControlCode == IOCTL_SWGPU_H2_SUBMIT) {
-        /* Claude 0.17.0 (H2a): user channel create/destroy and pushbuffer submit. */
-        PVOID in = NULL, outBuf = NULL;
-        WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
-        BOOLEAN chan = IoControlCode == IOCTL_SWGPU_H2_CHANNEL;
-        status = file == NULL ? STATUS_INVALID_DEVICE_REQUEST :
-            WdfRequestRetrieveInputBuffer(Request, chan ? sizeof(SWGPU_H2_CHANNEL_IN) : sizeof(SWGPU_H2_SUBMIT_IN), &in, NULL);
-        if (NT_SUCCESS(status))
-            status = WdfRequestRetrieveOutputBuffer(Request, chan ? sizeof(SWGPU_H2_CHANNEL_OUT) : sizeof(SWGPU_H2_SUBMIT_OUT), &outBuf, NULL);
-        if (!NT_SUCCESS(status)) { WdfRequestComplete(Request, status); return; }
-        if (chan) {
-            SWGPU_H2_CHANNEL_IN ci = *(SWGPU_H2_CHANNEL_IN *)in;
-            SWGPU_H2_CHANNEL_OUT *co = (SWGPU_H2_CHANNEL_OUT *)outBuf;
-            RtlZeroMemory(co, sizeof(*co));
-            co->Version = SWGPU_VERSION;
-            if (ci.Version != SWGPU_H1_VERSION) co->Result = (ULONG)STATUS_INVALID_PARAMETER;
-            else if (ci.Op == 1u) (VOID)H2Create(Dev, SwGpuH1File(file), co);
-            else if (ci.Op == 2u) {
-                H1Lock();
-                co->Result = SwGpuH1File(file)->Channel == NULL ? (ULONG)STATUS_INVALID_DEVICE_STATE : 0u;
-                H2Destroy(Dev, SwGpuH1File(file), co, InterlockedCompareExchange(&Dev->BlitOnline, 0, 0) != 0);
-                H1Unlock();
-            } else co->Result = (ULONG)STATUS_INVALID_PARAMETER;
-            WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(*co));
-        } else {
-            SWGPU_H2_SUBMIT_IN si = *(SWGPU_H2_SUBMIT_IN *)in;
-            SWGPU_H2_SUBMIT_OUT *so = (SWGPU_H2_SUBMIT_OUT *)outBuf;
-            RtlZeroMemory(so, sizeof(*so));
-            so->Version = SWGPU_VERSION;
-            if (si.Version != SWGPU_H1_VERSION) so->Result = (ULONG)STATUS_INVALID_PARAMETER;
-            else (VOID)H2Submit(Dev, SwGpuH1File(file), &si, so);
-            WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(*so));
-        }
         return;
     }
     if (IoControlCode == IOCTL_SWGPU_BLIT_TEST) {
@@ -8517,21 +8447,8 @@ VOID SwGpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 {
     PSWGPU_DEVICE dev = SwGpuGetDevice(WdfIoQueueGetDevice(Queue));
     if (InterlockedCompareExchange(&dev->BlitGate, 1, 0) != 0) {
-        /* 0.19.3: H3 (NVK) requests wait for a display present or a G1 tick
-         * to finish instead of failing; NVK cannot recover from a refused
-         * VM_BIND. Up to 2 s; the queue runs at PASSIVE_LEVEL. */
-        BOOLEAN h3 = IoControlCode == SWGPU_IOCTL_H3_VM_BIND || IoControlCode == SWGPU_IOCTL_H3_CTX_CREATE ||
-                     IoControlCode == SWGPU_IOCTL_H3_CTX_DESTROY || IoControlCode == SWGPU_IOCTL_H3_EXEC;
-        ULONG i;
-        BOOLEAN got = FALSE;
-        for (i = 0u; h3 && i < 2200u && !got; ++i) {
-            if (i < 200u) Us(10u); else Ms(1u);
-            got = InterlockedCompareExchange(&dev->BlitGate, 1, 0) == 0;
-        }
-        if (!got) {
-            WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
-            return;
-        }
+        WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+        return;
     }
     SwGpuDispatchIoctl(Queue, Request, OutputBufferLength, InputBufferLength, IoControlCode);
     InterlockedExchange(&dev->BlitGate, 0);
@@ -8839,28 +8756,15 @@ NTSTATUS SwGpuEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     Pnp.EvtDeviceD0ExitPreInterruptsDisabled = SwGpuEvtD0Quiesce;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &Pnp);
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_UNKNOWN);
-    {
-        /* Claude 0.16.0 (H1): per-handle VA spaces; ALLOC/FREE/INFO run in the caller. */
-        WDF_FILEOBJECT_CONFIG fileConfig;
-        WDF_OBJECT_ATTRIBUTES fileAttributes;
-        H1Init();
-        WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK, H1EvtFileCleanup);
-        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttributes, SWGPU_H1_FILE);
-        WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, &fileAttributes);
-        WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, H1EvtIoInCallerContext);
-    }
     /* Claude 0.5.1: an unnamed PnP FDO rejects WdfDeviceInitAssignSDDLString (0xC0000079).
        Admin-only access now comes from the INF [SwGpu_Inst.NT.HW] Security value. */
     Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, SwGpuBlitInternal,
         IRP_MJ_INTERNAL_DEVICE_CONTROL, NULL, 0);
     if (!NT_SUCCESS(Status)) return Status;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, SWGPU_DEVICE);
-    Attributes.EvtCleanupCallback = H1EvtDeviceCleanup;
     Status = WdfDeviceCreate(&DeviceInit, &Attributes, &Device);
     if (!NT_SUCCESS(Status)) return Status;
     SwGpuGetDevice(Device)->Device = Device;
-    H3InitGlobals(SwGpuGetDevice(Device));      /* Claude 0.19.0 (H3a) */
-    H3RegisterProcessNotify(FALSE);
     G1CreateObjects(SwGpuGetDevice(Device));
     KeInitializeEvent(&SwGpuGetDevice(Device)->E3Event, SynchronizationEvent, FALSE);
     Status = WdfDeviceCreateDeviceInterface(Device, &SwGpuBlitDeviceInterface, NULL);
@@ -8879,12 +8783,6 @@ NTSTATUS SwGpuEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     return STATUS_SUCCESS;
 }
 
-static VOID SwGpuEvtDriverUnload(WDFDRIVER Driver)
-{
-    UNREFERENCED_PARAMETER(Driver);
-    H3RegisterProcessNotify(TRUE);
-}
-
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG Config;
@@ -8899,6 +8797,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         SwGpuParamsPath[0] = L'\0';
     }
     WDF_DRIVER_CONFIG_INIT(&Config, SwGpuEvtDeviceAdd);
-    Config.EvtDriverUnload = SwGpuEvtDriverUnload;
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }
