@@ -909,9 +909,101 @@ static int test_compute_read(const char *name, int use_ubo)
    return bad == 0;
 }
 
+/* W1: HOST_CACHED (non-coherent) memory. The GPU fills a 2 MB buffer with a
+ * new value each round; the CPU has the old lines in its cache (it read
+ * them), invalidates, and must see only the new value. Then the CPU writes,
+ * flushes, the GPU copies into the first buffer, and the CPU checks again. */
+static int test_cached(void)
+{
+   const VkDeviceSize size = 2u << 20;
+   VkBuffer b[2];
+   VkDeviceMemory m[2];
+   uint32_t *p[2];
+   uint32_t type = ~0u;
+   for (uint32_t i = 0; i < memprops.memoryTypeCount; i++) {
+      VkMemoryPropertyFlags f = memprops.memoryTypes[i].propertyFlags;
+      if ((f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { type = i; break; }
+   }
+   if (type == ~0u) { printf("H5: no HOST_CACHED non-coherent memory type\n"); return 0; }
+   for (int k = 0; k < 2; k++) {
+      VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+      bi.size = size;
+      bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      CHECK(vkCreateBuffer(dev, &bi, NULL, &b[k]));
+      VkMemoryRequirements mr;
+      vkGetBufferMemoryRequirements(dev, b[k], &mr);
+      VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+      ai.allocationSize = mr.size;
+      ai.memoryTypeIndex = type;
+      CHECK(vkAllocateMemory(dev, &ai, NULL, &m[k]));
+      CHECK(vkBindBufferMemory(dev, b[k], m[k], 0));
+      CHECK(vkMapMemory(dev, m[k], 0, VK_WHOLE_SIZE, 0, (void **)&p[k]));
+   }
+   const size_t n = size / 4;
+   int bad = 0;
+   double tinv = 0, tread = 0;
+   for (int round = 0; round < 40; round++) {
+      volatile uint32_t sum = 0;
+      for (size_t i = 0; i < n; i += 16) sum += p[0][i];       /* old lines into the cache */
+      uint32_t v = 0x1000u + round * 0x01010101u;
+      VkCommandBuffer cb;
+      if (!begin_cmd(&cb)) return 0;
+      if (round & 1) {
+         for (size_t i = 0; i < n; i++) p[1][i] = v ^ (uint32_t)i;
+         VkMappedMemoryRange fr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, m[1], 0, VK_WHOLE_SIZE };
+         CHECK(vkFlushMappedMemoryRanges(dev, 1, &fr));
+         VkBufferCopy c = { 0, 0, size };
+         vkCmdCopyBuffer(cb, b[1], b[0], 1, &c);
+      } else {
+         vkCmdFillBuffer(cb, b[0], 0, size, v);
+      }
+      VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+      if (!submit_wait(cb, (round & 1) ? "cached: CPU write + GPU copy" : "cached: GPU fill")) return 0;
+      vkFreeCommandBuffers(dev, pool, 1, &cb);
+      double t0 = now_ms();
+      VkMappedMemoryRange ir = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, m[0], 0, VK_WHOLE_SIZE };
+      CHECK(vkInvalidateMappedMemoryRanges(dev, 1, &ir));
+      double t1 = now_ms();
+      size_t wrong = 0, first = 0;
+      for (size_t i = 0; i < n; i++) {
+         uint32_t want = (round & 1) ? (v ^ (uint32_t)i) : v;
+         if (p[0][i] != want) { if (!wrong) first = i; wrong++; }
+      }
+      double t2 = now_ms();
+      tinv += t1 - t0; tread += t2 - t1;
+      if (wrong) {
+         uint32_t seen = p[0][first];
+         /* Late GPU writes or a stale line? Wait, invalidate again, recheck. */
+         Sleep(2);
+         CHECK(vkInvalidateMappedMemoryRanges(dev, 1, &ir));
+         size_t wrong2 = 0;
+         for (size_t i = 0; i < n; i++) {
+            uint32_t want = (round & 1) ? (v ^ (uint32_t)i) : v;
+            if (p[0][i] != want) wrong2++;
+         }
+         printf("H5: cached round %d (%s): %zu of %zu words wrong, first at byte 0x%zx, read 0x%08x want 0x%08x; "
+                "after 2 ms + invalidate again: %zu wrong\n", round, (round & 1) ? "copy" : "fill", wrong, n, first * 4,
+                seen, (round & 1) ? (v ^ (uint32_t)first) : v, wrong2);
+         bad++;
+      }
+   }
+   printf("H5: cached memory: %d of 40 rounds had wrong words\n", bad);
+   printf("H5: cached memory: invalidate %.2f ms, read+check 2 MB %.2f ms (average)\n", tinv / 40, tread / 40);
+   for (int k = 0; k < 2; k++) { vkDestroyBuffer(dev, b[k], NULL); vkFreeMemory(dev, m[k], NULL); }
+   return !bad;
+}
+
 int main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
+   if (argc > 1 && atoi(argv[1]) == 19) {
+      int ok = setup() && test_cached();
+      printf("H5: cached memory: %s\n", ok ? "OK" : "FAILED");
+      teardown();
+      printf("H5 RESULT %s (%d of 1 failed)\n", ok ? "PASS" : "FAIL", !ok);
+      return ok ? 0 : 1;
+   }
    if (argc > 1 && atoi(argv[1]) == 18) {
       int ok = setup() && test_variant("BaseInstance 5 (root CB0+0x4)", F_BI, NULL);
       printf("H5: BaseInstance: %s\n", ok ? "OK" : "FAILED");

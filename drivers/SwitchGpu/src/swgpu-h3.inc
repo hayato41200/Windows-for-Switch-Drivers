@@ -52,6 +52,7 @@ typedef struct _H3_OBJ {
     PUCHAR Kva;            /* kernel mapping (tables, channel blocks) */
     PVOID Uva;             /* user mapping (memory objects) */
     ULONG Pages, Iova;     /* untagged IOVA */
+    BOOLEAN Cached;        /* W1: cacheable user mapping (SWGPU_H3_MEM_CACHED) */
 } H3_OBJ;
 
 typedef struct _H3_MEM { H3_OBJ Obj; ULONG Handle; } H3_MEM;
@@ -175,8 +176,9 @@ static volatile ULONG *H3SmmuPte(ULONG Iova)
 }
 
 /* Lock held. Pages + IOVA + SMMU PTEs (+ kernel or user mapping). */
-static NTSTATUS H3ObjAlloc(H3_OBJ *O, ULONG Pages, BOOLEAN User)
+static NTSTATUS H3ObjAlloc(H3_OBJ *O, ULONG Pages, BOOLEAN User, BOOLEAN Cached)
 {
+    MEMORY_CACHING_TYPE userType = Cached ? MmCached : MmWriteCombined;
     PHYSICAL_ADDRESS low, high, skip;
     PPFN_NUMBER pfns;
     ULONG first, i;
@@ -184,7 +186,7 @@ static NTSTATUS H3ObjAlloc(H3_OBJ *O, ULONG Pages, BOOLEAN User)
     if (Pages == 0u || Pages > H3_IOVA_PAGES) return STATUS_INVALID_PARAMETER;
     low.QuadPart = 0; high.QuadPart = 0x3FFFFFFFFll; skip.QuadPart = 0;
     O->Mdl = MmAllocatePagesForMdlEx(low, high, skip, (SIZE_T)Pages * PAGE_SIZE,
-                                     User ? MmWriteCombined : MmNonCached, MM_ALLOCATE_FULLY_REQUIRED);
+                                     User ? userType : MmNonCached, MM_ALLOCATE_FULLY_REQUIRED);
     if (O->Mdl == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     if (MmGetMdlByteCount(O->Mdl) != (SIZE_T)Pages * PAGE_SIZE) goto fail;
     pfns = MmGetMdlPfnArray(O->Mdl);
@@ -202,10 +204,17 @@ static NTSTATUS H3ObjAlloc(H3_OBJ *O, ULONG Pages, BOOLEAN User)
     g_H3.OuterDirty = TRUE;
     if (User) {
         __try {
-            O->Uva = MmMapLockedPagesSpecifyCache(O->Mdl, UserMode, MmWriteCombined, NULL, FALSE,
+            O->Uva = MmMapLockedPagesSpecifyCache(O->Mdl, UserMode, userType, NULL, FALSE,
                                                   NormalPagePriority | MdlMappingNoExecute);
         } __except (EXCEPTION_EXECUTE_HANDLER) { O->Uva = NULL; }
         if (O->Uva == NULL) goto failMapped;
+        O->Cached = Cached;
+        if (Cached) {
+            /* Kernel alias (cacheable too) for the cache maintenance. */
+            O->Kva = (PUCHAR)MmMapLockedPagesSpecifyCache(O->Mdl, KernelMode, MmCached, NULL, FALSE,
+                                                          NormalPagePriority | MdlMappingNoExecute);
+            if (O->Kva == NULL) { MmUnmapLockedPages(O->Uva, O->Mdl); O->Uva = NULL; goto failMapped; }
+        }
     } else {
         O->Kva = (PUCHAR)MmMapLockedPagesSpecifyCache(O->Mdl, KernelMode, MmNonCached, NULL, FALSE,
                                                       NormalPagePriority | MdlMappingNoExecute);
@@ -232,6 +241,7 @@ static VOID H3ObjFree(PSWGPU_DEVICE Dev, H3_OBJ *O)
 {
     ULONG i;
     if (O->Mdl == NULL) return;
+    if (O->Uva != NULL && O->Kva != NULL) { MmUnmapLockedPages(O->Kva, O->Mdl); O->Kva = NULL; }
     if (O->Uva != NULL) MmUnmapLockedPages(O->Uva, O->Mdl);
     O->Uva = NULL;
     if (g_H1.Quarantined) {
@@ -268,7 +278,7 @@ static volatile ULONGLONG *H3PtFor(H3_VM *Vm, ULONG Pde, BOOLEAN Create)
         if (!Create || g_H1.Quarantined) return NULL;
         pt = (H3_OBJ *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pt), 'h3wS');
         if (pt == NULL) return NULL;
-        if (!NT_SUCCESS(H3ObjAlloc(pt, 0x40000u / PAGE_SIZE, FALSE))) { ExFreePoolWithTag(pt, 'h3wS'); return NULL; }
+        if (!NT_SUCCESS(H3ObjAlloc(pt, 0x40000u / PAGE_SIZE, FALSE, FALSE))) { ExFreePoolWithTag(pt, 'h3wS'); return NULL; }
         Vm->Pt[Pde] = pt;
         H3Pgd(Vm)[Pde] = ((((ULONGLONG)pt->Iova) | ACR_GM20B_IOMMU_TAG) << 24) | (5ull << 32);
         KeMemoryBarrier();
@@ -304,7 +314,7 @@ static NTSTATUS H3VmGet(PSWGPU_H1_FILE F, BOOLEAN Create, H3_VM **Out)
     if (g_H1.Quarantined || !g_H3.Ready) return STATUS_DEVICE_NOT_READY;
     vm = (H3_VM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*vm), 'h3wS');
     if (vm == NULL) return STATUS_INSUFFICIENT_RESOURCES;
-    if (!NT_SUCCESS(H3ObjAlloc(&vm->Pgd, 0x10000u / PAGE_SIZE, FALSE))) {
+    if (!NT_SUCCESS(H3ObjAlloc(&vm->Pgd, 0x10000u / PAGE_SIZE, FALSE, FALSE))) {
         ExFreePoolWithTag(vm, 'h3wS');
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -356,7 +366,8 @@ static NTSTATUS H3MemAlloc(PSWGPU_H1_FILE F, struct swgpu_h3_mem_alloc *A)
     H3_MEM *m;
     NTSTATUS status;
     ULONG h, pages;
-    if (A->version != SWGPU_UAPI_VERSION || A->size == 0u || A->size > (ULONGLONG)H3_IOVA_PAGES * PAGE_SIZE)
+    if (A->version != SWGPU_UAPI_VERSION || A->size == 0u || A->size > (ULONGLONG)H3_IOVA_PAGES * PAGE_SIZE ||
+        (A->flags & ~SWGPU_H3_MEM_CACHED) != 0u)
         return STATUS_INVALID_PARAMETER;
     pages = (ULONG)((A->size + PAGE_SIZE - 1u) / PAGE_SIZE);
     H1Lock();
@@ -368,7 +379,7 @@ static NTSTATUS H3MemAlloc(PSWGPU_H1_FILE F, struct swgpu_h3_mem_alloc *A)
     if (h == H3_MAX_MEMS) { H1Unlock(); return STATUS_INSUFFICIENT_RESOURCES; }
     m = (H3_MEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*m), 'h3wS');
     if (m == NULL) { H1Unlock(); return STATUS_INSUFFICIENT_RESOURCES; }
-    status = H3ObjAlloc(&m->Obj, pages, TRUE);
+    status = H3ObjAlloc(&m->Obj, pages, TRUE, (A->flags & SWGPU_H3_MEM_CACHED) != 0u);
     if (!NT_SUCCESS(status)) { ExFreePoolWithTag(m, 'h3wS'); H1Unlock(); return status; }
     m->Handle = h;
     vm->Mem[h] = m;
@@ -378,6 +389,58 @@ static NTSTATUS H3MemAlloc(PSWGPU_H1_FILE F, struct swgpu_h3_mem_alloc *A)
     A->cpu_ptr = (ULONGLONG)(ULONG_PTR)m->Obj.Uva;
     H1Unlock();
     return STATUS_SUCCESS;
+}
+
+/* W1: data cache maintenance by VA to the point of coherency. On this
+ * Windows KeFlushIoBuffers was not enough (stale lines stayed), and
+ * EL0 may not run DC CIVAC, so the driver runs it on the caller's mapping
+ * on its own cacheable kernel alias of the pages (the data cache is PIPT,
+ * so that covers the user mapping too). Clean (DC CVAC) or clean + invalidate
+ * (DC CIVAC), then DSB SY. */
+static LONG g_H3CacheOpFaults;
+static VOID H3CacheOp(PVOID Va, SIZE_T Bytes, BOOLEAN Invalidate)
+{
+    ULONG64 ctr, line;
+    ULONG_PTR p, end;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    line = 4ull << ((ctr >> 16) & 0xFu);           /* DminLine, bytes */
+    p = (ULONG_PTR)Va & ~(ULONG_PTR)(line - 1u);
+    end = (ULONG_PTR)Va + Bytes;
+    __try {
+        if (Invalidate) {
+            for (; p < end; p += line) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+        } else {
+            for (; p < end; p += line) __asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (InterlockedIncrement(&g_H3CacheOpFaults) == 1) Trace(L"H3CacheOpFault", (ULONG)GetExceptionCode());
+    }
+    __asm__ volatile("dsb sy" : : : "memory");
+}
+
+/* Caller context. W1: cache maintenance on a CACHED memory object. The GPU
+ * does not snoop the CPU caches (H3CacheOp). */
+static NTSTATUS H3MemSync(PSWGPU_H1_FILE F, const struct swgpu_h3_mem_sync *A)
+{
+    H3_VM *vm;
+    H3_MEM *m;
+    NTSTATUS status = STATUS_INVALID_HANDLE;
+    if (A->version != SWGPU_UAPI_VERSION ||
+        (A->op != SWGPU_H3_SYNC_CLEAN && A->op != SWGPU_H3_SYNC_INVALIDATE)) return STATUS_INVALID_PARAMETER;
+    H1Lock();
+    vm = F->H3Vm;
+    if (vm != NULL && vm->Process == PsGetCurrentProcess() && A->handle >= 1u && A->handle < H3_MAX_MEMS &&
+        (m = vm->Mem[A->handle]) != NULL) {
+        if (m->Obj.Cached) {
+            LONG before = g_H3CacheOpFaults;
+            H3CacheOp(m->Obj.Kva, (SIZE_T)m->Obj.Pages * PAGE_SIZE, A->op == SWGPU_H3_SYNC_INVALIDATE);
+            status = g_H3CacheOpFaults != before ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+        } else {
+            status = STATUS_NOT_SUPPORTED;      /* not a CACHED object: nothing to do */
+        }
+    }
+    H1Unlock();
+    return status;
 }
 
 /* Lock held. Clear every PTE of this VM that points into the memory object. */
@@ -549,7 +612,7 @@ static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3
     if (slot == H3_CHIDS || w == H3_CTX_WINDOWS) { status = STATUS_INSUFFICIENT_RESOURCES; goto out; }
     c = (H3_CTX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), 'h3wS');
     if (c == NULL) { status = STATUS_INSUFFICIENT_RESOURCES; goto out; }
-    status = H3ObjAlloc(&c->Blk, H3_BLK_PAGES, FALSE);
+    status = H3ObjAlloc(&c->Blk, H3_BLK_PAGES, FALSE, FALSE);
     if (!NT_SUCCESS(status)) goto out;
     c->Chid = H3_CHID_FIRST + slot;
     c->Win = w;
@@ -935,12 +998,14 @@ static BOOLEAN H3CallerContext(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, WDFREQUEST R
     case SWGPU_IOCTL_H3_MEM_ALLOC:  need = sizeof(struct swgpu_h3_mem_alloc); break;
     case SWGPU_IOCTL_H3_MEM_FREE:   need = sizeof(struct swgpu_h3_mem_free); break;
     case SWGPU_IOCTL_H3_WAIT:       need = sizeof(struct swgpu_h3_wait); break;
+    case SWGPU_IOCTL_H3_MEM_SYNC:   need = sizeof(struct swgpu_h3_mem_sync); break;
     default: return FALSE;
     }
     status = Code == SWGPU_IOCTL_H3_INFO ?
         WdfRequestRetrieveOutputBuffer(Request, need, &buf, NULL) :
         WdfRequestRetrieveInputBuffer(Request, need, &buf, NULL);
-    if (NT_SUCCESS(status) && Code != SWGPU_IOCTL_H3_INFO && Code != SWGPU_IOCTL_H3_MEM_FREE)
+    if (NT_SUCCESS(status) && Code != SWGPU_IOCTL_H3_INFO && Code != SWGPU_IOCTL_H3_MEM_FREE &&
+        Code != SWGPU_IOCTL_H3_MEM_SYNC)
         status = WdfRequestRetrieveOutputBuffer(Request, need, &buf, NULL);   /* same system buffer */
     if (!NT_SUCCESS(status)) { WdfRequestComplete(Request, status); return TRUE; }
     switch (Code) {
@@ -960,6 +1025,9 @@ static BOOLEAN H3CallerContext(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, WDFREQUEST R
         break;
     case SWGPU_IOCTL_H3_MEM_FREE:
         WdfRequestComplete(Request, H3MemFree(Dev, F, (const struct swgpu_h3_mem_free *)buf));
+        break;
+    case SWGPU_IOCTL_H3_MEM_SYNC:
+        WdfRequestComplete(Request, H3MemSync(F, (const struct swgpu_h3_mem_sync *)buf));
         break;
     default:
         (VOID)H3Wait(Dev, F, (struct swgpu_h3_wait *)buf);     /* result in the buffer */
@@ -1031,7 +1099,7 @@ static VOID H1EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
     }
     if (code != IOCTL_SWGPU_H1_ALLOC && code != IOCTL_SWGPU_H1_FREE && code != IOCTL_SWGPU_H1_INFO &&
         code != IOCTL_SWGPU_H2_WAIT && code != SWGPU_IOCTL_H3_INFO && code != SWGPU_IOCTL_H3_MEM_ALLOC &&
-        code != SWGPU_IOCTL_H3_MEM_FREE && code != SWGPU_IOCTL_H3_WAIT) {
+        code != SWGPU_IOCTL_H3_MEM_FREE && code != SWGPU_IOCTL_H3_WAIT && code != SWGPU_IOCTL_H3_MEM_SYNC) {
         status = WdfDeviceEnqueueRequest(Device, Request);
         if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
         return;

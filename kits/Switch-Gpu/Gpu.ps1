@@ -38,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL', 'Present')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1299,7 +1299,7 @@ function Invoke-Tri {
   if (Test-Path $png) { try { Start-Process -FilePath $png } catch { } }
 }
 
-function Invoke-Cube([bool]$Dump = $false) {
+function Invoke-Cube([bool]$Dump = $false, [bool]$Present = $false) {
   # H5: vkcube in a window through Mesa NVK. The Windows WSI path without
   # D3D12 copies each frame with the CPU (StretchBlt). vkcube stops by itself
   # after $frames frames; the frame rate comes from the wall time.
@@ -1313,6 +1313,16 @@ function Invoke-Cube([bool]$Dump = $false) {
     $frames = 3; $sizes = @(,@(500, 500))
     $env:NVK_DEBUG = 'push_dump,push_sync'
   } else { Remove-Item Env:NVK_DEBUG -ErrorAction SilentlyContinue }
+  # W1: SWGPU_PRESENT makes the Mesa WSI print the time of each step of the
+  # CPU present (fence wait, copy out of the GPU mapping, StretchBlt) and can
+  # skip steps, to see which one limits the frame rate.
+  $pmodes = @('')
+  if ($Present) {
+    $frames = 400; $sizes = @(,@(960, 540))
+    # Since driver 0.21.1 the readback buffer is cacheable by default;
+    # 'wc|...' sets SWGPU_CACHED=0 (write-combined, the old path) to compare.
+    $pmodes = @('wc|stats', 'stats', 'stats,noblt', 'stats,nowait')
+  }
   $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
   $env:VK_LOADER_DEBUG = 'error'
   $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
@@ -1320,6 +1330,23 @@ function Invoke-Cube([bool]$Dump = $false) {
   $env:MESA_LOG_FILE = 'C:\SwitchWOA-Mesa.txt'
   $env:RUST_BACKTRACE = '1'
   Remove-Item 'C:\SwitchWOA-Mesa.txt', 'C:\SwitchWOA-Cube.txt' -ErrorAction SilentlyContinue
+  if ($Present) {
+    # W1: check that HOST_CACHED memory is kept in step with the GPU (driver
+    # cache maintenance, vkh5 19) before the frame rate runs use it.
+    foreach ($c in @('1', '0')) {
+      $env:SWGPU_CACHED = $c
+      $out = & (Join-Path $vk 'vkh5.exe') 19 2>&1
+      Remove-Item Env:SWGPU_CACHED -ErrorAction SilentlyContinue
+      Sum ('  cached test with SWGPU_CACHED=' + $c + $(if ($c -eq '0') { ' (write-combined, for comparison)' } else { '' }))
+      $h5 = @($out | Where-Object { "$_" -like 'H5*' })
+      if ($h5.Count -gt 10) { $h5 = $h5[0..4] + @('...') + $h5[($h5.Count - 4)..($h5.Count - 1)] }
+      $h5 | ForEach-Object { Sum ('    ' + $_) }
+    }
+  }
+  foreach ($pm in $pmodes) {
+  Remove-Item Env:SWGPU_CACHED -ErrorAction SilentlyContinue
+  if ($pm -like 'wc|*') { $env:SWGPU_CACHED = '0'; $pm = $pm.Substring(3) }
+  if ($pm -ne '') { $env:SWGPU_PRESENT = $pm; Sum ('----- SWGPU_PRESENT=' + $pm + $(if ($env:SWGPU_CACHED) { ' SWGPU_CACHED=0 (write-combined)' } else { ' (cached)' })) } else { Remove-Item Env:SWGPU_PRESENT -ErrorAction SilentlyContinue }
   foreach ($size in $sizes) {
     $trace = 'C:\SwitchWOA-Trace-{0}.txt' -f $size[0]
     Remove-Item $trace -ErrorAction SilentlyContinue
@@ -1349,7 +1376,8 @@ function Invoke-Cube([bool]$Dump = $false) {
       $p.Kill(); [void]$p.WaitForExit(5000)
     }
     $text = $so.Result + "`r`n--- stderr ---`r`n" + $se.Result
-    Add-Content -Path 'C:\SwitchWOA-Cube.txt' -Value ('===== vkcube ' + $psi.Arguments) -Encoding UTF8
+    Add-Content -Path 'C:\SwitchWOA-Cube.txt' -Value ('===== vkcube ' + $psi.Arguments + ' SWGPU_PRESENT=' + $pm) -Encoding UTF8
+    ($se.Result -split "`r?`n") | Where-Object { $_ -like 'wsi-stats:*' } | ForEach-Object { Sum ('  ' + $_) }
     Add-Content -Path 'C:\SwitchWOA-Cube.txt' -Value $text -Encoding UTF8
     $tail = @(($so.Result + "`n" + $se.Result) -split "`r?`n" | Where-Object { $_ -ne '' })
     if ($tail.Count -gt 25) { $tail = $tail[($tail.Count - 25)..($tail.Count - 1)] }
@@ -1368,8 +1396,11 @@ function Invoke-Cube([bool]$Dump = $false) {
       break
     }
     Sum ('Cube {0}x{1}: {2} frames in {3:N1} s = {4:N1} fps (including start-up)' -f $size[0], $size[1], $frames, $sec, ($frames / $sec))
-    if ($size[0] -eq 960) { Sum 'H5 RESULT PASS (check that the cube turned smoothly and looked right)' }
+    if ($size[0] -eq 960 -and -not $Present) { Sum 'H5 RESULT PASS (check that the cube turned smoothly and looked right)' }
   }
+  }
+  Remove-Item Env:SWGPU_PRESENT, Env:SWGPU_CACHED -ErrorAction SilentlyContinue
+  if ($Present) { Sum 'W1 PRESENT RESULT DONE (compare the fps and the step times above)' }
   if (Test-Path 'C:\SwitchWOA-Mesa.txt') { Sum 'Cube: Mesa log:'; Get-Content 'C:\SwitchWOA-Mesa.txt' -TotalCount 40 | ForEach-Object { Sum ('  ' + $_) } }
   Sum 'Cube: full vkcube output in C:\SwitchWOA-Cube.txt, driver trace in C:\SwitchWOA-Trace-*.txt'
   # Driver recovery state (fault address, GR/PBDMA status) from the trace values.
@@ -1713,6 +1744,7 @@ switch ($Mode) {
   'CubeDump' { Invoke-Cube $true; Show-Device }
   'D3D' { Invoke-D3D; Show-Device }
   'GL' { Invoke-GL; Show-Device }
+  'Present' { Invoke-Cube $false $true }
   'VkInstall' { Invoke-VkInstall }
   'VkRemove' { Invoke-VkRemove }
   'VkMulti' { Invoke-VkMulti; Show-Device }

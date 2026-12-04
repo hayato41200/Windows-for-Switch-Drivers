@@ -65,3 +65,13 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 - 状態（2026-12-04）: 実機で動いた。GL 4.5（互換プロファイル）、三角形のピクセルがすべて正しく、800x480 で 58.9 fps（GL.cmd）。
 - 止まっていた原因: NVK の meta 処理（クリアやコピー）の終わり（`nvk_meta_end_gfx`）は、SET_ZPASS_PIXEL_COUNT / SET_STATISTICS_COUNTER / SET_RENDER_ENABLE_OVERRIDE を MME シャドウ RAM から再生（MODE_METHOD_REPLAY）して戻す。switchgpu のゴールデンコンテキストではこの RAM が初期化されておらず、ゴミの値が再生されて GR が DATA_ERROR（0x400100 = 0x00100000、0x400704 = 0x1944）で止まっていた。
 - 直し方: `nvk_push_draw_state_init` で、この 3 つを MODE_METHOD_TRACK で一度書いて、シャドウ RAM に正しい値を入れる（Windows だけ）。
+
+## 表示の高速化（W1）
+- 原因: Windows の表示（CPU 経由、StretchBlt）では、毎フレーム GPU の描画結果を CPU で読んでいた。GPU のメモリーは write-combined で CPU に見えていて、読み込みが約 210 MB/s しか出ず、960x540 の 1 フレーム約 16 ms のうち 9.4 ms がこのコピーだった。
+- 直し方:
+  - switchgpu 0.21.2: メモリー割り当てに `SWGPU_H3_MEM_CACHED`（CPU からキャッシュ付きで見える）を追加。キャッシュの掃除・無効化は `SWGPU_IOCTL_H3_MEM_SYNC` で、ドライバーがカーネル側の別名に `DC CVAC` / `DC CIVAC` を実行する（Windows のユーザーモードではキャッシュ命令が使えない。`KeFlushIoBuffers` では足りなかった）。
+  - Mesa: アプリが vkAllocateMemory で HOST_CACHED（coherent でない）を選んだメモリーだけキャッシュ付きにする（NVK の内部メモリーは write-combined のまま。内部は Flush をしないため）。vkFlush/vkInvalidateMappedMemoryRanges がドライバーの同期を呼ぶ。WSI の読み戻し用バッファーはキャッシュ付きを選び、読む前に無効化する。
+- 環境変数: `SWGPU_CACHED=0` で元の write-combined に戻す。`SWGPU_PRESENT=stats` で表示の各段階（待ち、コピー、StretchBlt）の時間を 100 フレームごとに出す（`nowait` / `nocopy` / `noblt` で段階を飛ばせる。測定用）。
+- 試験: `vkh5 19`（キャッシュ付きメモリーを GPU と CPU で 40 回やり取りして全部確かめる）、キットの `Present.cmd`。
+- 実機（2026-12-04）: vkcube 960x540 約 53 → 115 fps、D3D11 ウィンドウ表示 81 → 126 fps、OpenGL 65 fps、Feat 14/14、キャッシュ試験 0/40 ずれ。
+- 残り: GPU の完了待ち（約 2 ms）と StretchBlt（約 1.4 ms）。
