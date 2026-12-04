@@ -588,11 +588,11 @@ namespace SwitchCenter
             box.Controls.Add(Theme.Note(T("・オンにすると、Windows を再起動したとき、hekate のメニューで止まらずに「Windows (SwitchWOA)」を起動します。オフにすると、hekate のメニューに戻ります。\n" +
                                           "・オンのままメニューを出したいときは、hekate が起動するときに音量の「−」ボタンを押したままにします。\n" +
                                           "・hekate_ipl.ini に id=SWOAHKT の項目が必要です（SwitchPatcher が入れます）。\n" +
-                                          "・次の再起動から有効です。",
+                                          "・切り替えてから 10 秒ほどで有効になります（すぐに再起動するときは、少し待ってから）。",
                                           "- On: a Windows restart starts \"Windows (SwitchWOA)\" instead of stopping at the hekate menu. Off: back to the hekate menu.\n" +
                                           "- To get the menu while this is on, hold volume down while hekate starts.\n" +
                                           "- Needs the hekate_ipl.ini entry with id=SWOAHKT (SwitchPatcher adds it).\n" +
-                                          "- Applies to the next restart.")));
+                                          "- Takes effect about 10 s after switching (wait a moment before restarting right away).")));
             RefreshRestart();
             return box;
         }
