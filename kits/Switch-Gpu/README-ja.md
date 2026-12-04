@@ -123,3 +123,7 @@ Mesa の NVK（Vulkan）を switchgpu の上で動かすための IOCTL です�
 - 新しい SMMU の PTE を書いたら、次に GPU を使う前に PTC/TLB を flush する。
 - ハングの判定で、フェンスが進んだことも「進んだ」と数える。
 - GPU がリセットされた状態でも、H3 の IOCTL はハンドラーまで届き、結果を構造体で返す。
+
+## W2 耐久試験（Soak.cmd）
+
+`Soak.cmd` は vkcube（960x540、3000 フレーム）、D3D11 のウィンドウとオフスクリーン、OpenGL（Zink）、キャッシュ付きメモリーの試験（vkh5 19）を順番に 30 分間くり返します。どの実行も正常に終わり、PASS の行を出し、GPU の回復が起きないことを確かめます。周回ごとに空きメモリー、非ページプール、温度を記録します。失敗が 5 回になると早めに止め、最後に `W2 SOAK RESULT PASS` か `FAIL` を出します。失敗した実行の出力は `C:\SwitchWOA-Soak.txt` に残ります。時間を変えるには `Gpu.ps1 -Mode Soak -Minutes 60` のように実行します。
