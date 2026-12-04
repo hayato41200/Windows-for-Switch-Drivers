@@ -62,4 +62,6 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 
 - 同じ Mesa のツリー（パッチを当てたもの）から、Zink だけを別のフォルダーにビルドする: `meson setup ..\build-arm64-gl --cross-file cross-arm64.ini --native-file native.ini -Dbuildtype=release -Dvulkan-drivers= -Dgallium-drivers=zink -Dplatforms=windows -Dllvm=disabled -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dzstd=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false` → `ninja`。
 - `package.ps1` は、`opengl32.dll`・`libgallium_wgl.dll`・`libz-1.dll`、キット用の Vulkan ローダー、試験の `glza.exe`（`drivers\SwitchGpu\vktest`）を、キットの `vulkan\gl` に入れる。キットの `GL.cmd` は `GALLIUM_DRIVER=zink` と NVK の ICD を指定して動かす。
-- 状態（2026-12-01）: Zink は GM20B を認識し、GL 4.5 を報告する。最初の描画で GPU が止まる（MMU のフォルトは無く、3 秒で打ち切り）。調査中。
+- 状態（2026-12-04）: 実機で動いた。GL 4.5（互換プロファイル）、三角形のピクセルがすべて正しく、800x480 で 58.9 fps（GL.cmd）。
+- 止まっていた原因: NVK の meta 処理（クリアやコピー）の終わり（`nvk_meta_end_gfx`）は、SET_ZPASS_PIXEL_COUNT / SET_STATISTICS_COUNTER / SET_RENDER_ENABLE_OVERRIDE を MME シャドウ RAM から再生（MODE_METHOD_REPLAY）して戻す。switchgpu のゴールデンコンテキストではこの RAM が初期化されておらず、ゴミの値が再生されて GR が DATA_ERROR（0x400100 = 0x00100000、0x400704 = 0x1944）で止まっていた。
+- 直し方: `nvk_push_draw_state_init` で、この 3 つを MODE_METHOD_TRACK で一度書いて、シャドウ RAM に正しい値を入れる（Windows だけ）。

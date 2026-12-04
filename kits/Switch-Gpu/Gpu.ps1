@@ -1386,7 +1386,7 @@ function Invoke-Cube([bool]$Dump = $false) {
     Set-Content -Path 'C:\SwitchWOA-CubeDriver.txt' -Value $lines -Encoding ascii
     Sum ('Cube: driver recoveries {0}, last reason {1}, culprit chid {2}, MMU fault {3} at {4}:{5} info {6}' -f $q.H2Recoveries, $q.H2LastReason, $q.H2LastCulprit, (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo))
   }
-  Send-Logs @('C:\SwitchWOA-Cube.txt', 'C:\SwitchWOA-Mesa.txt', 'C:\SwitchWOA-Trace-500.txt', 'C:\SwitchWOA-Trace-960.txt', 'C:\SwitchWOA-CubeDriver.txt')
+  Send-Logs @($Log, 'C:\SwitchWOA-Cube.txt', 'C:\SwitchWOA-Mesa.txt', 'C:\SwitchWOA-Trace-500.txt', 'C:\SwitchWOA-Trace-960.txt', 'C:\SwitchWOA-CubeDriver.txt')
 }
 
 function Send-Logs([string[]]$Files) {
@@ -1512,8 +1512,9 @@ function Invoke-VkMulti {
 
 function Invoke-GL {
   # A: OpenGL -> Mesa WGL + Zink (kit vulkan\gl) -> Vulkan -> Mesa NVK.
-  # Runs twice: Zink's default descriptor mode (descriptor buffers when the
-  # driver has them) and ZINK_DESCRIPTORS=lazy (classic descriptor sets).
+  # Runs twice: normally, then with every GPU command decoded and each
+  # submission waited for (NVK_DEBUG=push_dump,push_sync) plus the shaders
+  # (NAK_DEBUG=print), to see where a hang starts.
   $gl = Join-Path $Here 'vulkan\gl'
   $exe = Join-Path $gl 'glza.exe'
   if (-not (Test-Path $exe)) { Sum 'GL: the kit has no vulkan\gl\glza.exe'; return }
@@ -1524,9 +1525,10 @@ function Invoke-GL {
   $env:GALLIUM_DRIVER = 'zink'
   $env:SWGPU_TRACE = 'C:\SwitchWOA-Trace-GL.txt'
   Remove-Item Env:NVK_DEBUG, Env:NAK_DEBUG, Env:MESA_DEBUG -ErrorAction SilentlyContinue
-  foreach ($zmode in @('auto', 'lazy')) {
-    if ($zmode -eq 'auto') { Remove-Item Env:ZINK_DESCRIPTORS -ErrorAction SilentlyContinue } else { $env:ZINK_DESCRIPTORS = $zmode }
-    Sum ('GL: --- ZINK_DESCRIPTORS=' + $zmode + ' ---')
+  foreach ($zmode in @('normal', 'dump')) {
+    Remove-Item Env:ZINK_DESCRIPTORS, Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
+    if ($zmode -eq 'dump') { $env:NVK_DEBUG = 'push_dump,push_sync'; $env:NAK_DEBUG = 'print' }
+    Sum ('GL: --- ' + $zmode + ' ---')
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $psi.WorkingDirectory = $gl
@@ -1539,7 +1541,7 @@ function Invoke-GL {
     $se = $p.StandardError.ReadToEndAsync()
     $finished = $p.WaitForExit(60000)
     if (-not $finished) { $p.Kill(); [void]$p.WaitForExit(5000) }
-    Add-Content -Path $log -Value ("===== ZINK_DESCRIPTORS=$zmode`r`n" + $so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
+    Add-Content -Path $log -Value ("===== $zmode`r`n" + $so.Result + "`r`n--- stderr ---`r`n" + $se.Result) -Encoding UTF8
     foreach ($l in ($so.Result -split "`r?`n")) { if ($l -ne '') { Sum $l } }
     foreach ($l in ($se.Result -split "`r?`n")) { if ($l -match 'ZINK|zink|MESA|error|ERROR') { Sum ('  ' + $l.Trim()) } }
     if (-not $finished) { Sum 'GLZ RESULT FAIL (timeout)' }
@@ -1549,10 +1551,14 @@ function Invoke-GL {
       $fault = ('GL: GPU FAULT: MMU {0} addr {1}:{2} info {3}; GR exc {4} trap {5}; GPC exc {6}' -f (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultHi), (Hex $q.H2LastFaultLo), (Hex $q.H2LastFaultInfo), (Hex $q.H2LastGrException), (Hex $q.H2LastGrTrapAddr), (Hex $q.H2LastGpcException))
       Sum $fault
       Add-Content -Path $log -Value $fault -Encoding UTF8
+      # all recovery values (engine/PBDMA status, culprit) for the hang
+      foreach ($n in ($q.PSObject.Properties | Where-Object { $_.Name -like 'H2Last*' } | Sort-Object Name)) {
+        Add-Content -Path $log -Value ('{0} = {1}' -f $n.Name, (Hex $n.Value)) -Encoding UTF8
+      }
       Start-Sleep -Seconds 13
     }
   }
-  Remove-Item Env:ZINK_DESCRIPTORS -ErrorAction SilentlyContinue
+  Remove-Item Env:ZINK_DESCRIPTORS, Env:NVK_DEBUG, Env:NAK_DEBUG -ErrorAction SilentlyContinue
   Send-Logs @($log, 'C:\SwitchWOA-Trace-GL.txt')
 }
 

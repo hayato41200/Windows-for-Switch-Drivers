@@ -151,7 +151,7 @@ index 2261c84..472d151 100644
  
  struct nvk_compute_state {
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 3fbd54f..c4e0ae2 100644
+index 3fbd54f..ee9bfa3 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -153,6 +153,15 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
@@ -170,7 +170,30 @@ index 3fbd54f..c4e0ae2 100644
     for (uint32_t mme = 0, mme_pos = 0; mme < NVK_MME_COUNT; mme++) {
        size_t size;
        uint32_t *dw = nvk_build_mme(&pdev->info, mme, &size);
-@@ -678,8 +687,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -426,6 +435,22 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+       .vtg_primitives_out_enable = false,
+    });
+ 
++#ifdef _WIN32
++   /* switchgpu: nvk_meta_end_gfx() restores SET_ZPASS_PIXEL_COUNT,
++    * SET_STATISTICS_COUNTER and SET_RENDER_ENABLE_OVERRIDE with
++    * MODE_METHOD_REPLAY, i.e. from the MME shadow RAM. The switchgpu golden
++    * context leaves that RAM uninitialized, and SET_RENDER_ENABLE_OVERRIDE is
++    * never sent in a tracking mode before the first meta op, so the replay
++    * sent garbage (0xf81c7799...) and GR stopped with DATA_ERROR on 0x1944
++    * (the Zink hang). Store valid values with full tracking once.
++    */
++   P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK);
++   P_IMMD(p, NV9097, SET_ZPASS_PIXEL_COUNT, ENABLE_FALSE);
++   P_IMMD(p, NV9097, SET_STATISTICS_COUNTER, {});
++   P_IMMD(p, NV9097, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
++   P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK_WITH_FILTER);
++#endif
++
+    P_IMMD(p, NV9097, SET_POINT_SIZE, fui(1.0));
+    P_IMMD(p, NV9097, SET_ATTRIBUTE_POINT_SIZE, { .enable = ENABLE_TRUE });
+ 
+@@ -678,8 +703,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     P_NV9097_SET_MME_SHADOW_SCRATCH(p, NVK_MME_SCRATCH_ZERO_ADDR_LO, zero_addr);
  
     /* We leave CB0 selected by default */
@@ -189,7 +212,7 @@ index 3fbd54f..c4e0ae2 100644
  
     /* Bind CB0 to all shader groups */
     for (uint32_t group = 0; group < 5; group++) {
-@@ -738,11 +757,91 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
+@@ -738,11 +773,91 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
     BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
  }
  
@@ -281,7 +304,7 @@ index 3fbd54f..c4e0ae2 100644
     const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
-@@ -812,6 +911,9 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
+@@ -812,6 +927,9 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
     }
  
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -291,7 +314,7 @@ index 3fbd54f..c4e0ae2 100644
  
     if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
         (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
-@@ -884,6 +986,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
+@@ -884,6 +1002,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
  
     /* We need to keep the flush_root callback */
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -301,7 +324,7 @@ index 3fbd54f..c4e0ae2 100644
  
     cmd->state.gfx.shaders_dirty = ~0;
  }
-@@ -4391,9 +4496,18 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -4391,9 +4512,18 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
      * descriptor table and not some random UBO.
      */
     if (bound_any_cbuf) {
@@ -320,7 +343,7 @@ index 3fbd54f..c4e0ae2 100644
     }
  }
  
-@@ -4404,6 +4518,9 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+@@ -4404,6 +4534,9 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
     nvk_cmd_flush_gfx_dynamic_state(cmd);
     nvk_cmd_flush_gfx_shaders(cmd);
     nvk_cmd_flush_gfx_cbufs(cmd);
@@ -330,7 +353,7 @@ index 3fbd54f..c4e0ae2 100644
  
     if (NAK_CAN_PRINTF)
        nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
-@@ -4904,6 +5021,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -4904,6 +5037,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
     if (unlikely(!vertexCount || !instanceCount))
        return;
  
@@ -340,7 +363,7 @@ index 3fbd54f..c4e0ae2 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-@@ -4931,6 +5051,11 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+@@ -4931,6 +5067,11 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
     nvk_cmd_flush_gfx_state(cmd);
  
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
@@ -352,7 +375,7 @@ index 3fbd54f..c4e0ae2 100644
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
        P_INLINE_DATA(p, draw_index);
-@@ -5082,6 +5207,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+@@ -5082,6 +5223,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
     if (unlikely(!indexCount || !instanceCount))
        return;
  
@@ -362,7 +385,7 @@ index 3fbd54f..c4e0ae2 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
-@@ -5113,6 +5241,10 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+@@ -5113,6 +5257,10 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
        const uint32_t vertex_offset =
           pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
