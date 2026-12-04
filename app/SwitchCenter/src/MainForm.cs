@@ -557,8 +557,59 @@ namespace SwitchCenter
             stack.Controls.Add(button);
             stack.Controls.Add(screen);
             stack.Controls.Add(battery);
+            stack.Controls.Add(BuildRestartBox());
             stack.Controls.Add(status);
             return page;
+        }
+
+        // 0.11.1: where hekate goes after a Windows restart (switchpwrbtn RebootToId).
+        readonly ToggleSwitch restartWindows = new ToggleSwitch();
+        readonly Label restartState = new Label();
+        bool updatingRestart, restartBusy;
+
+        Card BuildRestartBox()
+        {
+            var box = new Card { Title = T("再起動したとき", "When Windows restarts") };
+            restartWindows.Text = T("hekate から Windows を自動で起動する", "Start Windows from hekate automatically");
+            restartWindows.CheckedChanged += async (_, _) =>
+            {
+                if (updatingRestart || restartBusy) return;
+                bool want = restartWindows.Checked;
+                restartBusy = true;
+                restartWindows.Enabled = false;
+                int? r = await RestartTarget.RunElevatedAsync(want);
+                restartBusy = false;
+                RefreshRestart();
+                if (r == null) restartState.Text = T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled.");
+                else if (r != 0) restartState.Text = T($"設定できませんでした（コード {r}）。", $"Could not save (code {r}).");
+            };
+            box.Controls.Add(restartWindows);
+            box.Controls.Add(restartState);
+            box.Controls.Add(Theme.Note(T("・オンにすると、Windows を再起動したとき、hekate のメニューで止まらずに「Windows (SwitchWOA)」を起動します。オフにすると、hekate のメニューに戻ります。\n" +
+                                          "・オンのままメニューを出したいときは、hekate が起動するときに音量の「−」ボタンを押したままにします。\n" +
+                                          "・hekate_ipl.ini に id=SWOAHKT の項目が必要です（SwitchPatcher が入れます）。\n" +
+                                          "・切り替えてから 10 秒ほどで有効になります（すぐに再起動するときは、少し待ってから）。",
+                                          "- On: a Windows restart starts \"Windows (SwitchWOA)\" instead of stopping at the hekate menu. Off: back to the hekate menu.\n" +
+                                          "- To get the menu while this is on, hold volume down while hekate starts.\n" +
+                                          "- Needs the hekate_ipl.ini entry with id=SWOAHKT (SwitchPatcher adds it).\n" +
+                                          "- Takes effect about 10 s after switching (wait a moment before restarting right away).")));
+            RefreshRestart();
+            return box;
+        }
+
+        void RefreshRestart()
+        {
+            if (restartBusy) return;
+            bool supported = RestartTarget.Supported;
+            updatingRestart = true;
+            restartWindows.Checked = supported && RestartTarget.AutoWindows;
+            updatingRestart = false;
+            restartWindows.Enabled = supported;
+            restartState.Text = !supported ? T("電源ボタンのドライバー（switchpwrbtn 1.0.3.0 以降）が入っていません。「ドライバー」タブから入れられます。",
+                                               "The power button driver (switchpwrbtn 1.0.3.0 or later) is not installed. It can be installed from the Drivers tab.")
+                              : RestartTarget.IdRejected ? T("ドライバーが設定を受け付けていません。もう一度切り替えてください。", "The driver did not accept the setting. Switch it again.")
+                              : restartWindows.Checked ? T("オン: 再起動すると Windows を自動で起動します。", "On: a restart starts Windows automatically.")
+                              : T("オフ: 再起動すると hekate のメニューに戻ります。", "Off: a restart goes back to the hekate menu.");
         }
 
         void LoadPower()
@@ -575,6 +626,7 @@ namespace SwitchCenter
             criticalLevel.Value = level is uint l ? (int)Math.Clamp(l, 1u, 50u) : 5;
             loadingPower = false;
             powerResult.Text = "";
+            RefreshRestart();
             PowerStatus ps = SystemInformation.PowerStatus;
             bool noBattery = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) != 0;
             powerWindowsInfo.Text = T("Windows の電源の情報: ", "Windows power status: ") +
