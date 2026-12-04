@@ -60,6 +60,10 @@ namespace SwitchPatcher
         readonly UiButton firmwareClear = new UiButton { AutoSize = true };
         readonly UiButton firmwareHelpButton = new UiButton { AutoSize = true };
         readonly Label firmwareHelp = new Label { Visible = false };
+        // 0.7.1: or straight from the Switchroot install files (switchroot\install\l4t.00, ...).
+        readonly UiButton firmwareFromImage = new UiButton { Primary = true, AutoSize = true };
+        readonly Label firmwareStatus = new Label { Font = Theme.Small };
+        bool extracting;
         readonly ToggleSwitch hekateBoot = new ToggleSwitch { Checked = false };
         readonly ToggleSwitch hekateInstall = new ToggleSwitch { Checked = true, Margin = new Padding(Theme.Px(24) + 3, 3, 3, 3) };
         readonly TextBox bl31Path = new TextBox { ReadOnly = true };
@@ -114,8 +118,10 @@ namespace SwitchPatcher
             controlCenter.Text = T("コントロールセンター（ログインしたときに起動）", "Control center (starts at login)");
             firmwareBrowse.Text = T("選ぶ…", "Browse...");
             firmwareBrowse.Click += (_, _) => ChooseFirmware();
-            firmwareNote.Text = T("自分の Switchroot Linux から集めたファイルを 1 つのフォルダーに入れて、「フォルダーを選ぶ」で選ぶか、このウィンドウにドラッグしてください。どれも任意で、あるものだけ入れます。",
-                                  "Put the files collected from your own Switchroot Linux in one folder, then choose it with \"Choose folder\" or drag it onto this window. Each is optional; only what is there is added.");
+            firmwareNote.Text = T("いちばん簡単なのは、ダウンロードして展開した Switchroot Linux（Ubuntu など）のインストールファイルを選ぶ方法です。必要なファイルを自動で取り出します（Linux を起動しなくてかまいません）。自分で集めたフォルダーを選ぶか、このウィンドウにドラッグしてもかまいません。どれも任意で、あるものだけ入れます。",
+                                  "The easiest way: choose the install files of your downloaded and unpacked Switchroot Linux (Ubuntu and others); the files needed are taken out automatically, without starting Linux. You can also choose a folder you collected yourself, or drag either onto this window. Each is optional; only what is there is added.");
+            firmwareFromImage.Text = T("インストールファイルから取り出す…", "Take from the install files...");
+            firmwareFromImage.Click += async (_, _) => await ChooseInstallFiles();
             firmwareBrowse.Text = T("フォルダーを選ぶ…", "Choose folder...");
             firmwareClear.Text = T("外す", "Remove");
             firmwareClear.Click += (_, _) => SetFirmware(null, true);
@@ -128,22 +134,30 @@ namespace SwitchPatcher
             firmwareHelp.Font = Theme.Small;
             firmwareHelp.ForeColor = Theme.Text;
             firmwareHelp.Text = T(
-                "1. Switchroot Linux を起動して、次のファイルを USB メモリなどの 1 つのフォルダーにコピーします。\n" +
-                "    ・/lib/firmware/tegra21x_xusb_firmware（USB）\n" +
-                "    ・/lib/firmware/brcm/ の brcmfmac4356A3-pcie.bin と brcmfmac4356A3-pcie.txt（Wi-Fi）、BCM4356A3.hcd（Bluetooth）\n" +
-                "    ・GPU を使うなら、linux-firmware の nvidia/gm20b フォルダー（nvidia フォルダーごと）\n" +
+                "■ インストールファイルから（おすすめ）\n" +
+                "1. Switchroot の Linux（Ubuntu など）をダウンロードして、PC で展開します（SD に入れる前のファイルでかまいません）。\n" +
+                "2. 「インストールファイルから取り出す」で、展開したフォルダーの switchroot\\install\\l4t.00 を選びます（展開したフォルダーをドラッグしても大丈夫です）。l4t.00、l4t.01… がすべてそろっている必要があります。\n" +
+                "3. USB・Wi-Fi・Bluetooth・GPU のファイルを取り出して使います。本体の MAC アドレスは入っていないので、なしで使うか、下の方法で wifi-mac.txt を用意します。\n" +
+                "\n■ 自分で集めたフォルダーから\n" +
+                "1. Switchroot Linux を起動して、/lib/firmware の次のファイルを 1 つのフォルダーにコピーします。\n" +
+                "    ・tegra21x_xusb_firmware（USB）\n" +
+                "    ・brcm/ の brcmfmac4356A3-pcie.bin と .txt（Wi-Fi）、BCM4356A3.hcd（Bluetooth）\n" +
+                "    ・GPU を使うなら nvidia/gm20b フォルダー（nvidia フォルダーごと。.zst のままでは使えないので、展開したもの）\n" +
                 "2. 本体の MAC アドレスを使うなら、Switchroot で見た Wi-Fi の MAC アドレス（xx:xx:xx:xx:xx:xx）を 1 行だけ書いた wifi-mac.txt を、同じフォルダーに置きます。\n" +
                 "3. そのフォルダーを PC に持ってきて選びます。firmware、brcm、lib/firmware などのサブフォルダーに入ったままでも見つけます。\n" +
-                "4. 足りないものは、あとからでも入れられます（Wi-Fi と Bluetooth は、コントロールセンターの「ドライバー」ページからも入れられます）。\n" +
-                "※ ファイル名は Switchroot の版によって少し違うことがあります。brcmfmac4356-pcie.bin / .txt の名前でも見つけます。",
-                "1. Start Switchroot Linux and copy these files into one folder, e.g. on a USB stick:\n" +
-                "    - /lib/firmware/tegra21x_xusb_firmware (USB)\n" +
-                "    - from /lib/firmware/brcm/: brcmfmac4356A3-pcie.bin and brcmfmac4356A3-pcie.txt (Wi-Fi), BCM4356A3.hcd (Bluetooth)\n" +
-                "    - for the GPU, linux-firmware's nvidia/gm20b folder (copy the whole nvidia folder)\n" +
+                "\n足りないものは、あとからでも入れられます（Wi-Fi と Bluetooth は、コントロールセンターの「ドライバー」ページからも入れられます）。",
+                "■ From the install files (recommended)\n" +
+                "1. Download Switchroot Linux (Ubuntu and others) and unpack it on the PC (the files before they go on the SD).\n" +
+                "2. Press \"Take from the install files\" and choose switchroot\\install\\l4t.00 in the unpacked folder (or drag the unpacked folder here). All of l4t.00, l4t.01, ... must be there.\n" +
+                "3. The USB, Wi-Fi, Bluetooth and GPU files are taken out and used. The console's MAC address is not in them: go without it, or add a wifi-mac.txt as below.\n" +
+                "\n■ From a folder you collected\n" +
+                "1. Start Switchroot Linux and copy these files from /lib/firmware into one folder:\n" +
+                "    - tegra21x_xusb_firmware (USB)\n" +
+                "    - from brcm/: brcmfmac4356A3-pcie.bin and .txt (Wi-Fi), BCM4356A3.hcd (Bluetooth)\n" +
+                "    - for the GPU, the nvidia/gm20b folder (the whole nvidia folder, unpacked: .zst files cannot be used)\n" +
                 "2. For the console's own MAC address, put a wifi-mac.txt in the same folder with one line: the Wi-Fi MAC address shown in Switchroot (xx:xx:xx:xx:xx:xx).\n" +
                 "3. Bring the folder to this PC and choose it. Files inside sub-folders such as firmware, brcm or lib/firmware are found too.\n" +
-                "4. Anything missing can be added later (Wi-Fi and Bluetooth also from the control center's Drivers page).\n" +
-                "Note: file names differ a little between Switchroot versions; brcmfmac4356-pcie.bin / .txt are found too.");
+                "\nAnything missing can be added later (Wi-Fi and Bluetooth also from the control center's Drivers page).");
             hekateBoot.Text = T("hekate から起動できるようにする", "Boot from hekate");
             hekateBoot.Description = T("UEFI と hekate の起動項目を ESP に置きます。", "Puts the UEFI and a hekate menu entry on the ESP.");
             hekateInstall.Text = T("hekate も入れる・新しくする（公式の最新リリースから）", "Also add or update hekate (latest official release)");
@@ -219,7 +233,8 @@ namespace SwitchPatcher
             fwCard.Controls.Add(firmwareNote);
             fwCard.Controls.Add(new FieldRow(firmwarePath, firmwareBrowse));
             fwCard.Controls.Add(firmwareList);
-            fwCard.Controls.Add(new Row(firmwareHelpButton, firmwareClear));
+            fwCard.Controls.Add(new Row(firmwareFromImage, firmwareHelpButton, firmwareClear));
+            fwCard.Controls.Add(firmwareStatus);
             fwCard.Controls.Add(firmwareHelp);
             add.Controls.Add(addCard);
             add.Controls.Add(fwCard);
@@ -430,7 +445,7 @@ namespace SwitchPatcher
             diskBox.Enabled = patchRadio.Enabled = installRadio.Enabled = newSdRadio.Enabled = idle;
             partBox.Enabled = idle && !newSdRadio.Checked;      // a new SD gets its partitions made
             drivers.Enabled = testMode.Enabled = controlCenter.Enabled = hekateBoot.Enabled = idle;
-            firmwareBrowse.Enabled = idle;
+            firmwareBrowse.Enabled = firmwareFromImage.Enabled = idle && !extracting;
             hekateInstall.Enabled = bl31Path.Enabled = bl31Browse.Enabled = bl33Path.Enabled = bl33Browse.Enabled = idle && hekateBoot.Checked;
             if (current >= 0) UpdateButtons();
         }
@@ -600,11 +615,66 @@ namespace SwitchPatcher
             string path = DragQueryFile(m.WParam, 0, name, (uint)name.Capacity) > 0 ? name.ToString() : null;
             DragFinish(m.WParam);
             if (path == null || running) return;
-            // A folder, or a file in it (one of the firmware files).
+            Go(StepAdd);
+            // Switchroot's install files (l4t.00, or a folder with switchroot\install\), else a firmware
+            // folder, or a file in one.
+            if (SwitchrootImage.FindFirstPart(path) is string l4t) { _ = ExtractFromImage(l4t); return; }
             string folder = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
             if (folder == null) return;
-            Go(StepAdd);
             SetFirmware(folder, true);
+        }
+
+        async System.Threading.Tasks.Task ChooseInstallFiles()
+        {
+            using var dlg = new OpenFileDialog
+            {
+                Title = T("Switchroot のインストールファイル（switchroot\\install\\l4t.00）", "Switchroot install files (switchroot\\install\\l4t.00)"),
+                Filter = "l4t.00|l4t.00|" + T("すべてのファイル", "All files") + "|*.*",
+            };
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            string l4t = SwitchrootImage.FindFirstPart(dlg.FileName);
+            if (l4t == null)
+            {
+                MessageBox.Show(this, T("Switchroot のインストールファイル（l4t.00）ではありません。展開したフォルダーの switchroot\\install\\l4t.00 を選んでください。",
+                                        "These are not Switchroot install files (l4t.00). Choose switchroot\\install\\l4t.00 in the unpacked folder."), Text);
+                return;
+            }
+            await ExtractFromImage(l4t);
+        }
+
+        /// <summary>Takes the firmware out of the install files into a folder of this user's and uses that.
+        /// A wifi-mac.txt in the folder used so far is carried over (the image has no MAC address).</summary>
+        async System.Threading.Tasks.Task ExtractFromImage(string l4t00)
+        {
+            if (extracting || running) return;
+            extracting = true;
+            firmwareFromImage.Enabled = firmwareBrowse.Enabled = false;
+            firmwareStatus.ForeColor = Theme.TextSecondary;
+            firmwareStatus.Text = T("インストールファイルから取り出しています…", "Taking the files out of the install files...");
+            string outDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"SwitchWOA\SwitchPatcher\switchroot-firmware");
+            string oldMac = firmwarePath.Text.Length > 0 ? Path.Combine(firmwarePath.Text, "wifi-mac.txt") : null;
+            byte[] mac = oldMac != null && File.Exists(oldMac) && !oldMac.StartsWith(outDir, StringComparison.OrdinalIgnoreCase) ? File.ReadAllBytes(oldMac) : null;
+            try
+            {
+                if (mac == null && firmwarePath.Text.Equals(outDir, StringComparison.OrdinalIgnoreCase) && File.Exists(Path.Combine(outDir, "wifi-mac.txt")))
+                    mac = File.ReadAllBytes(Path.Combine(outDir, "wifi-mac.txt"));
+                List<string> files = await System.Threading.Tasks.Task.Run(() => SwitchrootImage.Extract(l4t00, outDir, null));
+                if (mac != null) File.WriteAllBytes(Path.Combine(outDir, "wifi-mac.txt"), mac);
+                firmwareStatus.ForeColor = Theme.Success;
+                firmwareStatus.Text = T($"{Path.GetDirectoryName(l4t00)} から {files.Count} 個のファイルを取り出しました。",
+                                        $"Took {files.Count} files out of {Path.GetDirectoryName(l4t00)}.");
+                SetFirmware(outDir, true);
+            }
+            catch (Exception e) when (e is IOException || e is InvalidDataException || e is UnauthorizedAccessException)
+            {
+                firmwareStatus.ForeColor = Theme.Danger;
+                firmwareStatus.Text = T("取り出せませんでした: ", "Could not take the files out: ") + e.Message;
+            }
+            finally
+            {
+                extracting = false;
+                firmwareFromImage.Enabled = firmwareBrowse.Enabled = !running;
+            }
         }
 
         /// <summary>The options from the steps, or why they cannot be used yet (and the step to fix it).</summary>
