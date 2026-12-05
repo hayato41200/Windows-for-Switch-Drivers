@@ -88,6 +88,7 @@ typedef struct _SWGPU_H1_FILE {
     struct _H2_CHANNEL *Channel;   /* H2: at most one channel per handle */
     struct _H3_VM *H3Vm;           /* H3 (0.19.0): this handle's VM for NVK */
     BOOLEAN H3Closing;             /* cleanup started: no new VM */
+    BOOLEAN H3Kernel;              /* 0.22.0: kernel client (switchrender), no user mappings */
     BOOLEAN HasSlot;
     ULONG Slot;
     PEPROCESS Process;          /* referenced while the handle has a slot */
