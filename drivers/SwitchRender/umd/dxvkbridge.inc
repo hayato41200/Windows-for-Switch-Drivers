@@ -275,6 +275,8 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     d->Dev = NULL;
 }
 
+#include "drawbridge.inc"   /* W6e: shaders, input layout, states, draws */
+
 /* Called by CreateDevice after the stub tables are filled. */
 static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
 {
@@ -300,6 +302,7 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     f->pfnResourceCopy = BrResourceCopy;
     f->pfnFlush = BrFlush;
     f->pfnDestroyDevice = BrDestroyDevice;
+    DrawBridgeInstall(f);
     /* every Map slot (staging, dynamic, ...) and every Unmap slot */
     for (i = 0; i < SWR_NDEV; i++) {
         const char *n = g_devNames[i];

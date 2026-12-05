@@ -550,6 +550,7 @@ function Invoke-D3D {
   if ($dtxt -match 'D3D READBACK RESULT PASS') { Sum 'W6D DIRECT RESULT PASS (DXVK + NVK alone clear and read back correctly)' }
   elseif ($dtxt -match 'DIRECT DXVK RESULT: device created') { Sum 'W6D DIRECT RESULT PARTIAL (DXVK device created alone, readback wrong)' }
   else { Sum 'W6D DIRECT RESULT FAIL (DXVK + NVK alone made no device either)' }
+  if ($dtxt -match 'D3D TRIANGLE RESULT PASS') { Sum 'W6E DIRECT TRIANGLE RESULT PASS (DXVK + NVK alone drew the triangle)' } else { Sum 'W6E DIRECT TRIANGLE RESULT FAIL' }
   foreach ($dl in @(Get-ChildItem 'C:\Users\Public\swrdirect' -Filter '*.log' -ErrorAction SilentlyContinue)) {
     Log ''
     Log ('--- DXVK log (direct) ' + $dl.FullName)
@@ -568,6 +569,9 @@ function Invoke-D3D {
   if ($txt -match 'D3D READBACK RESULT PASS') { Sum 'W6D READBACK RESULT PASS (DXVK + NVK cleared the texture on the GPU and Map read it back)' }
   elseif ($txt -match 'wrong pixels \d+') { Sum 'W6D READBACK RESULT FAIL (pixels came back but were wrong)' }
   else { Sum 'W6D READBACK RESULT FAIL (no pixels read back; see swrumd.log and the DXVK logs below)' }
+  if ($txt -match 'D3D TRIANGLE RESULT PASS') { Sum 'W6E TRIANGLE RESULT PASS (shaders, input layout and draw went through swrumd.dll to DXVK + NVK; green triangle read back)' }
+  elseif ($txt -match 'D3D TRIANGLE RESULT FAIL \(wrong') { Sum 'W6E TRIANGLE RESULT FAIL (drawn, wrong pixels)' }
+  else { Sum 'W6E TRIANGLE RESULT FAIL (not drawn; see swrumd.log: bridge lines and stub calls)' }
   foreach ($dl in @(Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue)) {
     Log ''
     Log ('--- DXVK log ' + $dl.FullName)
@@ -589,7 +593,7 @@ function Invoke-D3D {
     $calc = @($lines | Where-Object { $_ -match 'CalcPrivateDeviceSize' }).Count
     $created = @($lines | Where-Object { $_ -match ': CreateDevice' }).Count
     Sum ("W6A UMD RESULT: swrumd.dll was loaded ({0} log lines, OpenAdapter {1}x, CreateDevice {2}x)" -f $lines.Count, $opened, $created)
-    foreach ($l in $lines) { if ($l -match 'kmt .* -> 0x(?!00000000)' -or $l -match 'CalcPrivateDeviceSize|: CreateDevice|dxvk|bridge') { $Summary.Add("umd: $l") } }
+    foreach ($l in $lines) { if ($l -match 'kmt .* -> 0x(?!00000000)' -or $l -match 'CalcPrivateDeviceSize|: CreateDevice|dxvk|bridge' -or ($l -match ': (dev|dxgi) \w+ #1$' -and $l -notmatch ': dev Calc')) { $Summary.Add("umd: $l") } }
     if ($calc -gt 0) { Sum ("W6B DEVICE RESULT PASS (the runtime went on to CalcPrivateDeviceSize {0}x / CreateDevice {1}x)" -f $calc, $created) }
     else { Sum 'W6B DEVICE RESULT FAIL (the runtime closed the adapter before CalcPrivateDeviceSize with every version list)' }
   } else {

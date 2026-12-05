@@ -185,3 +185,11 @@ DXVK のログ（`C:\Users\Public\d3dprobe_d3d11.log` など）も結果ファ�
 4. `D3D.cmd` を実行します。最初に switchgpu の状態（`switchgpu: AutoResident ...`）が出ます。
 
 NVK の記録が 0.8.2 では取れていなかったのも直しました（NVK は C ランタイムの getenv で読むため）。
+
+## 0.9.0（W6e: 三角形）
+
+swrumd.dll（0.10.0）が、シェーダー（頂点・ピクセル）、入力レイアウト、頂点バッファー、ブレンド・深度・ラスタライザー・サンプラーの状態、描画先、ビューポート、Draw を DXVK につなぐようになりました。Windows から来るシェーダーは入れ物を外した形なので、DXVK に渡す前に DXBC の入れ物を組み立て直します。
+
+d3dprobe.exe（0.7.0）は、塗りつぶしと読み戻しのあと、青く塗った 64x64 に緑の三角形を描いて読み戻します。目標は `W6E TRIANGLE RESULT PASS`（中央が緑、角が青、緑が約 512 ピクセル）です。
+
+手順は同じです（再起動 → `Install.cmd` → `D3D.cmd`）。GPU が起きていないとき（`GpuCtxTries = 100` など）は、先に gpu キットの `F3On.cmd` → 再起動です。
