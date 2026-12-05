@@ -379,14 +379,16 @@ static NTSTATUS H3MemAlloc(PSWGPU_H1_FILE F, struct swgpu_h3_mem_alloc *A)
     if (h == H3_MAX_MEMS) { H1Unlock(); return STATUS_INSUFFICIENT_RESOURCES; }
     m = (H3_MEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*m), 'h3wS');
     if (m == NULL) { H1Unlock(); return STATUS_INSUFFICIENT_RESOURCES; }
-    status = H3ObjAlloc(&m->Obj, pages, TRUE, (A->flags & SWGPU_H3_MEM_CACHED) != 0u);
+    /* A kernel client gets a non-cached kernel mapping only (zeroed). */
+    status = F->H3Kernel ? H3ObjAlloc(&m->Obj, pages, FALSE, FALSE) :
+                           H3ObjAlloc(&m->Obj, pages, TRUE, (A->flags & SWGPU_H3_MEM_CACHED) != 0u);
     if (!NT_SUCCESS(status)) { ExFreePoolWithTag(m, 'h3wS'); H1Unlock(); return status; }
     m->Handle = h;
     vm->Mem[h] = m;
     ++g_H3.Mems;
     A->handle = h;
     A->size = (ULONGLONG)pages * PAGE_SIZE;
-    A->cpu_ptr = (ULONGLONG)(ULONG_PTR)m->Obj.Uva;
+    A->cpu_ptr = (ULONGLONG)(ULONG_PTR)(F->H3Kernel ? (PVOID)m->Obj.Kva : m->Obj.Uva);
     H1Unlock();
     return STATUS_SUCCESS;
 }
@@ -1067,6 +1069,32 @@ static BOOLEAN H3Queue(PSWGPU_DEVICE Dev, WDFREQUEST Request, ULONG Code)
     return TRUE;
 }
 
+/* 0.22.0 (W5b): switchrender sends H3 requests from a kernel handle in its
+ * system thread (ZwDeviceIoControlFile, RequestorMode KernelMode). Only the
+ * H3 calls are allowed that way; such a handle gets kernel-only memory
+ * (cpu_ptr = non-cached kernel VA) and never mixes with user requests. */
+static BOOLEAN H3IsCode(ULONG Code)
+{
+    return Code == SWGPU_IOCTL_H3_INFO || Code == SWGPU_IOCTL_H3_MEM_ALLOC || Code == SWGPU_IOCTL_H3_MEM_FREE ||
+           Code == SWGPU_IOCTL_H3_VM_BIND || Code == SWGPU_IOCTL_H3_CTX_CREATE || Code == SWGPU_IOCTL_H3_CTX_DESTROY ||
+           Code == SWGPU_IOCTL_H3_EXEC || Code == SWGPU_IOCTL_H3_WAIT;
+}
+
+static BOOLEAN H3RequestModeOk(WDFREQUEST Request, ULONG Code)
+{
+    WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
+    PSWGPU_H1_FILE f;
+    if (file == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    f = SwGpuH1File(file);
+    if (WdfRequestGetRequestorMode(Request) == UserMode) return !f->H3Kernel;
+    if (!H3IsCode(Code)) return FALSE;
+    if (!f->H3Kernel) {
+        if (f->H3Vm != NULL || f->HasSlot) return FALSE;     /* already used from user mode */
+        f->H3Kernel = TRUE;
+    }
+    return TRUE;
+}
+
 /* (moved from swgpu-h1.inc in 0.17.0) ALLOC / FREE / INFO / H2 WAIT run in the
  * caller's process (user mappings, long waits); COPY goes
  * through the power-managed sequential queue like the other GPU IOCTLs. */
@@ -1085,8 +1113,7 @@ static VOID H1EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
         /* The queue may run these on any thread: make sure the handle's VM
          * exists and belongs to this process before they are queued. */
         H3_VM *vm = NULL;
-        if (WdfRequestGetRequestorMode(Request) != UserMode || WdfRequestGetFileObject(Request) == NULL ||
-            KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        if (!H3RequestModeOk(Request, code)) {
             WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
             return;
         }
@@ -1104,8 +1131,7 @@ static VOID H1EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
         if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
         return;
     }
-    if (WdfRequestGetRequestorMode(Request) != UserMode || WdfRequestGetFileObject(Request) == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (!H3RequestModeOk(Request, code)) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;
     }

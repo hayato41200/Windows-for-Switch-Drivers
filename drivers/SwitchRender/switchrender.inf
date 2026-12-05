@@ -1,0 +1,60 @@
+;
+; switchrender.inf - Nintendo Switch GPU (GM20B), WDDM render-only adapter
+; on a root-enumerated device (Root\SwitchWoaRender). W3 test driver.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = switchrender.cat
+DriverVer   = 12/05/2026,0.6.2.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+switchrender.sys = 1
+
+[Manufacturer]
+%Mfg% = Std, NTarm64
+
+[Std.NTarm64]
+%DeviceDesc% = SwRender_Inst, Root\SwitchWoaRender
+
+[SwRender_Inst.NT]
+FeatureScore = F9
+CopyFiles = SwRender_Copy
+AddReg = SwRender_SoftwareReg
+
+; dxgkrnl stops a render adapter right after DRIVERCAPS when the driver key has
+; no UserModeDriverName (W3 probe, 0.1.2/0.1.3). swrumd.dll does not exist yet.
+[SwRender_SoftwareReg]
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,swrumd.dll,swrumd.dll,swrumd.dll,swrumd.dll
+HKR,,UserModeDriverNameWow,%REG_MULTI_SZ%,swrumd.dll,swrumd.dll,swrumd.dll,swrumd.dll
+
+[SwRender_Copy]
+switchrender.sys
+
+[SwRender_Inst.NT.Services]
+AddService = switchrender, 0x00000002, SwRender_Service
+
+[SwRender_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 0
+ServiceBinary = %12%\switchrender.sys
+LoadOrderGroup = Video
+
+[Strings]
+Mfg         = "SwitchWOA"
+DiskName    = "SwitchWOA Render"
+DeviceDesc  = "Nintendo Switch GPU (render-only, test)"
+ServiceDesc = "Nintendo Switch GPU render-only adapter"
+REG_MULTI_SZ = 0x00010000

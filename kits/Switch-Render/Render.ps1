@@ -1,0 +1,602 @@
+<#
+  Render.ps1 - W3 test kit for switchrender (Nintendo Switch GPU, WDDM render-only
+  adapter on the root device Root\SwitchWoaRender). ASCII only, Windows PowerShell 5.1.
+
+  -Mode Install : trust the test certificate, remove an old switchrender, create the
+                  root device, install switchrender.inf on it, then show Status.
+  -Mode Status  : device state, driver trace (Parameters key), WDDM adapters seen by
+                  D3DKMTEnumAdapters2 (type, WDDM version, switchrender escape).
+  -Mode Remove  : remove the root device and the switchrender driver package.
+  -Mode Probe   : restart the device with SegMode variants (0.2.x: segment layout),
+                  show the order of driver calls (Seq), the interfaces asked for, and a
+                  DxgKrnl ETW trace of the first restart (C:\SwitchWOA-Render-dxg.etl).
+  -Mode Kmt     : run kmttest.exe -v (D3DKMT calls against the adapter) and log it.
+                  0.5.0+: also three submissions through D3DKMTRender (W5a).
+  -Mode Tdr     : kmttest.exe -v -tdr (a submission that never completes, so Windows
+                  resets the adapter = TDR), then kmttest.exe -v again to show recovery.
+
+  -Mode SendLogs: copy the log and the ETW trace to <share>\logs (no elevation needed).
+                  Every other mode also tries this at the end.
+
+  Log: C:\SwitchWOA-Render.txt
+#>
+param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'SendLogs')][string]$Mode)
+
+$ErrorActionPreference = 'Continue'
+$Sys = Join-Path $env:windir 'Sysnative'
+if (-not (Test-Path (Join-Path $Sys 'pnputil.exe'))) { $Sys = Join-Path $env:windir 'System32' }
+$Pnputil = Join-Path $Sys 'pnputil.exe'
+$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Log = 'C:\SwitchWOA-Render.txt'
+$Key = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchrender\Parameters'
+$HwId = 'Root\SwitchWoaRender'
+$SeqFile = 'C:\switchrender-seq.bin'
+$Summary = New-Object System.Collections.Generic.List[string]
+function Log([string]$s) { Write-Host $s; Add-Content -Path $Log -Value $s -Encoding UTF8 }
+function Sum([string]$s) { $Summary.Add($s); Log $s }
+# Copy the log (and the ETW trace) to the PC share, like the GPU kit's AutoTest.
+function Send-Logs {
+  $cands = @()
+  foreach ($sf in (Join-Path $Here 'share.txt'), (Join-Path (Split-Path -Parent $Here) 'share.txt')) {
+    if (Test-Path $sf) { $t = (Get-Content $sf -TotalCount 1).Trim(); if ($t) { $cands += $t } }
+  }
+  $cands += '\\DESKTOP-9Q9MN0V\D\SwitchShare\gpu', '\\192.168.11.27\D\SwitchShare\gpu'
+  foreach ($share in $cands) {
+    try {
+      if (-not (Test-Path $share)) { continue }
+      $dir = Join-Path $share 'logs'
+      if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+      if (Test-Path $Log) { Copy-Item $Log (Join-Path $dir 'SwitchWOA-Render.txt') -Force -ErrorAction Stop }
+      if (Test-Path 'C:\SwitchWOA-Render-dxg.etl') { Copy-Item 'C:\SwitchWOA-Render-dxg.etl' (Join-Path $dir 'SwitchWOA-Render-dxg.etl') -Force -ErrorAction Stop }
+      # Newest crash dump (last 24 h) so a blue screen can be read on the PC.
+      $dmp = Get-ChildItem 'C:\Windows\Minidump\*.dmp' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+      if ($dmp -and $dmp.LastWriteTime -gt (Get-Date).AddDays(-1)) {
+        try { Copy-Item $dmp.FullName (Join-Path $dir ('Render-' + $dmp.Name)) -Force -ErrorAction Stop; Write-Host ('Crash dump sent: ' + $dmp.Name) } catch { Write-Host ('Crash dump not sent: ' + $_.Exception.Message) }
+      }
+      # Live kernel reports (TDR watchdog dumps, last 24 h; needs administrator).
+      Get-ChildItem 'C:\Windows\LiveKernelReports' -Recurse -Filter *.dmp -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-1) } | Sort-Object LastWriteTime -Descending | Select-Object -First 2 |
+        ForEach-Object { try { Copy-Item $_.FullName (Join-Path $dir ('Render-' + $_.Name)) -Force -ErrorAction Stop; Write-Host ('Live dump sent: ' + $_.Name) } catch { Write-Host ('Live dump not sent: ' + $_.Exception.Message) } }
+      if (Test-Path $SeqFile) { Copy-Item $SeqFile (Join-Path $dir 'switchrender-seq.bin') -Force -ErrorAction SilentlyContinue }
+      Set-Content -Path (Join-Path $dir 'LAST-Render.txt') -Value ("$Mode  " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding ascii
+      Write-Host ('Logs sent to ' + $dir) -ForegroundColor Green
+      return $true
+    } catch { Write-Host ('Could not send to ' + $share + ': ' + $_.Exception.Message) -ForegroundColor Yellow }
+  }
+  Write-Host 'Logs were not sent. Run SendLogs.cmd (it runs without administrator rights).' -ForegroundColor Yellow
+  return $false
+}
+
+if ($Mode -eq 'SendLogs') { [void](Send-Logs); exit 0 }
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Write-Host 'Run this from an elevated (Administrator) prompt.'; exit 1 }
+try {
+  Add-Type -Namespace SwoaCon -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+'@
+  $h = [SwoaCon.Native]::GetStdHandle(-10)
+  $m = [uint32]0
+  if ([SwoaCon.Native]::GetConsoleMode($h, [ref]$m)) { [void][SwoaCon.Native]::SetConsoleMode($h, (($m -band (-bnot [uint32]0x40)) -bor 0x80)) }
+} catch { }
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public static class SwoaRender {
+  // ---------------- SetupAPI: create a root-enumerated device and install a driver on it
+  [StructLayout(LayoutKind.Sequential)]
+  struct SP_DEVINFO_DATA { public int cbSize; public Guid ClassGuid; public int DevInst; public IntPtr Reserved; }
+
+  [DllImport("setupapi.dll", SetLastError = true)]
+  static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid cls, IntPtr hwnd);
+  [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool SetupDiCreateDeviceInfoW(IntPtr set, string name, ref Guid cls, string desc, IntPtr hwnd, int flags, ref SP_DEVINFO_DATA data);
+  [DllImport("setupapi.dll", SetLastError = true)]
+  static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr set, ref SP_DEVINFO_DATA data, int prop, byte[] buf, int size);
+  [DllImport("setupapi.dll", SetLastError = true)]
+  static extern bool SetupDiCallClassInstaller(int fn, IntPtr set, ref SP_DEVINFO_DATA data);
+  [DllImport("setupapi.dll", SetLastError = true)]
+  static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+  [DllImport("newdev.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr hwnd, string hwid, string inf, int flags, out bool reboot);
+
+  const int DICD_GENERATE_ID = 1;
+  const int SPDRP_HARDWAREID = 1;
+  const int DIF_REGISTERDEVICE = 0x19;
+  const int INSTALLFLAG_FORCE = 1;
+
+  public static string CreateRootDevice(string hwid) {
+    Guid cls = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");   // Display
+    IntPtr set = SetupDiCreateDeviceInfoList(ref cls, IntPtr.Zero);
+    if (set == new IntPtr(-1)) return "SetupDiCreateDeviceInfoList error " + Marshal.GetLastWin32Error();
+    try {
+      SP_DEVINFO_DATA d = new SP_DEVINFO_DATA();
+      d.cbSize = Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+      if (!SetupDiCreateDeviceInfoW(set, "Display", ref cls, null, IntPtr.Zero, DICD_GENERATE_ID, ref d))
+        return "SetupDiCreateDeviceInfo error " + Marshal.GetLastWin32Error();
+      byte[] ids = Encoding.Unicode.GetBytes(hwid + "\0\0");
+      if (!SetupDiSetDeviceRegistryPropertyW(set, ref d, SPDRP_HARDWAREID, ids, ids.Length))
+        return "SetupDiSetDeviceRegistryProperty error " + Marshal.GetLastWin32Error();
+      if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, ref d))
+        return "DIF_REGISTERDEVICE error " + Marshal.GetLastWin32Error();
+      return "ok";
+    } finally { SetupDiDestroyDeviceInfoList(set); }
+  }
+
+  public static string InstallDriver(string hwid, string inf) {
+    bool reboot;
+    if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, hwid, inf, INSTALLFLAG_FORCE, out reboot))
+      return "UpdateDriverForPlugAndPlayDevices error " + Marshal.GetLastWin32Error();
+    return reboot ? "ok (restart needed)" : "ok";
+  }
+
+  // ---------------- D3DKMT: list WDDM adapters
+  [StructLayout(LayoutKind.Sequential)]
+  struct ADAPTERINFO { public uint hAdapter; public uint LuidLow; public int LuidHigh; public uint NumOfSources; public int PrecisePresent; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ENUMADAPTERS2 { public uint NumAdapters; public IntPtr pAdapters; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct QUERYADAPTERINFO { public uint hAdapter; public int Type; public IntPtr pData; public uint Size; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ESCAPE { public uint hAdapter; public uint hDevice; public int Type; public uint Flags; public IntPtr pData; public uint Size; public uint hContext; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct CLOSEADAPTER { public uint hAdapter; }
+
+  [DllImport("gdi32.dll")] static extern int D3DKMTEnumAdapters2(ref ENUMADAPTERS2 e);
+  [DllImport("gdi32.dll")] static extern int D3DKMTQueryAdapterInfo(ref QUERYADAPTERINFO q);
+  [DllImport("gdi32.dll")] static extern int D3DKMTEscape(ref ESCAPE e);
+  [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref CLOSEADAPTER c);
+
+  static int Query(uint h, int type, IntPtr buf, int size) {
+    QUERYADAPTERINFO q = new QUERYADAPTERINFO();
+    q.hAdapter = h; q.Type = type; q.pData = buf; q.Size = (uint)size;
+    return D3DKMTQueryAdapterInfo(ref q);
+  }
+
+  static string Flags(uint t) {
+    string[] n = { "Render", "Display", "Software", "Post", "HybridDiscrete", "HybridIntegrated", "Indirect", "Paravirtualized", "ACG", "TimingsFromVidPn", "Detachable", "ComputeOnly", "Prototype" };
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < n.Length; i++) if ((t & (1u << i)) != 0) { if (sb.Length > 0) sb.Append('+'); sb.Append(n[i]); }
+    return sb.Length > 0 ? sb.ToString() : "none";
+  }
+
+  // One line per adapter. "SWITCHRENDER" marks the one whose escape answered.
+  public static string[] Adapters() {
+    ENUMADAPTERS2 e = new ENUMADAPTERS2();
+    int st = D3DKMTEnumAdapters2(ref e);
+    if (st != 0) return new string[] { "D3DKMTEnumAdapters2 status 0x" + st.ToString("X8") };
+    int sz = Marshal.SizeOf(typeof(ADAPTERINFO));
+    e.pAdapters = Marshal.AllocHGlobal(sz * (int)Math.Max(e.NumAdapters, 1));
+    IntPtr buf = Marshal.AllocHGlobal(4096);
+    try {
+      st = D3DKMTEnumAdapters2(ref e);
+      if (st != 0) return new string[] { "D3DKMTEnumAdapters2 (2) status 0x" + st.ToString("X8") };
+      string[] r = new string[e.NumAdapters];
+      for (int i = 0; i < e.NumAdapters; i++) {
+        ADAPTERINFO a = (ADAPTERINFO)Marshal.PtrToStructure(new IntPtr(e.pAdapters.ToInt64() + i * sz), typeof(ADAPTERINFO));
+        StringBuilder sb = new StringBuilder();
+        sb.AppendFormat("adapter {0}: luid {1:X8}:{2:X8} sources {3}", i, a.LuidHigh, a.LuidLow, a.NumOfSources);
+        // KMTQAITYPE_ADAPTERTYPE = 15
+        Marshal.WriteInt32(buf, 0);
+        st = Query(a.hAdapter, 15, buf, 4);
+        sb.Append(st == 0 ? " type " + Flags((uint)Marshal.ReadInt32(buf)) : " type ? 0x" + st.ToString("X8"));
+        // KMTQAITYPE_DRIVERVERSION = 13 (D3DKMT_DRIVERVERSION, e.g. 1300 = WDDM 1.3)
+        Marshal.WriteInt32(buf, 0);
+        st = Query(a.hAdapter, 13, buf, 4);
+        sb.Append(st == 0 ? " wddm " + Marshal.ReadInt32(buf) : " wddm ? 0x" + st.ToString("X8"));
+        // KMTQAITYPE_ADAPTERREGISTRYINFO = 8: AdapterString, BiosString, DacType, ChipType (WCHAR[260] each)
+        for (int k = 0; k < 4 * 260 * 2; k += 4) Marshal.WriteInt32(buf, k, 0);
+        st = Query(a.hAdapter, 8, buf, 4 * 260 * 2);
+        if (st == 0) { string s = Marshal.PtrToStringUni(buf); if (!String.IsNullOrEmpty(s)) sb.Append(" name '" + s + "'"); }
+        // switchrender private escape 'SWRV' -> version
+        Marshal.WriteInt32(buf, 0, 0x56525753); Marshal.WriteInt32(buf, 4, 0);
+        ESCAPE x = new ESCAPE();
+        x.hAdapter = a.hAdapter; x.Type = 0; x.pData = buf; x.Size = 8;
+        st = D3DKMTEscape(ref x);
+        if (st == 0 && Marshal.ReadInt32(buf, 4) != 0) {
+          uint v = (uint)Marshal.ReadInt32(buf, 4);
+          sb.AppendFormat(" SWITCHRENDER {0}.{1}.{2}", (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+        }
+        r[i] = sb.ToString();
+        CLOSEADAPTER c = new CLOSEADAPTER(); c.hAdapter = a.hAdapter; D3DKMTCloseAdapter(ref c);
+      }
+      return r;
+    } finally { Marshal.FreeHGlobal(buf); Marshal.FreeHGlobal(e.pAdapters); }
+  }
+}
+'@
+
+function Get-RenderDevices {
+  @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+    $_.HardwareID -and (@($_.HardwareID) -contains $HwId)
+  })
+}
+
+# 0.6.2: Windows resets the GPU (TDR) when a job takes longer than TdrDelay
+# (2 s by default) and that reset blue-screens with switchrender. The first job
+# can wait seconds for the GPU to wake, and switchgpu recovers its own hangs in
+# about 3 s, so give Windows 10 s. Read at boot only. Returns $true if changed.
+$GfxKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+function Set-TdrDelay {
+  $changed = $false
+  $cur = Get-ItemProperty -Path $GfxKey -ErrorAction SilentlyContinue
+  foreach ($pair in @(@('TdrDelay', 10), @('TdrDdiDelay', 20))) {
+    $now = $cur.($pair[0])
+    if ($null -eq $now -or [int]$now -lt $pair[1]) {
+      Set-ItemProperty -Path $GfxKey -Name $pair[0] -Value $pair[1] -Type DWord
+      Log ("{0}: {1} -> {2}" -f $pair[0], $(if ($null -eq $now) { 'not set' } else { $now }), $pair[1])
+      $changed = $true
+    }
+  }
+  return $changed
+}
+
+function Show-Status {
+  Log ''
+  Log '--- device'
+  $devs = Get-RenderDevices
+  if ($devs.Count -eq 0) { Sum 'device: none (run Install.cmd)' }
+  foreach ($d in $devs) {
+    $prob = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
+    $drv = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+    $inf = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+    Sum ("device: {0} status {1} problem {2} driver {3} {4}" -f $d.InstanceId, $d.Status, $prob, $drv, $inf)
+    $dkey = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Driver' -ErrorAction SilentlyContinue).Data
+    if ($dkey) {
+      $umd = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$dkey" -Name UserModeDriverName -ErrorAction SilentlyContinue).UserModeDriverName
+      Sum ("UserModeDriverName: {0}" -f $(if ($umd) { ($umd -join ',') } else { '(none)' }))
+    }
+  }
+  Log ''
+  Log '--- switchrender trace (Parameters)'
+  if (Test-Path $Key) {
+    $p = Get-ItemProperty -Path $Key
+    $names = @($p.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { $_.Name } | Sort-Object)
+    foreach ($n in $names) {
+      $v = $p.$n
+      if ($v -is [int] -or $v -is [uint32] -or $v -is [long]) { Log ("  {0} = {1} (0x{2:X8})" -f $n, $v, ([uint32]([int64]$v -band 0xFFFFFFFF))) }
+      else { Log "  $n = $v" }
+    }
+    $init = $p.InitStatus
+    if ($null -ne $init) { Sum ("DxgkInitialize status 0x{0:X8}" -f ([uint32]([int64]$init -band 0xFFFFFFFF))) }
+    if ($null -ne $p.CntStart) { Sum ("StartDevice calls {0}, QueryAdapterInfo calls {1}, QAI types 0x{2:X}" -f $p.CntStart, $p.CntQai, $p.QaiMask) }
+    Show-Seq
+    if ($null -ne $p.CntSubmit) { Sum ("submits {0} (virtual {4}), completions {1}, paging {2}, sync fallbacks {3}" -f $p.CntSubmit, $p.CntComplete, $p.CntPaging, $p.CntSyncFail, $p.CntSubmitVirt) }
+    if ($null -ne $p.PtSegSize) { Sum ("page-table segment {0} MB at 0x{1:X}{2:X8}, SegMode {3}" -f ([int64]$p.PtSegSize / 1MB), $p.PtSegPaHi, ([uint32]([int64]$p.PtSegPaLo -band 0xFFFFFFFF)), $p.SegModeUsed) }
+    if ($null -ne $p.CntUpdatePt) { Sum ("GpuMmu: processes {0}, root size asked {1}, root set {2} (entries {3}), page table updates {4}, entries written {5}, TLB flushes {6}, levels asked 0x{7:X}" -f $p.CntCreateProcess, $p.CntRootSize, $p.CntSetRoot, $p.RootNumEntries, $p.CntUpdatePt, $p.CntPteWritten, $p.CntFlushTlb, $p.LevelMask) }
+  } else { Log '  (no Parameters key yet: the driver has not run)' }
+  Log ''
+  Log '--- WDDM adapters (D3DKMTEnumAdapters2)'
+  $found = $false
+  foreach ($l in [SwoaRender]::Adapters()) {
+    Log "  $l"
+    if ($l -match 'SWITCHRENDER') { $found = $true; Sum "adapter: $l" }
+  }
+  $likely = $false
+  $wddm2 = $false
+  foreach ($l in [SwoaRender]::Adapters()) {
+    if ($l -match 'sources 0 type Render wddm (1300|2000)') { $likely = $true }
+    if ($l -match 'wddm 2000' -and $l -match 'SWITCHRENDER') { $wddm2 = $true }
+  }
+  if ($found) { Sum ('W4 RENDER RESULT PASS (switchrender is a WDDM adapter' + $(if ($wddm2) { ', WDDM 2.0)' } else { ', WDDM 1.3)' })) }
+  elseif ($likely) { Sum 'W4 RENDER RESULT PASS? (a render-only adapter is listed, but the escape did not answer)' }
+  else { Sum 'W4 RENDER RESULT FAIL (no switchrender adapter in D3DKMTEnumAdapters2)' }
+  Log ''
+  Log '--- call order saved on disk (survives a blue screen)'
+  Show-SeqFile
+  Log ''
+  $g = Get-ItemProperty -Path $GfxKey -ErrorAction SilentlyContinue
+  Log ("TDR wait: TdrDelay {0}, TdrDdiDelay {1} (Windows default 2 / 5 s)" -f $g.TdrDelay, $g.TdrDdiDelay)
+  Log '--- blue screens (last 24 h)'
+  $bc = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; StartTime = (Get-Date).AddDays(-1) } -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'WER-SystemErrorReporting|BugCheck' })
+  foreach ($e in $bc) { Sum ("bugcheck {0:HH:mm:ss}: {1}" -f $e.TimeCreated, (($e.Message -replace '\s+', ' ') -replace '^(.{0,260}).*$', '$1')) }
+  $dl = @(Get-ChildItem 'C:\Windows\Minidump\*.dmp' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 3)
+  foreach ($d in $dl) { Log ("  minidump {0} {1:yyyy-MM-dd HH:mm:ss} {2} bytes" -f $d.Name, $d.LastWriteTime, $d.Length) }
+  if ($bc.Count -eq 0) { Log '  (none)' }
+  # Kernel-Power 41 keeps the stop code and its 4 parameters even when no dump is written.
+  $kp = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = (Get-Date).AddDays(-1) } -ErrorAction SilentlyContinue)
+  foreach ($e in $kp) {
+    $p = $e.Properties
+    if ($p.Count -ge 5 -and [uint64]$p[0].Value -ne 0) {
+      Sum ("stop code {0:HH:mm:ss}: 0x{1:X} (0x{2:X}, 0x{3:X}, 0x{4:X}, 0x{5:X})" -f $e.TimeCreated, [uint64]$p[0].Value, [uint64]$p[1].Value, [uint64]$p[2].Value, [uint64]$p[3].Value, [uint64]$p[4].Value)
+    }
+  }
+  $lk = @(Get-ChildItem 'C:\Windows\LiveKernelReports' -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-1) })
+  foreach ($f in $lk) { Log ("  live kernel report: {0} {1:HH:mm:ss} {2} bytes" -f $f.FullName, $f.LastWriteTime, $f.Length) }
+  $cc = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -ErrorAction SilentlyContinue
+  if ($cc) { Log ("  crash dump setting: CrashDumpEnabled {0}, MinidumpDir {1}, AutoReboot {2}" -f $cc.CrashDumpEnabled, $cc.MinidumpDir, $cc.AutoReboot) }
+  Log ''
+  Log '--- events (last 2 h): dxgkrnl, display, PnP for switchrender'
+  $since = (Get-Date).AddHours(-2)
+  $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since } -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -match 'Dxgk|Display|Kernel-PnP|DeviceSetupManager|UserPnp' -or $_.Message -match 'switchrender|SwitchWoaRender' } |
+    Select-Object -First 25)
+  foreach ($e in $ev) {
+    $msg = ($e.Message -replace '\s+', ' ')
+    if ($msg.Length -gt 220) { $msg = $msg.Substring(0, 220) }
+    Log ("  {0:HH:mm:ss} {1} {2}: {3}" -f $e.TimeCreated, $e.ProviderName, $e.Id, $msg)
+  }
+  Show-DxgLogs 120
+}
+
+function Show-DxgLogs([int]$Minutes = 120) {
+  Log ''
+  Log "--- DxgKrnl logs (last $Minutes min)"
+  $since = (Get-Date).AddMinutes(-$Minutes)
+  $logs = @(Get-WinEvent -ListLog '*DxgKrnl*' -ErrorAction SilentlyContinue | Where-Object { $_.RecordCount -gt 0 })
+  foreach ($l in $logs) {
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = $l.LogName; StartTime = $since } -MaxEvents 30 -ErrorAction SilentlyContinue)
+    foreach ($e in $ev) {
+      $msg = ($e.Message -replace '\s+', ' ')
+      if ($msg.Length -gt 260) { $msg = $msg.Substring(0, 260) }
+      Log ("  {0:HH:mm:ss} {1} {2}: {3}" -f $e.TimeCreated, $l.LogName, $e.Id, $msg)
+    }
+  }
+  if ($logs.Count -eq 0) { Log '  (no DxgKrnl log with events)' }
+}
+
+function Get-Problem([string]$Id) {
+  (Get-PnpDeviceProperty -InstanceId $Id -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
+}
+
+$DdiNames = @('-', 'AddDevice', 'StartDevice', 'StopDevice', 'RemoveDevice', 'DispatchIo', 'Isr', 'Dpc',
+  'ChildRelations', 'ChildStatus', 'DeviceDescriptor', 'SetPowerState', 'AcpiEvent', 'ResetDevice', 'Unload',
+  'QueryInterface', 'EtwLogging', 'QAI', 'NodeMetadata', 'CreateDevice', 'DestroyDevice', 'CreateContext',
+  'DestroyContext', 'CreateAlloc', 'DestroyAlloc', 'DescribeAlloc', 'StdAllocData', 'OpenAlloc', 'CloseAlloc',
+  'Paging', 'Patch', 'Submit', 'Preempt', 'QueryFence', 'ResetTimeout', 'RestartTimeout', 'CollectDbg', 'Render',
+  'Present', 'Escape', 'SetPalette', 'PointerPos', 'PointerShape', 'IsSupportedVidPn', 'RecFunctionalVidPn',
+  'EnumCofunc', 'SetSourceAddress', 'SetSourceVisibility', 'CommitVidPn', 'UpdatePresentPath', 'RecMonitorModes',
+  'RecTopology', 'GetScanLine', 'ControlInterrupt', 'VidPnHWCaps', 'StopAndRelease',
+  'CreateProcess', 'DestroyProcess', 'SetRootPageTable', 'GetRootPageTableSize', 'CalibrateGpuClock', 'SetStablePowerState', 'ret', 'QueryDependentEngineGroup', 'QueryEngineStatus', 'ResetEngine', 'CancelCommand', 'SurpriseRemoval')
+$QaiNames = @{ 0 = 'UMDRIVERPRIVATE'; 1 = 'DRIVERCAPS'; 2 = 'QUERYSEGMENT'; 4 = 'QUERYSEGMENT2'; 5 = 'QUERYSEGMENT3';
+  6 = 'NUMPOWERCOMPONENTS'; 7 = 'POWERCOMPONENTINFO'; 8 = 'PREFERREDGPUNODE'; 9 = 'PSTATEINFO';
+  10 = 'HISTORYBUFFERPRECISION'; 11 = 'QUERYSEGMENT4'; 12 = 'SEGMENTMEMORYSTATE'; 13 = 'GPUMMUCAPS';
+  14 = 'PAGETABLELEVELDESC'; 15 = 'PHYSICALADAPTERCAPS'; 16 = 'DISPLAYCAPSEXT'; 47 = '64BITONLYCAPS' }
+
+function Format-Seq([byte[]]$Bytes) {
+  # Names with repeats folded: "Paging x37".
+  $out = New-Object System.Collections.Generic.List[string]
+  $prev = $null; $run = 0
+  foreach ($b in $Bytes) {
+    if ($b -ge 0x80) { $t = $b - 0x80; $n = $QaiNames[[int]$t]; if (-not $n) { $n = "$t" }; $n = "QAI:$n" }
+    elseif ($b -lt $DdiNames.Count) { $n = $DdiNames[$b] } else { $n = "id$b" }
+    if ($n -eq $prev) { $run++; continue }
+    if ($null -ne $prev) { $out.Add($(if ($run -gt 1) { "$prev x$run" } else { $prev })) }
+    $prev = $n; $run = 1
+  }
+  if ($null -ne $prev) { $out.Add($(if ($run -gt 1) { "$prev x$run" } else { $prev })) }
+  return ($out -join ' > ')
+}
+
+function Show-Seq {
+  $p = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
+  if ($null -eq $p -or $null -eq $p.Seq) { Sum 'call order: (none recorded)'; return }
+  Sum ("call order ({0} calls): {1}" -f $p.SeqCount, (Format-Seq ([byte[]]$p.Seq)))
+}
+
+function Show-SeqFile {
+  # Written through to disk by the driver (0.3.1+), so it survives a blue screen.
+  if (-not (Test-Path $SeqFile)) { Log '  (no switchrender-seq.bin)'; return }
+  $raw = [IO.File]::ReadAllBytes($SeqFile)
+  if ($raw.Length -lt 8) { Log '  (switchrender-seq.bin too short)'; return }
+  $ver = [BitConverter]::ToUInt32($raw, 0); $n = [BitConverter]::ToUInt32($raw, 4)
+  $body = $raw[8..([Math]::Min($raw.Length, 8 + $n) - 1)]
+  Sum ("call order on disk (driver 0x{0:X}, {1} calls, {2:yyyy-MM-dd HH:mm:ss}): {3}" -f $ver, $n, (Get-Item $SeqFile).LastWriteTime, (Format-Seq ([byte[]]$body)))
+}
+function Restart-Render([string]$Id) {
+  foreach ($n in 'Seq', 'SeqCount', 'QaiLastType', 'QaiLastStatus', 'CapsModeUsed', 'CtxModeUsed', 'SegModeUsed', 'QiList', 'CtxFlags', 'DevFlags', 'LevelMask') { Remove-ItemProperty -Path $Key -Name $n -ErrorAction SilentlyContinue }
+  (& $Pnputil /disable-device $Id 2>&1) | Out-Null
+  Start-Sleep -Seconds 2
+  Set-ItemProperty -Path $Key -Name LoadsLeft -Value 1 -Type DWord
+  (& $Pnputil /enable-device $Id 2>&1) | Out-Null
+  Start-Sleep -Seconds 10
+  $st = (Get-PnpDevice -InstanceId $Id -ErrorAction SilentlyContinue).Status
+  $prob = Get-Problem $Id
+  $listed = @([SwoaRender]::Adapters() | Where-Object { $_ -match 'SWITCHRENDER|sources 0 type Render wddm (1[23]00|2000)' })
+  $p = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
+  $seq = if ($p -and $p.Seq) { [byte[]]$p.Seq } else { @() }
+  $seg = @($seq | Where-Object { $_ -eq 0x82 -or $_ -eq 0x85 -or $_ -eq 0x8B }).Count -gt 0
+  $stopped = @($seq | Where-Object { $_ -eq 3 }).Count -gt 0
+  [pscustomobject]@{ Status = $st; Problem = $prob; Listed = ($listed.Count -gt 0); Line = ($listed -join ' / '); Segments = $seg; Stopped = $stopped }
+}
+
+function Show-Qi {
+  $p = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
+  if ($p -and $null -ne $p.CtxFlags) { Sum ("CreateContext flags 0x{0:X} node {1}, CreateDevice flags 0x{2:X}" -f $p.CtxFlags, $p.CtxNode, $p.DevFlags) }
+  if ($null -eq $p -or $null -eq $p.QiList) { return }
+  $b = [byte[]]$p.QiList
+  for ($i = 0; $i + 20 -le $b.Length; $i += 20) {
+    $g = New-Object Guid (, [byte[]]$b[$i..($i + 15)])
+    $size = [BitConverter]::ToUInt16($b, $i + 16)
+    $ver = [BitConverter]::ToUInt16($b, $i + 18)
+    Sum ("QueryInterface {0} size {1} version {2}" -f $g, $size, $ver)
+  }
+}
+
+function Start-DxgEtw {
+  $etl = 'C:\SwitchWOA-Render-dxg.etl'
+  (& logman stop SwoaDxg -ets 2>&1) | Out-Null
+  Remove-Item $etl -ErrorAction SilentlyContinue
+  $o = (& logman start SwoaDxg -p 'Microsoft-Windows-DxgKrnl' 0xFFFFFFFFFFFFFFFF 0xFF -o $etl -ets 2>&1) | Out-String
+  Log "logman start exit=$LASTEXITCODE"
+  $etl
+}
+
+function Stop-DxgEtw([string]$Etl) {
+  (& logman stop SwoaDxg -ets 2>&1) | Out-Null
+  if (-not (Test-Path $Etl)) { Sum 'ETW: no trace file'; return }
+  # Warnings, errors and id 494 (dxgkrnl's text messages, logged at level 0), filtered natively (reading every event took minutes on the Switch).
+  $bad = @(Get-WinEvent -Path $Etl -Oldest -FilterXPath '*[System[(Level>0 and Level<=3) or EventID=494]]' -MaxEvents 50 -ErrorAction SilentlyContinue)
+  Sum ("ETW DxgKrnl warnings/errors: {0} (trace kept in {1})" -f $bad.Count, $Etl)
+  foreach ($e in ($bad | Select-Object -First 25)) {
+    $msg = ''
+    try { $msg = $e.Message } catch { }
+    if (-not $msg) { $msg = (@($e.Properties | ForEach-Object { $_.Value }) -join ', ') }
+    $msg = ($msg -replace '\s+', ' ')
+    if ($msg.Length -gt 200) { $msg = $msg.Substring(0, 200) }
+    Sum ("  ETW L{0} id {1} {2}: {3}" -f $e.Level, $e.Id, $e.TaskDisplayName, $msg)
+  }
+}
+
+function Invoke-Probe {
+  $devs = Get-RenderDevices
+  if ($devs.Count -eq 0) { Sum 'device: none (run Install.cmd first)'; return }
+  $id = $devs[0].InstanceId
+  if (-not (Test-Path $Key)) { New-Item -Path $Key -Force | Out-Null }
+  Set-ItemProperty -Path $Key -Name CapsMode -Value 0 -Type DWord
+  Set-ItemProperty -Path $Key -Name CtxMode -Value 0 -Type DWord
+  # SegMode: bit0 add an aperture segment, bit1 allocations may use the page-table
+  # segment, bit2 page-table segment without PopulatedFromSystemMemory
+  # 0.3.0: PtMode 0 only (PtMode 1, the contiguous page-table segment, crashed in 0.2.2)
+  Set-ItemProperty -Path $Key -Name PtMode -Value 0 -Type DWord
+  $variants = @(0, 1)
+  $first = $true
+  $win = $null
+  foreach ($v in $variants) {
+    Set-ItemProperty -Path $Key -Name SegMode -Value $v -Type DWord
+    $etl = $null
+    if ($first) { $etl = Start-DxgEtw }
+    $r = Restart-Render $id
+    $tag = if ($r.Listed) { '  <== LISTED' } elseif ($r.Segments) { '  <== got to QUERYSEGMENT' } else { '' }
+    Sum ("probe SegMode {0}: status {1} problem {2} stopped {3}{4}" -f $v, $r.Status, $r.Problem, $r.Stopped, $tag)
+    if ($first) {
+      Show-Seq
+      Show-Qi
+      Stop-DxgEtw $etl
+      $first = $false
+    }
+    if ($r.Listed) { $win = $v; Show-Seq; break }
+  }
+  if ($null -ne $win) { Sum ("W4 PROBE RESULT: SegMode {0} is listed (left set)" -f $win) }
+  else {
+    Set-ItemProperty -Path $Key -Name SegMode -Value 0 -Type DWord
+    Sum 'W4 PROBE RESULT: no SegMode variant was listed (setting back to 0)'
+  }
+}
+
+function Invoke-Kmt([string[]]$KmtArgs = @('-v'), [string]$Label = 'kmt') {
+  $exe = Join-Path $Here 'kmttest.exe'
+  if (-not (Test-Path $exe)) { Sum 'kmttest.exe is missing from the kit'; return $null }
+  Log ''
+  Log ('--- kmttest.exe ' + ($KmtArgs -join ' '))
+  $out = & $exe @KmtArgs 2>&1
+  $code = $LASTEXITCODE
+  $text = @()
+  foreach ($l in $out) { Log "  $l"; $text += "$l"; if ("$l" -match 'RESULT|FAIL|TDR reset seen') { $Summary.Add("${Label}: $l") } }
+  Sum ("{0}: kmttest exit code {1}" -f $Label, $code)
+  return ($text -join "`n")
+}
+
+function Show-TdrEvents {
+  Log ''
+  Log '--- display driver resets (System log, last 30 minutes)'
+  $since = (Get-Date).AddMinutes(-30)
+  try {
+    $ev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since } -ErrorAction Stop |
+      Where-Object { $_.ProviderName -match 'Display|dxgkrnl' -or $_.Id -eq 4101 }
+    foreach ($e in $ev) { Log ("  {0:HH:mm:ss} {1} id={2} {3}" -f $e.TimeCreated, $e.ProviderName, $e.Id, (($e.Message -split "`n")[0])) }
+    if (-not $ev) { Log '  (none)' }
+  } catch { Log "  (none: $($_.Exception.Message))" }
+  $lkr = 'C:\Windows\LiveKernelReports'
+  if (Test-Path $lkr) {
+    Get-ChildItem $lkr -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $since } |
+      ForEach-Object { Log ("  live kernel report: {0} {1} bytes" -f $_.FullName, $_.Length) }
+  }
+}
+
+function Get-KmtResult([string]$Text) {
+  if ($Text -match 'KMTTEST RESULT (\d+)/(\d+) passed') { return @([int]$Matches[1], [int]$Matches[2]) }
+  return @(0, -1)
+}
+
+function Remove-Old {
+  foreach ($d in Get-RenderDevices) {
+    Log "pnputil /remove-device $($d.InstanceId)"
+    (& $Pnputil /remove-device $d.InstanceId 2>&1) | ForEach-Object { Log "  $_" }
+  }
+  $oem = & $Pnputil /enum-drivers 2>&1 | Out-String
+  foreach ($x in [regex]::Matches($oem, '(oem\d+\.inf)\s*\r?\n[^\r\n]*:\s*switchrender\.inf')) {
+    $name = $x.Groups[1].Value
+    Log "pnputil /delete-driver $name /uninstall /force"
+    (& $Pnputil /delete-driver $name /uninstall /force 2>&1) | ForEach-Object { Log "  $_" }
+  }
+}
+
+Log ''
+Log ("=== Render.ps1 -Mode {0}  {1:yyyy-MM-dd HH:mm:ss}" -f $Mode, (Get-Date))
+
+switch ($Mode) {
+  'Install' {
+    if (-not [Environment]::Is64BitProcess) { Sum 'This PowerShell is not 64-bit (ARM64); run Install.cmd from Explorer.'; break }
+    $inf = Join-Path $Here 'switchrender.inf'
+    if (-not (Test-Path $inf)) { Sum "missing: $inf"; break }
+    $cer = Join-Path $Here 'SwitchWOA-Test.cer'
+    if (Test-Path $cer) {
+      foreach ($store in 'Root', 'TrustedPublisher') {
+        (& certutil -addstore -f $store $cer 2>&1) | Out-Null
+        Log "certutil -addstore $store exit=$LASTEXITCODE"
+      }
+    }
+    if (Set-TdrDelay) {
+      Sum 'TDR wait raised to 10 s (TdrDelay). Restart Windows, then run Install.cmd again. Nothing was installed this time.'
+      break
+    }
+    Remove-Old
+    Remove-Item $SeqFile -Force -ErrorAction SilentlyContinue
+    if (Test-Path $Key) { Remove-Item -Path $Key -Recurse -Force -ErrorAction SilentlyContinue }
+    # Boot guard (0.3.3+): the driver loads only while LoadsLeft > 0 and uses one per load.
+    New-Item -Path $Key -Force | Out-Null
+    Set-ItemProperty -Path $Key -Name LoadsLeft -Value 1 -Type DWord
+    Log "create root device $HwId"
+    $r = [SwoaRender]::CreateRootDevice($HwId)
+    Sum "create device: $r"
+    if ($r -eq 'ok') {
+      Log "install $inf"
+      $r = [SwoaRender]::InstallDriver($HwId, $inf)
+      Sum "install driver: $r"
+    }
+    Start-Sleep -Seconds 5
+    Show-Status
+  }
+  'Status' { Show-Status }
+  'Kmt' {
+    Show-Status
+    $t = Invoke-Kmt @('-v') 'kmt'
+    if ($t -match 'STEP render_fence_complete: PASS') { Sum 'W5A SUBMIT RESULT PASS (3 renders reached SubmitCommand and their fences completed)' }
+    elseif ($t -match 'STEP render') { Sum 'W5A SUBMIT RESULT FAIL (see the render steps above)' }
+    if ($t -match 'STEP render_on_gpu: PASS') { Sum 'W5B GPU RESULT PASS (the jobs ran on the GM20B through switchgpu and the GPU wrote the results)' }
+    elseif ($t -match 'STEP render_on_gpu: FAIL') { Sum 'W5B GPU RESULT FAIL (see gpu_state / gpu_status above; switchgpu 0.22.0 or newer is needed)' }
+  }
+  'Tdr' {
+    Show-Status
+    $t1 = Invoke-Kmt @('-v', '-tdr') 'tdr'
+    Start-Sleep -Seconds 3
+    $t2 = Invoke-Kmt @('-v') 'after'
+    Show-TdrEvents
+    $r2 = Get-KmtResult $t2
+    $reset = $t1 -match 'STEP tdr_reset: PASS'
+    $again = ($r2[1] -gt 0) -and ($r2[0] -eq $r2[1]) -and ($t2 -match 'STEP render_fence_complete: PASS')
+    if ($reset -and $again) { Sum 'W5A TDR RESULT PASS (the hang was reset by Windows and new work runs again)' }
+    elseif ($reset) { Sum 'W5A TDR RESULT PARTIAL (reset seen, but the run after it did not fully pass)' }
+    else { Sum 'W5A TDR RESULT FAIL (no TDR reset seen)' }
+    Show-Status
+  }
+  'Probe' {
+    Invoke-Probe
+    Show-Status
+  }
+  'Remove' {
+    Remove-Old
+    Sum 'switchrender removed. Restart Windows if the device is still listed.'
+  }
+}
+
+Log ''
+Log '=== SUMMARY'
+foreach ($s in $Summary) { Write-Host $s }
+[void](Send-Logs)
