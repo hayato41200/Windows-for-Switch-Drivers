@@ -392,11 +392,12 @@ static VOID APIENTRY BrSetRenderTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 {
     ID3D11RenderTargetView *v[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT i;
-    (void)clear; (void)dsv; (void)uav; (void)uavInit; (void)uavStart; (void)uavRangeStart; (void)uavRangeSize;
+    (void)clear; (void)uav; (void)uavInit; (void)uavStart; (void)uavRangeStart; (void)uavRangeSize;
     if (n > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) n = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
     for (i = 0; i < n; i++) v[i] = rtv[i].pDrvPrivate ? RTV(rtv[i])->Rtv : NULL;
-    ID3D11DeviceContext_OMSetRenderTargets(DEV(h)->Ctx, n, v, NULL);   /* depth views, UAVs: not yet */
-    if (dsv.pDrvPrivate || nUav) Log("bridge: SetRenderTargets: depth view / %u UAVs ignored", nUav);
+    ID3D11DeviceContext_OMSetRenderTargets(DEV(h)->Ctx, n, v,
+        dsv.pDrvPrivate ? ((ID3D11DepthStencilView **)dsv.pDrvPrivate)[0] : NULL);   /* SWR_DSV starts with the view; UAVs: W7 */
+    if (nUav) Log("bridge: SetRenderTargets: %u UAVs ignored", nUav);
 }
 
 static VOID APIENTRY BrSetViewports(D3D10DDI_HDEVICE h, UINT n, UINT clear, const D3D10_DDI_VIEWPORT *vp)
@@ -447,8 +448,299 @@ static VOID APIENTRY BrUpdateSubresourceUP(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURC
     if (r->Res) ID3D11DeviceContext_UpdateSubresource(DEV(h)->Ctx, r->Res, sub, (const D3D11_BOX *)box, data, row, depth);
 }
 
+/* ---- W6f: shader resource views, depth-stencil views ---------------------- */
+
+static VOID APIENTRY BrCreateShaderResourceView(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATESHADERRESOURCEVIEW *a,
+                                                D3D10DDI_HSHADERRESOURCEVIEW hv, D3D10DDI_HRTSHADERRESOURCEVIEW rt)
+{
+    SWR_DEV *d = DEV(hDevice);
+    SWR_OBJ *o = OBJ(hv);
+    SWR_RES *r = RES(a->hDrvResource);
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+    HRESULT hr = E_NOTIMPL;
+    (void)rt;
+    o->Obj = NULL;
+    memset(&vd, 0, sizeof(vd));
+    vd.Format = a->Format;
+    switch (a->ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER:
+        vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        vd.Buffer.FirstElement = a->Buffer.FirstElement;
+        vd.Buffer.NumElements = a->Buffer.NumElements;
+        break;
+    case D3D11DDIRESOURCE_BUFFEREX:
+        vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        vd.BufferEx.FirstElement = a->BufferEx.FirstElement;
+        vd.BufferEx.NumElements = a->BufferEx.NumElements;
+        vd.BufferEx.Flags = a->BufferEx.Flags;
+        break;
+    case D3D10DDIRESOURCE_TEXTURE1D:
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
+        vd.Texture1DArray.MostDetailedMip = a->Tex1D.MostDetailedMip;
+        vd.Texture1DArray.MipLevels = a->Tex1D.MipLevels;
+        vd.Texture1DArray.FirstArraySlice = a->Tex1D.FirstArraySlice;
+        vd.Texture1DArray.ArraySize = a->Tex1D.ArraySize;
+        break;
+    case D3D10DDIRESOURCE_TEXTURE2D:
+        if (r->Samples > 1) {
+            vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            vd.Texture2DMSArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
+            vd.Texture2DMSArray.ArraySize = a->Tex2D.ArraySize;
+        } else {
+            vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+            vd.Texture2DArray.MostDetailedMip = a->Tex2D.MostDetailedMip;
+            vd.Texture2DArray.MipLevels = a->Tex2D.MipLevels;
+            vd.Texture2DArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
+            vd.Texture2DArray.ArraySize = a->Tex2D.ArraySize;
+        }
+        break;
+    case D3D10DDIRESOURCE_TEXTURE3D:
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+        vd.Texture3D.MostDetailedMip = a->Tex3D.MostDetailedMip;
+        vd.Texture3D.MipLevels = a->Tex3D.MipLevels;
+        break;
+    case D3D10DDIRESOURCE_TEXTURECUBE:
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+        vd.TextureCubeArray.MostDetailedMip = a->TexCube.MostDetailedMip;
+        vd.TextureCubeArray.MipLevels = a->TexCube.MipLevels;
+        vd.TextureCubeArray.First2DArrayFace = a->TexCube.First2DArrayFace;
+        vd.TextureCubeArray.NumCubes = a->TexCube.NumCubes;
+        break;
+    default:
+        vd.ViewDimension = D3D11_SRV_DIMENSION_UNKNOWN;
+    }
+    /* The DDI does not say whether the app asked for an array view. One slice
+     * (one cube) -> the plain dimension, which is what most shaders declare.
+     * The array members alias the plain ones (same offsets) except MS. */
+    if (vd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE1DARRAY && a->Tex1D.ArraySize == 1 && a->Tex1D.FirstArraySlice == 0)
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+    else if (vd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY && a->Tex2D.ArraySize == 1 && a->Tex2D.FirstArraySlice == 0)
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    else if (vd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY && a->Tex2D.ArraySize == 1 && a->Tex2D.FirstArraySlice == 0)
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    else if (vd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBEARRAY && a->TexCube.NumCubes == 1 && a->TexCube.First2DArrayFace == 0)
+        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    if (r && r->Res && vd.ViewDimension != D3D11_SRV_DIMENSION_UNKNOWN)
+        hr = ID3D11Device_CreateShaderResourceView(d->Dev, r->Res, &vd, (ID3D11ShaderResourceView **)&o->Obj);
+    Log("bridge: CreateShaderResourceView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
+        (unsigned long)hr);
+    if (FAILED(hr)) { o->Obj = NULL; DevError(d, hr, "CreateShaderResourceView"); }
+}
+
+static void SrvArray(ID3D11ShaderResourceView **v, UINT n, const D3D10DDI_HSHADERRESOURCEVIEW *hv)
+{
+    UINT i;
+    for (i = 0; i < n; i++) v[i] = OBJPTR(hv[i], ID3D11ShaderResourceView);
+}
+
+#define SRV_SETTER(Name, Call)                                                                            \
+    static VOID APIENTRY Name(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HSHADERRESOURCEVIEW *hv) \
+    {                                                                                                     \
+        ID3D11ShaderResourceView *v[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];                        \
+        if (n > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) n = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; \
+        SrvArray(v, n, hv);                                                                               \
+        Call(DEV(h)->Ctx, start, n, v);                                                                   \
+    }
+SRV_SETTER(BrVsSetShaderResources, ID3D11DeviceContext_VSSetShaderResources)
+SRV_SETTER(BrPsSetShaderResources, ID3D11DeviceContext_PSSetShaderResources)
+SRV_SETTER(BrGsSetShaderResources, ID3D11DeviceContext_GSSetShaderResources)
+
+typedef struct SWR_DSV {
+    ID3D11DepthStencilView *Dsv;
+} SWR_DSV;
+#define DSV(h) ((SWR_DSV *)(h).pDrvPrivate)
+
+static VOID APIENTRY BrCreateDepthStencilView(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *a,
+                                              D3D10DDI_HDEPTHSTENCILVIEW hv, D3D10DDI_HRTDEPTHSTENCILVIEW rt)
+{
+    SWR_DEV *d = DEV(hDevice);
+    SWR_DSV *v = DSV(hv);
+    SWR_RES *r = RES(a->hDrvResource);
+    D3D11_DEPTH_STENCIL_VIEW_DESC vd;
+    HRESULT hr = E_NOTIMPL;
+    (void)rt;
+    v->Dsv = NULL;
+    memset(&vd, 0, sizeof(vd));
+    vd.Format = a->Format;
+    vd.Flags = a->Flags & (D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL);
+    if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) {
+        vd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE1DARRAY;
+        vd.Texture1DArray.MipSlice = a->Tex1D.MipSlice;
+        vd.Texture1DArray.FirstArraySlice = a->Tex1D.FirstArraySlice;
+        vd.Texture1DArray.ArraySize = a->Tex1D.ArraySize;
+    } else if (r && r->Samples > 1) {
+        vd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
+        vd.Texture2DMSArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
+        vd.Texture2DMSArray.ArraySize = a->Tex2D.ArraySize;
+    } else {   /* 2D and cube faces */
+        vd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        vd.Texture2DArray.MipSlice = a->Tex2D.MipSlice;
+        vd.Texture2DArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
+        vd.Texture2DArray.ArraySize = a->Tex2D.ArraySize;
+    }
+    if (vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY && a->Tex2D.ArraySize == 1 && a->Tex2D.FirstArraySlice == 0)
+        vd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    else if (vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY && a->Tex2D.ArraySize == 1 && a->Tex2D.FirstArraySlice == 0)
+        vd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    if (r && r->Res) hr = ID3D11Device_CreateDepthStencilView(d->Dev, r->Res, &vd, &v->Dsv);
+    Log("bridge: CreateDepthStencilView dim %u fmt %u flags 0x%X -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
+        a->Flags, (unsigned long)hr);
+    if (FAILED(hr)) { v->Dsv = NULL; DevError(d, hr, "CreateDepthStencilView"); }
+}
+
+static VOID APIENTRY BrDestroyDepthStencilView(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILVIEW hv)
+{
+    SWR_DSV *v = DSV(hv);
+    (void)h;
+    if (v->Dsv) ID3D11DepthStencilView_Release(v->Dsv);
+    v->Dsv = NULL;
+}
+
+static VOID APIENTRY BrClearDepthStencilView(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILVIEW hv, UINT flags, FLOAT depth,
+                                             UINT8 stencil)
+{
+    SWR_DSV *v = DSV(hv);
+    if (v->Dsv) ID3D11DeviceContext_ClearDepthStencilView(DEV(h)->Ctx, v->Dsv, flags & 3, depth, stencil);
+    Log("bridge: ClearDepthStencilView flags %u depth %.3f stencil %u%s", flags, depth, stencil, v->Dsv ? "" : " (no view)");
+}
+
+/* ---- W6f: queries and predication ----------------------------------------- */
+
+/* DDI query numbers: 0-7 as in D3D11, then the D3D11 pipeline statistics (8)
+ * and the four streams' SO statistics (9-12) / overflow predicates (13-16),
+ * which D3D11 numbers 4 and 8-15. DDI 4 is the shorter D3D10 statistics. */
+static D3D11_QUERY QueryToD3D11(UINT q)
+{
+    if (q == 8) return D3D11_QUERY_PIPELINE_STATISTICS;
+    if (q >= 9 && q <= 16) return (D3D11_QUERY)(q - 1);
+    return (D3D11_QUERY)q;
+}
+
+static VOID APIENTRY BrCreateQuery(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATEQUERY *a, D3D10DDI_HQUERY hq,
+                                   D3D10DDI_HRTQUERY rt)
+{
+    SWR_DEV *d = DEV(hDevice);
+    SWR_OBJ *o = OBJ(hq);
+    D3D11_QUERY_DESC qd;
+    HRESULT hr = E_NOTIMPL;
+    (void)rt;
+    o->Obj = NULL;
+    o->Kind = (UINT)a->Query;
+    qd.Query = QueryToD3D11((UINT)a->Query);
+    qd.MiscFlags = a->MiscFlags & D3D11_QUERY_MISC_PREDICATEHINT;
+    if ((UINT)a->Query <= 16) hr = ID3D11Device_CreateQuery(d->Dev, &qd, (ID3D11Query **)&o->Obj);
+    Log("bridge: CreateQuery %u -> D3D11 %u -> 0x%08lX", (UINT)a->Query, (UINT)qd.Query, (unsigned long)hr);
+    if (FAILED(hr)) { o->Obj = NULL; DevError(d, hr, "CreateQuery"); }
+}
+
+static VOID APIENTRY BrQueryBegin(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
+{
+    SWR_OBJ *o = OBJ(hq);
+    if (o->Obj) ID3D11DeviceContext_Begin(DEV(h)->Ctx, (ID3D11Asynchronous *)o->Obj);
+}
+
+static VOID APIENTRY BrQueryEnd(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
+{
+    SWR_OBJ *o = OBJ(hq);
+    if (o->Obj) ID3D11DeviceContext_End(DEV(h)->Ctx, (ID3D11Asynchronous *)o->Obj);
+}
+
+static LONG g_queryLogs;
+
+static VOID APIENTRY BrQueryGetData(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, VOID *data, UINT size, UINT flags)
+{
+    SWR_DEV *d = DEV(h);
+    SWR_OBJ *o = OBJ(hq);
+    D3D11_QUERY_DATA_PIPELINE_STATISTICS stats;
+    HRESULT hr = E_FAIL;
+    if (o->Obj) {
+        if (o->Kind == 4 && data) {   /* D3D10 statistics: the first 8 counters of the D3D11 ones */
+            hr = ID3D11DeviceContext_GetData(d->Ctx, (ID3D11Asynchronous *)o->Obj, &stats, sizeof(stats), flags & 1);
+            if (hr == S_OK) memcpy(data, &stats, size < sizeof(stats) ? size : sizeof(stats));
+        } else {
+            hr = ID3D11DeviceContext_GetData(d->Ctx, (ID3D11Asynchronous *)o->Obj, data, data ? size : 0, flags & 1);
+        }
+    }
+    if (InterlockedIncrement(&g_queryLogs) <= 10) Log("bridge: QueryGetData kind %u size %u -> 0x%08lX", o->Kind, size, (unsigned long)hr);
+    if (hr == S_FALSE) d->Cb->pfnSetErrorCb(d->RtCore, DXGI_DDI_ERR_WASSTILLDRAWING);
+    else if (FAILED(hr)) DevError(d, hr, "QueryGetData");
+}
+
+static VOID APIENTRY BrSetPredication(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, BOOL value)
+{
+    ID3D11DeviceContext_SetPredication(DEV(h)->Ctx, hq.pDrvPrivate ? (ID3D11Predicate *)OBJ(hq)->Obj : NULL, value);
+}
+
+/* ---- W6f: geometry shaders ------------------------------------------------- */
+
+static VOID APIENTRY BrCreateGeometryShader(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER hs,
+                                            D3D10DDI_HRTSHADER rt, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+    SWR_DEV *d = DEV(hDevice);
+    SWR_OBJ *o = OBJ(hs);
+    SH_SIG in[64], out[64];
+    UINT nin = sig ? ShSigFrom(in, 64, sig->pInputSignature, sig->NumInputSignatureEntries) : 0;
+    UINT nout = sig ? ShSigFrom(out, 64, sig->pOutputSignature, sig->NumOutputSignatureEntries) : 0;
+    UINT size = 0;
+    BYTE *dxbc = ShBuildDxbc(code, in, nin, out, nout, &size);
+    HRESULT hr;
+    (void)rt;
+    o->Kind = 2;
+    o->Obj = NULL;
+    hr = ID3D11Device_CreateGeometryShader(d->Dev, dxbc, size, NULL, (ID3D11GeometryShader **)&o->Obj);
+    Log("bridge: CreateGeometryShader %u dwords, %u in / %u out -> 0x%08lX", code[1], nin, nout, (unsigned long)hr);
+    free(dxbc);
+    if (FAILED(hr)) { o->Obj = NULL; DevError(d, hr, "CreateGeometryShader"); }
+}
+
+static VOID APIENTRY BrGsSetShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
+{
+    ID3D11DeviceContext_GSSetShader(DEV(h)->Ctx, OBJPTR(hs, ID3D11GeometryShader), NULL, 0);
+}
+
+static VOID APIENTRY BrGsSetConstantBuffers(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HRESOURCE *res,
+                                            const UINT *first, const UINT *num)
+{
+    ID3D11Buffer *b[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    (void)first; (void)num;
+    if (n > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) n = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+    CbArray(b, n, res);
+    ID3D11DeviceContext_GSSetConstantBuffers(DEV(h)->Ctx, start, n, b);
+}
+
+static VOID APIENTRY BrGsSetSamplers(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HSAMPLER *hs)
+{
+    ID3D11SamplerState *s[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    if (n > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) n = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
+    SampArray(s, n, hs);
+    ID3D11DeviceContext_GSSetSamplers(DEV(h)->Ctx, start, n, s);
+}
+
+static void ViewBridgeInstall(D3DWDDM1_3DDI_DEVICEFUNCS *f)
+{
+    f->pfnCreateShaderResourceView = BrCreateShaderResourceView;
+    f->pfnDestroyShaderResourceView = (PFND3D10DDI_DESTROYSHADERRESOURCEVIEW)(void *)BrDestroyObj;
+    f->pfnVsSetShaderResources = BrVsSetShaderResources;
+    f->pfnPsSetShaderResources = BrPsSetShaderResources;
+    f->pfnGsSetShaderResources = BrGsSetShaderResources;
+    f->pfnCreateDepthStencilView = BrCreateDepthStencilView;
+    f->pfnDestroyDepthStencilView = BrDestroyDepthStencilView;
+    f->pfnClearDepthStencilView = BrClearDepthStencilView;
+    f->pfnCreateQuery = BrCreateQuery;
+    f->pfnDestroyQuery = (PFND3D10DDI_DESTROYQUERY)(void *)BrDestroyObj;
+    f->pfnQueryBegin = BrQueryBegin;
+    f->pfnQueryEnd = BrQueryEnd;
+    f->pfnQueryGetData = BrQueryGetData;
+    f->pfnSetPredication = BrSetPredication;
+    f->pfnCreateGeometryShader = BrCreateGeometryShader;
+    f->pfnGsSetShader = BrGsSetShader;
+    f->pfnGsSetConstantBuffers = BrGsSetConstantBuffers;
+    f->pfnGsSetSamplers = BrGsSetSamplers;
+}
+
 static void DrawBridgeInstall(D3DWDDM1_3DDI_DEVICEFUNCS *f)
 {
+    ViewBridgeInstall(f);
     f->pfnCreateVertexShader = BrCreateVertexShader;
     f->pfnCreatePixelShader = BrCreatePixelShader;
     f->pfnDestroyShader = (PFND3D10DDI_DESTROYSHADER)BrDestroyObj;

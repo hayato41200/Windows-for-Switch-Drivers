@@ -551,6 +551,7 @@ function Invoke-D3D {
   elseif ($dtxt -match 'DIRECT DXVK RESULT: device created') { Sum 'W6D DIRECT RESULT PARTIAL (DXVK device created alone, readback wrong)' }
   else { Sum 'W6D DIRECT RESULT FAIL (DXVK + NVK alone made no device either)' }
   if ($dtxt -match 'D3D TRIANGLE RESULT PASS') { Sum 'W6E DIRECT TRIANGLE RESULT PASS (DXVK + NVK alone drew the triangle)' } else { Sum 'W6E DIRECT TRIANGLE RESULT FAIL' }
+  if ($dtxt -match 'D3D TEXDEPTH RESULT PASS') { Sum 'W6F DIRECT TEXDEPTH RESULT PASS (DXVK + NVK alone)' } else { Sum 'W6F DIRECT TEXDEPTH RESULT FAIL' }
   foreach ($dl in @(Get-ChildItem 'C:\Users\Public\swrdirect' -Filter '*.log' -ErrorAction SilentlyContinue)) {
     Log ''
     Log ('--- DXVK log (direct) ' + $dl.FullName)
@@ -560,7 +561,7 @@ function Invoke-D3D {
   Log '--- d3dprobe.exe'
   $out = & $exe -work 2>&1
   $code = $LASTEXITCODE
-  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice') { $Summary.Add("d3d: $l") } }
+  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|w6f .*(hr=0x[89A-F]|magenta|query)') { $Summary.Add("d3d: $l") } }
   Sum ("d3d: d3dprobe exit code {0}" -f $code)
   $txt = ($out | ForEach-Object { "$_" }) -join "`n"
   if ($txt -match 'D3D WORK RESULT: texture') { Sum 'W6C DEVICE RESULT PASS (the D3D11 device was created and texture, view, clear and flush reached swrumd.dll)' }
@@ -572,6 +573,9 @@ function Invoke-D3D {
   if ($txt -match 'D3D TRIANGLE RESULT PASS') { Sum 'W6E TRIANGLE RESULT PASS (shaders, input layout and draw went through swrumd.dll to DXVK + NVK; green triangle read back)' }
   elseif ($txt -match 'D3D TRIANGLE RESULT FAIL \(wrong') { Sum 'W6E TRIANGLE RESULT FAIL (drawn, wrong pixels)' }
   else { Sum 'W6E TRIANGLE RESULT FAIL (not drawn; see swrumd.log: bridge lines and stub calls)' }
+  if ($txt -match 'D3D TEXDEPTH RESULT PASS') { Sum 'W6F TEXDEPTH RESULT PASS (texture, depth buffer, scissor, constant buffers and event query through swrumd.dll)' }
+  elseif ($txt -match 'D3D TEXDEPTH RESULT FAIL [(]wrong') { Sum 'W6F TEXDEPTH RESULT FAIL (drawn, wrong pixels)' }
+  else { Sum 'W6F TEXDEPTH RESULT FAIL (not drawn; see the w6f lines and swrumd.log)' }
   foreach ($dl in @(Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue)) {
     Log ''
     Log ('--- DXVK log ' + $dl.FullName)

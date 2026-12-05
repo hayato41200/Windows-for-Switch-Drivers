@@ -91,6 +91,7 @@ typedef struct SWR_DEV {
 typedef struct SWR_RES {
     ID3D11Resource *Res;
     UINT Dim;
+    UINT Samples;       /* W6f: >1 = multisampled (views pick the MS dimensions) */
 } SWR_RES;
 
 typedef struct SWR_RTV {
@@ -120,19 +121,27 @@ static UINT CpuToD3D11(UINT m)
            ((m & D3D10_DDI_CPU_ACCESS_READ) ? D3D11_CPU_ACCESS_READ : 0);
 }
 
+/* DDI misc flags that mean the same in D3D11: generate mips, indirect args,
+ * raw views, structured, resource clamp. (Cube is a resource dimension.) */
+static UINT MiscToD3D11(UINT m)
+{
+    return m & (0x1 | 0x10 | 0x20 | 0x40 | 0x80);
+}
+
 static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *a,
                                       D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRt)
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RES *r = RES(hResource);
-    D3D11_SUBRESOURCE_DATA init[16];
+    D3D11_SUBRESOURCE_DATA init[64];
     D3D11_SUBRESOURCE_DATA *pInit = NULL;
     HRESULT hr = E_NOTIMPL;
-    UINT n = a->MipLevels * a->ArraySize, i;
+    UINT n = a->MipLevels * (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D ? 1 : a->ArraySize) *
+             (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE && a->ArraySize % 6 ? 6 : 1), i;
     (void)hRt;
     memset(r, 0, sizeof(*r));
     r->Dim = (UINT)a->ResourceDimension;
-    if (a->pInitialDataUP && n <= 16) {
+    if (a->pInitialDataUP && n <= 64) {
         for (i = 0; i < n; i++) {
             init[i].pSysMem = a->pInitialDataUP[i].pSysMem;
             init[i].SysMemPitch = a->pInitialDataUP[i].SysMemPitch;
@@ -140,7 +149,8 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
         }
         pInit = init;
     }
-    if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D) {
+    r->Samples = a->SampleDesc.Count;
+    if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D || a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE) {
         D3D11_TEXTURE2D_DESC td;
         memset(&td, 0, sizeof(td));
         td.Width = a->pMipInfoList[0].TexelWidth;
@@ -152,9 +162,44 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
         td.Usage = (D3D11_USAGE)a->Usage;
         td.BindFlags = BindToD3D11(a->BindFlags);
         td.CPUAccessFlags = CpuToD3D11(a->MapFlags);
+        td.MiscFlags = MiscToD3D11(a->MiscFlags);
+        if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE) {
+            td.MiscFlags |= D3D11_RESOURCE_MISC_TEXTURECUBE;
+            if (td.ArraySize % 6) td.ArraySize *= 6;    /* faces, whichever way the runtime counts */
+        }
         hr = ID3D11Device_CreateTexture2D(d->Dev, &td, pInit, (ID3D11Texture2D **)&r->Res);
-        Log("bridge: CreateResource tex2d %ux%u fmt %u usage %u bind 0x%X cpu 0x%X -> 0x%08lX", td.Width, td.Height,
-            (UINT)td.Format, (UINT)td.Usage, td.BindFlags, td.CPUAccessFlags, (unsigned long)hr);
+        Log("bridge: CreateResource tex2d%s %ux%u x%u mips %u fmt %u usage %u bind 0x%X cpu 0x%X misc 0x%X ms %u -> 0x%08lX",
+            a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE ? " cube" : "", td.Width, td.Height, td.ArraySize,
+            td.MipLevels, (UINT)td.Format, (UINT)td.Usage, td.BindFlags, td.CPUAccessFlags, td.MiscFlags,
+            td.SampleDesc.Count, (unsigned long)hr);
+    } else if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) {
+        D3D11_TEXTURE1D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = a->pMipInfoList[0].TexelWidth;
+        td.MipLevels = a->MipLevels;
+        td.ArraySize = a->ArraySize;
+        td.Format = a->Format;
+        td.Usage = (D3D11_USAGE)a->Usage;
+        td.BindFlags = BindToD3D11(a->BindFlags);
+        td.CPUAccessFlags = CpuToD3D11(a->MapFlags);
+        td.MiscFlags = MiscToD3D11(a->MiscFlags);
+        hr = ID3D11Device_CreateTexture1D(d->Dev, &td, pInit, (ID3D11Texture1D **)&r->Res);
+        Log("bridge: CreateResource tex1d %u x%u fmt %u -> 0x%08lX", td.Width, td.ArraySize, (UINT)td.Format, (unsigned long)hr);
+    } else if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D) {
+        D3D11_TEXTURE3D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = a->pMipInfoList[0].TexelWidth;
+        td.Height = a->pMipInfoList[0].TexelHeight;
+        td.Depth = a->pMipInfoList[0].TexelDepth;
+        td.MipLevels = a->MipLevels;
+        td.Format = a->Format;
+        td.Usage = (D3D11_USAGE)a->Usage;
+        td.BindFlags = BindToD3D11(a->BindFlags);
+        td.CPUAccessFlags = CpuToD3D11(a->MapFlags);
+        td.MiscFlags = MiscToD3D11(a->MiscFlags);
+        hr = ID3D11Device_CreateTexture3D(d->Dev, &td, pInit, (ID3D11Texture3D **)&r->Res);
+        Log("bridge: CreateResource tex3d %ux%ux%u fmt %u -> 0x%08lX", td.Width, td.Height, td.Depth, (UINT)td.Format,
+            (unsigned long)hr);
     } else if (a->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
         D3D11_BUFFER_DESC bd;
         memset(&bd, 0, sizeof(bd));
@@ -163,6 +208,7 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
         bd.BindFlags = BindToD3D11(a->BindFlags);
         bd.CPUAccessFlags = CpuToD3D11(a->MapFlags);
         bd.StructureByteStride = a->ByteStride;
+        bd.MiscFlags = MiscToD3D11(a->MiscFlags);
         hr = ID3D11Device_CreateBuffer(d->Dev, &bd, pInit, (ID3D11Buffer **)&r->Res);
         Log("bridge: CreateResource buffer %u bytes usage %u bind 0x%X -> 0x%08lX", bd.ByteWidth, (UINT)bd.Usage,
             bd.BindFlags, (unsigned long)hr);
@@ -193,7 +239,11 @@ static VOID APIENTRY BrCreateRenderTargetView(D3D10DDI_HDEVICE hDevice, const D3
     memset(&vd, 0, sizeof(vd));
     vd.Format = a->Format;
     if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && r->Res) {
-        if (a->Tex2D.ArraySize > 1) {
+        if (r->Samples > 1) {
+            vd.ViewDimension = a->Tex2D.ArraySize > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D11_RTV_DIMENSION_TEXTURE2DMS;
+            vd.Texture2DMSArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
+            vd.Texture2DMSArray.ArraySize = a->Tex2D.ArraySize;
+        } else if (a->Tex2D.ArraySize > 1) {
             vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
             vd.Texture2DArray.MipSlice = a->Tex2D.MipSlice;
             vd.Texture2DArray.FirstArraySlice = a->Tex2D.FirstArraySlice;

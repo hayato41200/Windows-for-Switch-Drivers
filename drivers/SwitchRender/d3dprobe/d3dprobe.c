@@ -5,7 +5,7 @@
  *   -all  : try every adapter, not only ours
  *   -dxvk : (0.6.0, W6d) DXVK + NVK called directly, then the same work
  *   -work : (0.4.0, W6c) on a new device: texture + RTV + clear + flush
- *           (0.5.0 Map readback, 0.7.0 W6e: then a triangle, read back)
+ *           (0.5.0 Map readback, 0.7.0 W6e: then a triangle, 0.8.0 W6f: texture + depth)
  *   -lists: (0.2.0, W6b) try our adapter once per swrumd version list
  *           (writes C:\Users\Public\swrumd.cfg = 0..4, deleted at the end)
  * Exit: 0 device created, 1 no device, 2 our adapter not found. */
@@ -18,6 +18,9 @@
 #include <d3d11.h>
 #include "tri_vs.h"   /* gen-shaders.sh (fxc) */
 #include "tri_ps.h"
+#include "w6f_vs.h"
+#include "w6f_pstex.h"
+#include "w6f_pscol.h"
 
 static const char *FlName(D3D_FEATURE_LEVEL fl)
 {
@@ -213,6 +216,179 @@ static void Triangle(ID3D11Device *dev, ID3D11DeviceContext *ctx)
     fflush(stdout);
 }
 
+/* 0.8.0 (W6f): texture (SRV + sampler), depth buffer, constant buffers
+ * (UpdateSubresource and a dynamic one with Map DISCARD), rasterizer state
+ * with scissor, depth-stencil state, event query. 64x64, three full-screen
+ * passes: 2x2 texture [red green; blue white] at depth 0.5, yellow at 0.7
+ * (behind: hidden), magenta at 0.3 scissored to the left half.
+ * Expected: left half magenta (2048), top right green (1024), bottom right
+ * white (1024), no yellow. */
+static void TexDepth(ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
+    static const unsigned char texels[16] = { 0xFF, 0, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const float black[4] = { 0, 0, 0, 1 };
+    static const float pass1[8] = { 0, 0, 0, 1, 0.5f, 0, 0, 0 };
+    static const float pass2[8] = { 1, 1, 0, 1, 0.7f, 0, 0, 0 };
+    static const float pass3[8] = { 1, 0, 1, 1, 0.3f, 0, 0, 0 };
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_BUFFER_DESC bd;
+    D3D11_SUBRESOURCE_DATA init;
+    D3D11_SAMPLER_DESC sd;
+    D3D11_DEPTH_STENCIL_DESC dd;
+    D3D11_RASTERIZER_DESC rd;
+    D3D11_QUERY_DESC qd;
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+    D3D11_RECT full = { 0, 0, 64, 64 }, left = { 0, 0, 32, 64 };
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *rt = NULL, *ds = NULL, *tx = NULL, *st = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11DepthStencilView *dsv = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11SamplerState *smp = NULL;
+    ID3D11Buffer *cb = NULL, *cbd = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *pst = NULL, *psc = NULL;
+    ID3D11DepthStencilState *dss = NULL;
+    ID3D11RasterizerState *rs = NULL;
+    ID3D11Query *q = NULL;
+    int result = 0, ok = 1;
+    HRESULT hr;
+#define STEP(what, call) do { hr = (call); printf("    w6f %s: hr=0x%08lX\n", what, (unsigned long)hr); if (FAILED(hr)) ok = 0; } while (0)
+
+    memset(&td, 0, sizeof td);
+    td.Width = 64; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    STEP("target", ID3D11Device_CreateTexture2D(dev, &td, NULL, &rt));
+    if (rt) STEP("RTV", ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)rt, NULL, &rtv));
+    td.Format = DXGI_FORMAT_D32_FLOAT; td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    STEP("depth texture D32_FLOAT", ID3D11Device_CreateTexture2D(dev, &td, NULL, &ds));
+    if (ds) STEP("DSV", ID3D11Device_CreateDepthStencilView(dev, (ID3D11Resource *)ds, NULL, &dsv));
+    td.Width = 2; td.Height = 2; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    init.pSysMem = texels; init.SysMemPitch = 8; init.SysMemSlicePitch = 0;
+    STEP("2x2 texture", ID3D11Device_CreateTexture2D(dev, &td, &init, &tx));
+    if (tx) STEP("SRV", ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tx, NULL, &srv));
+    memset(&sd, 0, sizeof sd);
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER; sd.MaxLOD = D3D11_FLOAT32_MAX;
+    STEP("sampler", ID3D11Device_CreateSamplerState(dev, &sd, &smp));
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = 32; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    STEP("constant buffer", ID3D11Device_CreateBuffer(dev, &bd, NULL, &cb));
+    bd.Usage = D3D11_USAGE_DYNAMIC; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    STEP("dynamic constant buffer", ID3D11Device_CreateBuffer(dev, &bd, NULL, &cbd));
+    STEP("VS (SV_VertexID)", ID3D11Device_CreateVertexShader(dev, g_w6fVs, sizeof g_w6fVs, NULL, &vs));
+    STEP("PS textured", ID3D11Device_CreatePixelShader(dev, g_w6fPsTex, sizeof g_w6fPsTex, NULL, &pst));
+    STEP("PS solid", ID3D11Device_CreatePixelShader(dev, g_w6fPsCol, sizeof g_w6fPsCol, NULL, &psc));
+    memset(&dd, 0, sizeof dd);
+    dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_LESS;
+    STEP("depth state", ID3D11Device_CreateDepthStencilState(dev, &dd, &dss));
+    memset(&rd, 0, sizeof rd);
+    rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE; rd.ScissorEnable = TRUE;
+    STEP("rasterizer state", ID3D11Device_CreateRasterizerState(dev, &rd, &rs));
+    qd.Query = D3D11_QUERY_EVENT; qd.MiscFlags = 0;
+    STEP("event query", ID3D11Device_CreateQuery(dev, &qd, &q));
+    fflush(stdout);
+    if (ok) {
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, black);
+        ID3D11DeviceContext_ClearDepthStencilView(ctx, dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, dsv);
+        ID3D11DeviceContext_OMSetDepthStencilState(ctx, dss, 0);
+        ID3D11DeviceContext_RSSetState(ctx, rs);
+        ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+        ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
+        ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(ctx, 0, 1, &cb);
+        ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &cb);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &srv);
+        ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &smp);
+        /* pass 1: texture at 0.5 */
+        ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &full);
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)cb, 0, NULL, pass1, 0, 0);
+        ID3D11DeviceContext_PSSetShader(ctx, pst, NULL, 0);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+        /* pass 2: yellow at 0.7, behind */
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)cb, 0, NULL, pass2, 0, 0);
+        ID3D11DeviceContext_PSSetShader(ctx, psc, NULL, 0);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+        /* pass 3: magenta at 0.3, left half only, from a dynamic constant buffer */
+        hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cbd, 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+        printf("    w6f Map dynamic constant buffer (DISCARD): hr=0x%08lX\n", (unsigned long)hr);
+        if (SUCCEEDED(hr)) { memcpy(m.pData, pass3, sizeof pass3); ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cbd, 0); }
+        ID3D11DeviceContext_VSSetConstantBuffers(ctx, 0, 1, &cbd);
+        ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &cbd);
+        ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &left);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+        ID3D11DeviceContext_End(ctx, (ID3D11Asynchronous *)q);
+        ID3D11DeviceContext_Flush(ctx);
+        {
+            BOOL done = FALSE;
+            DWORD t0 = GetTickCount();
+            int polls = 0;
+            do {
+                hr = ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)q, &done, sizeof done, 0);
+                polls++;
+                if (hr != S_OK) Sleep(1);
+            } while (hr == S_FALSE && GetTickCount() - t0 < 3000);
+            printf("    w6f event query: hr=0x%08lX done=%d after %d polls, %lu ms\n", (unsigned long)hr, done, polls,
+                   (unsigned long)(GetTickCount() - t0));
+        }
+        td.Width = 64; td.Height = 64; td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &st);
+        if (SUCCEEDED(hr)) {
+            ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)st, (ID3D11Resource *)rt);
+            memset(&m, 0, sizeof m);
+            hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m);
+            if (SUCCEEDED(hr) && m.pData) {
+                const unsigned char *p = (const unsigned char *)m.pData;
+                int mag = 0, grn = 0, wht = 0, yel = 0, oth = 0;
+                for (int y = 0; y < 64; y++)
+                    for (int x = 0; x < 64; x++) {
+                        const unsigned char *c = p + y * m.RowPitch + x * 4;
+                        UINT v = c[0] | (c[1] << 8) | (c[2] << 16) | ((UINT)c[3] << 24);
+                        if (v == 0xFFFF00FFu) mag++;
+                        else if (v == 0xFF00FF00u) grn++;
+                        else if (v == 0xFFFFFFFFu) wht++;
+                        else if (v == 0xFF00FFFFu) yel++;
+                        else oth++;
+                    }
+#define PX(x, y) p[(y) * m.RowPitch + (x) * 4], p[(y) * m.RowPitch + (x) * 4 + 1], p[(y) * m.RowPitch + (x) * 4 + 2]
+                printf("    w6f (16,16)=%02X%02X%02X (16,48)=%02X%02X%02X (48,16)=%02X%02X%02X (48,48)=%02X%02X%02X\n",
+                       PX(16, 16), PX(16, 48), PX(48, 16), PX(48, 48));
+                printf("    w6f magenta %d (2048), green %d (1024), white %d (1024), yellow %d (0), other %d (0)\n",
+                       mag, grn, wht, yel, oth);
+                result = (mag == 2048 && grn == 1024 && wht == 1024 && yel == 0 && oth == 0) ? 1 : -1;
+                ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)st, 0);
+            }
+            ID3D11Texture2D_Release(st);
+        }
+        ID3D11DeviceContext_ClearState(ctx);
+    }
+#undef STEP
+    if (q) ID3D11Query_Release(q);
+    if (rs) ID3D11RasterizerState_Release(rs);
+    if (dss) ID3D11DepthStencilState_Release(dss);
+    if (psc) ID3D11PixelShader_Release(psc);
+    if (pst) ID3D11PixelShader_Release(pst);
+    if (vs) ID3D11VertexShader_Release(vs);
+    if (cbd) ID3D11Buffer_Release(cbd);
+    if (cb) ID3D11Buffer_Release(cb);
+    if (smp) ID3D11SamplerState_Release(smp);
+    if (srv) ID3D11ShaderResourceView_Release(srv);
+    if (tx) ID3D11Texture2D_Release(tx);
+    if (dsv) ID3D11DepthStencilView_Release(dsv);
+    if (ds) ID3D11Texture2D_Release(ds);
+    if (rtv) ID3D11RenderTargetView_Release(rtv);
+    if (rt) ID3D11Texture2D_Release(rt);
+    if (result == 1) printf("D3D TEXDEPTH RESULT PASS (texture, depth test, scissor, constant buffers, query)\n");
+    else if (result == -1) printf("D3D TEXDEPTH RESULT FAIL (wrong pixels)\n");
+    else printf("D3D TEXDEPTH RESULT FAIL (not drawn or not read back)\n");
+    fflush(stdout);
+}
+
 /* 0.6.0 (W6d): -dxvk = the same work on DXVK + NVK called directly (no D3D
  * runtime, no swrumd.dll), with the DLLs swrumd.dll uses in System32\swrdxvk.
  * Tells "DXVK/NVK fail in this process" apart from "fail inside the runtime". */
@@ -267,7 +443,7 @@ static int DirectDxvk(void)
     printf("  D3D11CreateDevice(DXVK direct): hr=0x%08lX feature_level=0x%X (%lu ms)\n", (unsigned long)hr, (UINT)got,
            (unsigned long)(GetTickCount() - t0));
     fflush(stdout);
-    if (SUCCEEDED(hr)) { Work(dev, ctx); Triangle(dev, ctx); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dev); }
+    if (SUCCEEDED(hr)) { Work(dev, ctx); Triangle(dev, ctx); TexDepth(dev, ctx); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dev); }
     IDXGIAdapter1_Release(a);
     IDXGIFactory1_Release(f);
     printf("DIRECT DXVK RESULT: %s\n", SUCCEEDED(hr) ? "device created" : "no device");
@@ -295,7 +471,7 @@ static int TryDevice(IDXGIAdapter1 *a, const char *tag)
     if (SUCCEEDED(hr)) printf(" feature_level=%s", FlName(got));
     printf("\n");
     fflush(stdout);
-    if (SUCCEEDED(hr) && g_work) { Work(dev, ctx); Triangle(dev, ctx); }
+    if (SUCCEEDED(hr) && g_work) { Work(dev, ctx); Triangle(dev, ctx); TexDepth(dev, ctx); }
     if (ctx) ID3D11DeviceContext_Release(ctx);
     if (dev) ID3D11Device_Release(dev);
     if (SUCCEEDED(hr)) printf("    device released\n");
@@ -313,7 +489,7 @@ int main(int argc, char **argv)
     }
     IDXGIFactory1 *f = NULL;
     HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f);
-    printf("d3dprobe 0.7.0 (W6e)\n");
+    printf("d3dprobe 0.8.0 (W6f)\n");
     if (FAILED(hr)) { printf("CreateDXGIFactory1 failed hr=0x%08lX\n", (unsigned long)hr); return 1; }
     int found = 0, created = 0;
     for (UINT i = 0; ; i++) {
