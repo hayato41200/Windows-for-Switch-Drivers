@@ -127,3 +127,17 @@ Mesa の NVK（Vulkan）を switchgpu の上で動かすための IOCTL です�
 ## W2 耐久試験（Soak.cmd）
 
 `Soak.cmd` は vkcube（960x540、3000 フレーム）、D3D11 のウィンドウとオフスクリーン、OpenGL（Zink）、キャッシュ付きメモリーの試験（vkh5 19）を順番に 30 分間くり返します。どの実行も正常に終わり、PASS の行を出し、GPU の回復が起きないことを確かめます。周回ごとに空きメモリー、非ページプール、温度を記録します。失敗が 5 回になると早めに止め、最後に `W2 SOAK RESULT PASS` か `FAIL` を出します。失敗した実行の出力は `C:\SwitchWOA-Soak.txt` に残ります。時間を変えるには `Gpu.ps1 -Mode Soak -Minutes 60` のように実行します。
+
+## W2 スリープの試験（SleepCheck.cmd）
+
+`SleepCheck.cmd` は、vkcube（600 フレーム）、D3D11 のウィンドウとオフスクリーン、OpenGL（Zink）、キャッシュ付きメモリーの試験を 1 回ずつ実行します。システムログにある直近のスリープ・休止状態・復帰の記録も出します。手順は次のとおりです。
+
+1. `SleepCheck.cmd` を実行する（スリープ前の確認）。
+2. 電源ボタンなどでスリープにし、復帰させてから `SleepCheck.cmd` をもう一度実行する。
+3. 休止状態（Hibernate）でも同じように試す。
+
+どの回も `W2 SLEEP RESULT PASS` が出て、ドライバーの回復回数（recoveries）が増えていなければ合格です。
+
+## W2 回復の試験（RecoverCheck.cmd）
+
+`RecoverCheck.cmd` は、まず H2c の試験（1 つのチャンネルがメモリー違反を起こし、別のチャンネルが止まる。ドライバーが両方を回復する）を実行します。そのあと SleepCheck と同じ 5 つの試験を 1 回ずつ実行し、回復の後も GPU が普通に使えるかを確かめます。`H2c RESULT PASS` と `W2 RECOVER RESULT PASS` の両方が出れば合格です。
