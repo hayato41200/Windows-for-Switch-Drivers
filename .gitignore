@@ -5,3 +5,5 @@ out/
 *.user
 .vs/
 kits/Switch-Render/kmttest.exe
+kits/Switch-Render/d3dprobe.exe
+kits/Switch-Render/swrumd.dll

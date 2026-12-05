@@ -14,13 +14,16 @@
                   0.5.0+: also three submissions through D3DKMTRender (W5a).
   -Mode Tdr     : kmttest.exe -v -tdr (a submission that never completes, so Windows
                   resets the adapter = TDR), then kmttest.exe -v again to show recovery.
+  -Mode D3D     : 0.7.0+ (W6a): run d3dprobe.exe (DXGI adapter list + D3D11CreateDevice on
+                  the switchrender adapter) and log the calls swrumd.dll recorded in
+                  C:\Users\Public\swrumd.log.
 
   -Mode SendLogs: copy the log and the ETW trace to <share>\logs (no elevation needed).
                   Every other mode also tries this at the end.
 
   Log: C:\SwitchWOA-Render.txt
 #>
-param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'SendLogs')][string]$Mode)
+param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'SendLogs')][string]$Mode)
 
 $ErrorActionPreference = 'Continue'
 $Sys = Join-Path $env:windir 'Sysnative'
@@ -31,6 +34,7 @@ $Log = 'C:\SwitchWOA-Render.txt'
 $Key = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchrender\Parameters'
 $HwId = 'Root\SwitchWoaRender'
 $SeqFile = 'C:\switchrender-seq.bin'
+$UmdLog = 'C:\Users\Public\swrumd.log'
 $Summary = New-Object System.Collections.Generic.List[string]
 function Log([string]$s) { Write-Host $s; Add-Content -Path $Log -Value $s -Encoding UTF8 }
 function Sum([string]$s) { $Summary.Add($s); Log $s }
@@ -57,6 +61,10 @@ function Send-Logs {
       Get-ChildItem 'C:\Windows\LiveKernelReports' -Recurse -Filter *.dmp -ErrorAction SilentlyContinue |
         Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-1) } | Sort-Object LastWriteTime -Descending | Select-Object -First 2 |
         ForEach-Object { try { Copy-Item $_.FullName (Join-Path $dir ('Render-' + $_.Name)) -Force -ErrorAction Stop; Write-Host ('Live dump sent: ' + $_.Name) } catch { Write-Host ('Live dump not sent: ' + $_.Exception.Message) } }
+      if (Test-Path $UmdLog) { Copy-Item $UmdLog (Join-Path $dir 'swrumd.log') -Force -ErrorAction SilentlyContinue }
+      Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir ('dxvk-' + $_.Name)) -Force -ErrorAction SilentlyContinue }
+      Get-ChildItem 'C:\Users\Public\swrdirect' -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir ('dxvk-direct-' + $_.Name)) -Force -ErrorAction SilentlyContinue }
+      Get-ChildItem 'C:\Users\Public' -Filter 'swgpu-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir $_.Name) -Force -ErrorAction SilentlyContinue }
       if (Test-Path $SeqFile) { Copy-Item $SeqFile (Join-Path $dir 'switchrender-seq.bin') -Force -ErrorAction SilentlyContinue }
       Set-Content -Path (Join-Path $dir 'LAST-Render.txt') -Value ("$Mode  " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding ascii
       Write-Host ('Logs sent to ' + $dir) -ForegroundColor Green
@@ -509,6 +517,86 @@ function Show-TdrEvents {
   }
 }
 
+function Invoke-D3D {
+  $exe = Join-Path $Here 'd3dprobe.exe'
+  if (-not (Test-Path $exe)) { Sum 'd3dprobe.exe is missing from the kit'; return }
+  $umd = Join-Path $Sys 'swrumd.dll'
+  if (Test-Path $umd) { Log ('swrumd.dll in System32: ' + (Get-Item $umd).Length + ' bytes, ' + (Get-Item $umd).LastWriteTime) }
+  else { Sum 'swrumd.dll is NOT in System32 (run Install.cmd with the 0.7.0 kit)' }
+  # 0.8.3: the GPU itself (switchgpu). DXVK/NVK and switchrender both need it awake.
+  $gk = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchgpu\Parameters'
+  $g = Get-ItemProperty -LiteralPath $gk -ErrorAction SilentlyContinue
+  if ($g) {
+    Sum ('switchgpu: AutoResident {0}; boot guard tripped {1}; pending {2}; E1Result 0x{3:X8}; resident active {4}; GpcKhz {5}; version 0x{6:X}' -f $g.AutoResident, $g.AutoResidentGuardTripped, $g.AutoResidentPending, [uint32]$g.E1Result, $g.B3eResidentActive, $g.GpcKhz, [uint32]$g.Version)
+    if ($g.AutoResident -ne 1) { Sum 'GPU CHECK: AutoResident is off, the GPU does not start (run F3On.cmd in the gpu kit, restart Windows, then Install.cmd here)' }
+  } else { Sum 'switchgpu: no Parameters key (switchgpu not installed?)' }
+  $dxDir = Join-Path $Sys 'swrdxvk'
+  foreach ($f in 'swr_d3d11.dll', 'swr_dxgi.dll', 'vulkan-1.dll', 'vulkan_nouveau.dll', 'nouveau_icd.json') {
+    $p = Join-Path $dxDir $f
+    if (Test-Path $p) { Log ('swrdxvk\' + $f + ': ' + (Get-Item $p).Length + ' bytes') } else { Sum ('swrdxvk\' + $f + ' is NOT installed (run Install.cmd with the 0.8.0 kit)') }
+  }
+  Remove-Item $UmdLog -Force -ErrorAction SilentlyContinue
+  Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  Get-ChildItem 'C:\Users\Public\swrdirect' -Filter '*.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  Remove-Item 'C:\Users\Public\swgpu-*.txt' -Force -ErrorAction SilentlyContinue
+  # 0.8.2: DXVK + NVK called directly first (no D3D runtime, no swrumd.dll), for comparison.
+  Log ''
+  Log '--- d3dprobe.exe -dxvk (direct)'
+  $dout = & $exe -dxvk 2>&1
+  $dcode = $LASTEXITCODE
+  foreach ($l in $dout) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|vk_error|error') { $Summary.Add("direct: $l") } }
+  Sum ("direct: d3dprobe -dxvk exit code {0}" -f $dcode)
+  $dtxt = ($dout | ForEach-Object { "$_" }) -join "`n"
+  if ($dtxt -match 'D3D READBACK RESULT PASS') { Sum 'W6D DIRECT RESULT PASS (DXVK + NVK alone clear and read back correctly)' }
+  elseif ($dtxt -match 'DIRECT DXVK RESULT: device created') { Sum 'W6D DIRECT RESULT PARTIAL (DXVK device created alone, readback wrong)' }
+  else { Sum 'W6D DIRECT RESULT FAIL (DXVK + NVK alone made no device either)' }
+  foreach ($dl in @(Get-ChildItem 'C:\Users\Public\swrdirect' -Filter '*.log' -ErrorAction SilentlyContinue)) {
+    Log ''
+    Log ('--- DXVK log (direct) ' + $dl.FullName)
+    foreach ($l in @(Get-Content $dl.FullName -TotalCount 60)) { Log "  $l"; if ($l -match '^err:') { $Summary.Add("dxvk direct: $l") } }
+  }
+  Log ''
+  Log '--- d3dprobe.exe'
+  $out = & $exe -work 2>&1
+  $code = $LASTEXITCODE
+  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice') { $Summary.Add("d3d: $l") } }
+  Sum ("d3d: d3dprobe exit code {0}" -f $code)
+  $txt = ($out | ForEach-Object { "$_" }) -join "`n"
+  if ($txt -match 'D3D WORK RESULT: texture') { Sum 'W6C DEVICE RESULT PASS (the D3D11 device was created and texture, view, clear and flush reached swrumd.dll)' }
+  elseif ($txt -match 'D3D11CreateDevice\(adapter \d+\): hr=0x\w+ OK') { Sum 'W6C DEVICE RESULT PARTIAL (device created, the work steps did not finish)' }
+  else { Sum 'W6C DEVICE RESULT FAIL (no D3D11 device; see swrumd.log below)' }
+  if ($txt -match 'D3D READBACK RESULT PASS') { Sum 'W6D READBACK RESULT PASS (DXVK + NVK cleared the texture on the GPU and Map read it back)' }
+  elseif ($txt -match 'wrong pixels \d+') { Sum 'W6D READBACK RESULT FAIL (pixels came back but were wrong)' }
+  else { Sum 'W6D READBACK RESULT FAIL (no pixels read back; see swrumd.log and the DXVK logs below)' }
+  foreach ($dl in @(Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue)) {
+    Log ''
+    Log ('--- DXVK log ' + $dl.FullName)
+    foreach ($l in @(Get-Content $dl.FullName -TotalCount 200)) { Log "  $l"; if ($l -match '^err:') { $Summary.Add("dxvk: $l") } }
+  }
+  foreach ($tf in @(Get-ChildItem 'C:\Users\Public' -Filter 'swgpu-*.txt' -ErrorAction SilentlyContinue)) {
+    $tl = @(Get-Content $tf.FullName)
+    Log ''
+    Log ('--- NVK trace ' + $tf.FullName + ' (' + $tl.Count + ' lines, first 150 and last 50)')
+    if ($tl.Count -le 200) { foreach ($l in $tl) { Log "  $l" } }
+    else { foreach ($l in $tl[0..149]) { Log "  $l" }; Log '  ...'; foreach ($l in $tl[($tl.Count - 50)..($tl.Count - 1)]) { Log "  $l" } }
+  }
+  Log ''
+  Log ('--- ' + $UmdLog)
+  if (Test-Path $UmdLog) {
+    $lines = @(Get-Content $UmdLog)
+    foreach ($l in $lines) { Log "  $l" }
+    $opened = @($lines | Where-Object { $_ -match 'OpenAdapter' }).Count
+    $calc = @($lines | Where-Object { $_ -match 'CalcPrivateDeviceSize' }).Count
+    $created = @($lines | Where-Object { $_ -match ': CreateDevice' }).Count
+    Sum ("W6A UMD RESULT: swrumd.dll was loaded ({0} log lines, OpenAdapter {1}x, CreateDevice {2}x)" -f $lines.Count, $opened, $created)
+    foreach ($l in $lines) { if ($l -match 'kmt .* -> 0x(?!00000000)' -or $l -match 'CalcPrivateDeviceSize|: CreateDevice|dxvk|bridge') { $Summary.Add("umd: $l") } }
+    if ($calc -gt 0) { Sum ("W6B DEVICE RESULT PASS (the runtime went on to CalcPrivateDeviceSize {0}x / CreateDevice {1}x)" -f $calc, $created) }
+    else { Sum 'W6B DEVICE RESULT FAIL (the runtime closed the adapter before CalcPrivateDeviceSize with every version list)' }
+  } else {
+    Sum 'W6A UMD RESULT: swrumd.dll wrote no log (the D3D runtime did not load it)'
+  }
+}
+
 function Get-KmtResult([string]$Text) {
   if ($Text -match 'KMTTEST RESULT (\d+)/(\d+) passed') { return @([int]$Matches[1], [int]$Matches[2]) }
   return @(0, -1)
@@ -584,6 +672,11 @@ switch ($Mode) {
     if ($reset -and $again) { Sum 'W5A TDR RESULT PASS (the hang was reset by Windows and new work runs again)' }
     elseif ($reset) { Sum 'W5A TDR RESULT PARTIAL (reset seen, but the run after it did not fully pass)' }
     else { Sum 'W5A TDR RESULT FAIL (no TDR reset seen)' }
+    Show-Status
+  }
+  'D3D' {
+    Show-Status
+    Invoke-D3D
     Show-Status
   }
   'Probe' {

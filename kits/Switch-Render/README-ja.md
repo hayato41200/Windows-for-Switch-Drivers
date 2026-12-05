@@ -100,3 +100,88 @@ D3DKMTRender で送った処理を、switchrender が switchgpu に渡して GM2
 4. `Kmt.cmd` を実行します。目標は `W5B GPU RESULT PASS` です（`gpu_ready` と `render_on_gpu` が PASS）。
 
 GPU は 5 秒何もなければ手放します。`Tdr.cmd` は今は実行しないでください。
+
+## 0.7.0（W6a: D3D11 のユーザーモードドライバーを入れて、呼ばれ方を見る）
+
+D3D11 アプリが GPU を使うには、ユーザーモードドライバー（UMD）が要ります。0.7.0 は最小の UMD `swrumd.dll` を System32 に入れます。中身はまだ空で、D3D11 の仕組みから呼ばれた関数を `C:\Users\Public\swrumd.log` に書き、デバイス作成はわざと失敗させます（E_NOTIMPL）。デスクトップ（dwm.exe）からは使われないようにしてあります。
+
+試し方:
+
+1. render キットの `Install.cmd` を実行します（TDR の待ち時間はもう延ばしてあるので、再起動なしで入ります）。
+2. `D3D.cmd` を実行します。`d3dprobe.exe` が DXGI のアダプター一覧を出し、switchrender のアダプターで D3D11CreateDevice を試します。
+
+目標は `W6A UMD RESULT: swrumd.dll was loaded ...` です。D3D11CreateDevice が失敗するのは予定どおりです。ログは PC に送られます（swrumd.log も一緒）。
+
+## 0.7.1（W6b: デバイス作成まで呼ばれるか）
+
+0.7.0 では、D3D11 の仕組みがデバイスを作る前に UMD を閉じました。0.7.1 の swrumd.dll（0.2.0）は、対応する版の一覧に WDDM 1.3 用の版を加えました。`D3D.cmd` は一覧を 5 通り変えて 1 回ずつ試します。
+
+試し方: `Install.cmd` を実行してから `D3D.cmd` を実行します。目標は `W6B DEVICE RESULT PASS` です（D3D11CreateDevice はまだ失敗で正常です）。
+
+## 0.7.2（W6b: UMD の外の失敗を探す）
+
+0.7.1 では、版の一覧を 5 通り変えても同じところで閉じられました。0.7.2 の swrumd.dll（0.3.0）は、D3D11 の仕組みが UMD の外でカーネルに出す呼び出し（D3DKMT）と、その結果を swrumd.log に書きます。試し方は同じです（`Install.cmd` → `D3D.cmd`）。
+
+## 0.7.3（W6b: 能力の答え方を変えて試す）
+
+0.7.2 では、D3D11 の仕組みは UMD の外に何も問い合わせず、UMD の答えだけで打ち切っていました。0.7.3 の swrumd.dll（0.4.0）は、Microsoft の描画専用サンプル（ROS）の答え方など 5 通りの答え方を持ち、`D3D.cmd` が順に試します。試し方は同じです（`Install.cmd` → `D3D.cmd`）。
+
+## 0.7.4（W6c: D3D11 デバイスを作る）
+
+0.7.3 で、シェーダーの能力（doubles と compute）を答えるとデバイス作成まで進むとわかりました。0.7.4 の swrumd.dll（0.5.0）は CreateDevice を成功させます。デバイスの関数はまだ「呼ばれたことを記録するだけ」で、描画はしません。`D3D.cmd` はデバイスを作ったあと、テクスチャ作成・クリア・Flush を試します。
+
+試し方は同じです（`Install.cmd` → `D3D.cmd`）。目標は `W6C DEVICE RESULT PASS` です。d3dprobe が途中で落ちても、どこまで呼ばれたかは swrumd.log に残ります。
+
+## 0.7.5（W6c: フォーマット対応の答えを直す）
+
+0.7.4 では、デバイスはできて既定の状態まで設定されましたが、そのあとフォーマット対応の問い合わせの途中で Windows がデバイスを壊しました（全部のビットを「対応」と答えていたため）。0.7.5 の swrumd.dll（0.6.0）は、フォーマットの種類ごとに妥当な答えを返し、問い合わせを全部 swrumd.log に書きます。試し方は同じです（`Install.cmd` → `D3D.cmd`）。
+
+## 0.7.6（W6c: マルチサンプルなしにする）
+
+0.7.5 では、R32G32B32A32_FLOAT の 4x マルチサンプルに「対応」と答えた直後に、Windows がデバイスを壊しました。0.7.6 の swrumd.dll（0.7.0）はマルチサンプルに対応しないと答えます。試し方は同じです（`Install.cmd` → `D3D.cmd`）。
+
+## 0.7.7（W6c: 試験アプリだけに使わせる）
+
+0.7.6 でデバイスが作れるようになった結果、Explorer・ログオン画面・検索・ターミナルなど Windows のアプリまでこのアダプターで「描画」し始めました（中身はまだ空なので、画面が出ないなどのおそれがあります）。0.7.7 の swrumd.dll（0.8.0）は d3dprobe.exe だけに使わせ、ほかのアプリは今までどおり別のアダプターを使います（`C:\Users\Public\swrumd-allow.txt` に exe 名を書いたアプリは例外）。
+
+古い swrumd.dll がアプリの中に残っているので、順番が大事です:
+
+1. Windows を再起動します（安全装置で switchrender は止まった状態で起動し、古い swrumd.dll もなくなります）。
+2. `Install.cmd` を実行します。
+3. `D3D.cmd` を実行します。目標は `W6C DEVICE RESULT PASS` です。
+
+## 0.8.0（W6d: DXVK につないで GPU で塗る）
+
+swrumd.dll（0.9.0）が、受け取った D3D11 の命令を DXVK（D3D11 を Vulkan に変える）と NVK（GM20B の Vulkan ドライバー）に渡すようになりました。DXVK と NVK は `C:\Windows\System32\swrdxvk` に入ります（Windows の d3d11.dll / dxgi.dll とぶつからないよう、DXVK の DLL は `swr_d3d11.dll` / `swr_dxgi.dll` という名前です）。
+
+d3dprobe.exe（0.5.0）は 64x64 のテクスチャを (1, 0.5, 0.25, 1) で塗り、CPU で読める別のテクスチャにコピーして Map で読み戻し、全部のピクセルが `FF 80 40 FF` か確かめます。
+
+1. Windows を再起動します。
+2. `Install.cmd` を実行します。
+3. `D3D.cmd` を実行します。目標は `W6D READBACK RESULT PASS` です。
+
+DXVK のログ（`C:\Users\Public\d3dprobe_d3d11.log` など）も結果ファイルと一緒に送られます。
+
+## 0.8.1（W6d: DXVK のデバイス作成の呼び方を直す）
+
+0.8.0 では DXVK の読み込みと GM20B の発見までは進みましたが、デバイスを作るところで d3dprobe.exe が落ちました（DXVK の `D3D11CoreCreateDevice` は Windows のものと引数の数が違うため）。0.8.1 の swrumd.dll（0.9.1）は DXVK の `D3D11CreateDevice` を使います。手順は 0.8.0 と同じです（再起動 → `Install.cmd` → `D3D.cmd`）。
+
+## 0.8.2（W6d: DXVK のデバイス作成の失敗を調べる）
+
+0.8.1 では DXVK が GM20B を見つけて Vulkan のデバイスを作ろうとしましたが、20 秒ほど止まったあと失敗しました。0.8.2 では次の 2 つで原因を絞ります。
+
+- `D3D.cmd` は先に `d3dprobe.exe -dxvk` を実行します。D3D の仕組みも swrumd.dll も通さず、同じ DXVK と NVK を直接呼んで、同じ塗りつぶしと読み戻しをします（結果は `W6D DIRECT RESULT`）。
+- NVK の記録（`C:\Users\Public\swgpu-trace-direct.txt` と `swgpu-trace-umd.txt`）を取り、結果ファイルと一緒に送ります。
+
+手順は同じです（再起動 → `Install.cmd` → `D3D.cmd`）。
+
+## 0.8.3（W6d: GPU が起きていない問題）
+
+0.8.2 の結果から、DXVK と NVK を直接呼んでも同じ 20 秒で失敗すること、そして 21 時ごろから switchrender も GPU に接続できていないこと（`GpuCtxTries = 100`、それまでは 0）が分かりました。GPU そのものが起きていません。switchgpu の起動時安全装置（GPU の起動中に止まったまま再起動すると、次から自動起動を切る）が働いた可能性が高いです。
+
+1. gpu キットの `F3On.cmd` を実行します（GPU の自動起動を入れ直し、安全装置を戻します）。
+2. Windows を再起動します。
+3. このキットの `Install.cmd` を実行します。
+4. `D3D.cmd` を実行します。最初に switchgpu の状態（`switchgpu: AutoResident ...`）が出ます。
+
+NVK の記録が 0.8.2 では取れていなかったのも直しました（NVK は C ランタイムの getenv で読むため）。

@@ -9,17 +9,25 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = switchrender.cat
-DriverVer   = 12/05/2026,0.6.2.0
+DriverVer   = 12/05/2026,0.8.3.0
 PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 12
+SwRender_UmdCopy = 11
+SwRender_DxvkCopy = 11,swrdxvk
 
 [SourceDisksNames]
 1 = %DiskName%
 
 [SourceDisksFiles]
 switchrender.sys = 1
+swrumd.dll = 1
+swr_d3d11.dll = 1
+swr_dxgi.dll = 1
+vulkan-1.dll = 1
+vulkan_nouveau.dll = 1
+nouveau_icd.json = 1
 
 [Manufacturer]
 %Mfg% = Std, NTarm64
@@ -29,17 +37,28 @@ switchrender.sys = 1
 
 [SwRender_Inst.NT]
 FeatureScore = F9
-CopyFiles = SwRender_Copy
+CopyFiles = SwRender_Copy, SwRender_UmdCopy, SwRender_DxvkCopy
 AddReg = SwRender_SoftwareReg
 
 ; dxgkrnl stops a render adapter right after DRIVERCAPS when the driver key has
-; no UserModeDriverName (W3 probe, 0.1.2/0.1.3). swrumd.dll does not exist yet.
+; no UserModeDriverName (W3 probe, 0.1.2/0.1.3). swrumd.dll (W6, ARM64) goes to System32.
 [SwRender_SoftwareReg]
 HKR,,UserModeDriverName,%REG_MULTI_SZ%,swrumd.dll,swrumd.dll,swrumd.dll,swrumd.dll
 HKR,,UserModeDriverNameWow,%REG_MULTI_SZ%,swrumd.dll,swrumd.dll,swrumd.dll,swrumd.dll
 
 [SwRender_Copy]
 switchrender.sys
+
+[SwRender_UmdCopy]
+swrumd.dll
+
+; W6d: DXVK + NVK, loaded by swrumd.dll from System32\swrdxvk
+[SwRender_DxvkCopy]
+swr_d3d11.dll
+swr_dxgi.dll
+vulkan-1.dll
+vulkan_nouveau.dll
+nouveau_icd.json
 
 [SwRender_Inst.NT.Services]
 AddService = switchrender, 0x00000002, SwRender_Service
