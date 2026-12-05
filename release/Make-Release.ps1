@@ -3,6 +3,7 @@
   Build every driver and the control center, then make the files for one
   GitHub release:
     out\<Version>\SwitchDrivers-<Version>.zip      kits\Switch-* with the built .sys/.cat/.inf
+    out\<Version>\SwitchGpu-Vulkan-<Version>.zip   Vulkan/Direct3D/OpenGL files for the GPU kit (when built)
     out\<Version>\SwitchCenter-<app>-arm64.zip     the control center (self-contained, win-arm64)
     out\<Version>\SwitchPatcher-<app>-x64.zip     the PC tool that patches a Switch SD (self-contained, win-x64)
     out\<Version>\manifest.json                    versions, hardware IDs, minimum UEFI, SHA-256
@@ -164,6 +165,20 @@ $manifestSd = [ordered]@{
 Copy-Item (Join-Path $Root 'tools\cert\SwitchWOA-Test.cer') $DriverStage
 $driversZip = Join-Path $Out "SwitchDrivers-$Version.zip"
 Compress-Archive -Path (Join-Path $DriverStage '*') -DestinationPath $driversZip -CompressionLevel Optimal
+# GPU apps (2026.12.5): the Vulkan, Direct3D (DXVK) and OpenGL files for the GPU kit
+# (mesa\buildenv\package.ps1 -> build\Vulkan-arm64, build\Vulkan-x64) go into their own
+# zip so the drivers zip that the control center downloads stays small. Unpack it into
+# the Switch-Gpu kit folder (it holds vulkan\ and vulkan-x64\).
+$vkArm = Join-Path $Root 'build\Vulkan-arm64'
+if (Test-Path (Join-Path $vkArm 'vulkan_nouveau.dll')) {
+  $vkStage = Join-Path $Stage 'gpu-vulkan'
+  New-Item -ItemType Directory -Force $vkStage | Out-Null
+  Copy-Item $vkArm (Join-Path $vkStage 'vulkan') -Recurse
+  $vkX64 = Join-Path $Root 'build\Vulkan-x64'
+  if (Test-Path (Join-Path $vkX64 'vulkan_nouveau.dll')) { Copy-Item $vkX64 (Join-Path $vkStage 'vulkan-x64') -Recurse }
+  Compress-Archive -Path (Join-Path $vkStage '*') -DestinationPath (Join-Path $Out "SwitchGpu-Vulkan-$Version.zip") -CompressionLevel Optimal
+}
+
 
 # ------------------------------------------------------- control center
 $csproj = Join-Path $Root 'app\SwitchCenter\src\SwitchCenter.csproj'
