@@ -20,6 +20,9 @@ $kit = Join-Path $Root "build\SwitchRender-$ver-testkit$suffix"
 if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
 New-Item -ItemType Directory -Force $kit | Out-Null
 Copy-Item (Join-Path $Root 'kits\Switch-Render\*') $kit -Recurse
+# kmttest.exe is built by kmttest\build-kmttest.sh (llvm-mingw) into build\kmttest; not in git.
+$kmt = Join-Path $Root 'build\kmttest\kmttest.exe'
+if (Test-Path $kmt) { Copy-Item $kmt $kit -Force } else { Write-Warning 'build\kmttest\kmttest.exe missing: run drivers\SwitchRender\kmttest\build-kmttest.sh' }
 foreach ($ext in 'sys', 'inf') { Copy-Item (Join-Path $Build "switchrender.$ext") $kit }
 if ($NoSign) {
     $inf2cat = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x86\Inf2Cat.exe'

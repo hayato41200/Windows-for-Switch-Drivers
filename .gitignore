@@ -4,3 +4,4 @@ build/
 out/
 *.user
 .vs/
+kits/Switch-Render/kmttest.exe

@@ -1,0 +1,1498 @@
+/*
+ * switchrender.sys - Nintendo Switch GPU (GM20B), WDDM render-only adapter.
+ *
+ * W3 of the GPU WDDM plan. A separate root-enumerated device
+ * (Root\SwitchWoaRender) so the working switchgpu driver stays untouched.
+ *
+ * Stage W3a (0.1.x): render-only WDDM 1.3 adapter, one aperture segment.
+ * Stage W4 (0.2.x, this file): WDDM 2.0 with GpuMmu. dxgkrnl manages GPU
+ * virtual addresses and asks the driver to write GM20B page tables:
+ *   - segment 1: a physically contiguous block of RAM used as a memory segment
+ *     for page tables (page tables in system memory may be at most 4 KB and the
+ *     GM20B small-page table for one 128 MiB PDE is 256 KB);
+ *   - allocations live in system memory (DXGK_SEGMENT_SET_SYSTEMMEMORY);
+ *   - 2 levels: root (page directory, 13 index bits, 8-byte dual PDE) and leaf
+ *     (15 index bits, 4 KB pages), 40-bit GPU VA;
+ *   - page tables are written by the CPU (DXGK_PAGETABLEUPDATE_CPU_VIRTUAL).
+ * There is still no hardware access: nothing is executed, every submission is
+ * completed from a DPC, and the PTE addresses are physical (the GPU really sees
+ * SMMU IOVAs; solved in a later stage together with switchgpu).
+ *
+ * Debug values go to HKLM\SYSTEM\CurrentControlSet\Services\switchrender\Parameters
+ * (written only at PASSIVE_LEVEL).
+ */
+
+#define DXGKDDI_INTERFACE_VERSION 0x5023    /* DXGKDDI_INTERFACE_VERSION_WDDM2_0 */
+
+#include <ntddk.h>
+#include <dispmprt.h>
+#include <ntstrsafe.h>
+
+#define SWR_VERSION        0x00000304u      /* 0.3.4 */
+#define SWR_TAG            'RwsS'
+#define SWR_APERTURE_BASE  0x100000000ull   /* GPU logical base of the aperture segment */
+#define SWR_APERTURE_SIZE  (512ull * 1024 * 1024)
+#define SWR_DMA_SIZE       (64u * 1024)
+#define SWR_PAGING_SIZE    (64u * 1024)
+#define SWR_LIST_SIZE      256u
+#define SWR_PTSEG_SIZE     (32u * 1024 * 1024)  /* page-table memory segment */
+#define SWR_PTSEG_MIN      (1u * 1024 * 1024)
+#define SWR_VA_BITS        40u
+#define SWR_LEAF_BITS      15u                  /* 128 MiB per PDE / 4 KB pages */
+#define SWR_ROOT_BITS      13u                  /* 40 - 27 */
+#define SWR_SEG_PT         1u                   /* segment id of the page-table segment */
+#define SWR_SEG_APERTURE   2u                   /* SegMode bit0 only */
+/* PtMode 0 (default, 0.3.0): dxgkrnl's page tables live in system memory as
+ * 3 levels of 512 x 8-byte entries (4 KB each, 39-bit VA). They are the driver's
+ * own book-keeping; the real GM20B tables (dual PDE, 256 KB leaf) are written
+ * from them later. PtMode 1: 0.2.x layout in a contiguous memory segment
+ * (0.2.2 crashed during install with it; no dump). */
+#define SWR_SYS_BITS       9u
+#define SWR_SYS_LEVELS     3u
+#define SWR_SYS_VA_BITS    (12u + SWR_SYS_BITS * SWR_SYS_LEVELS)
+static ULONG gPtMode;
+static volatile LONG gUpdHwm;                /* highest leaf VA >> 12 seen (low 32 bits) */
+static volatile LONG gUpdNoVa;
+
+/* Private data shared with a future user-mode driver. */
+#define SWR_ALLOC_MAGIC    0x52574153u      /* 'SAWR' */
+typedef struct _SWR_ALLOC_DATA {
+    ULONG Magic;
+    ULONG Width;
+    ULONG Height;
+    ULONG Pitch;
+    ULONG Format;                           /* D3DDDIFORMAT */
+    ULONG Reserved;
+    ULONGLONG Size;
+} SWR_ALLOC_DATA;
+
+typedef struct _SWR_UMD_INFO {
+    ULONG Version;
+    ULONG KmdVersion;
+    ULONG Reserved[6];
+} SWR_UMD_INFO;
+
+typedef struct _SWR_ALLOCATION {
+    SWR_ALLOC_DATA Data;
+} SWR_ALLOCATION, *PSWR_ALLOCATION;
+
+typedef struct _SWR_DEVICE {
+    HANDLE RuntimeHandle;
+} SWR_DEVICE, *PSWR_DEVICE;
+
+typedef struct _SWR_CONTEXT {
+    HANDLE RuntimeHandle;
+    UINT NodeOrdinal;
+    BOOLEAN System;
+} SWR_CONTEXT, *PSWR_CONTEXT;
+
+typedef struct _SWR_ADAPTER {
+    PDEVICE_OBJECT Pdo;
+    DXGKRNL_INTERFACE Dxgk;
+    BOOLEAN Started;
+    KDPC CompleteDpc;
+    KSPIN_LOCK Lock;
+    volatile LONG SubmittedFence;           /* last fence handed to SubmitCommand */
+    volatile LONG CompletedFence;           /* last fence reported as completed */
+    volatile LONG PreemptFence;             /* pending preemption request, 0 = none */
+    volatile LONG PreemptReport;            /* preemption fence being reported */
+    volatile LONG NotifyFence;              /* value used by the sync callback */
+    volatile LONG NotifyKind;               /* 0 = completed, 1 = preempted */
+    PVOID PtSegVa;                          /* page-table segment (contiguous RAM) */
+    PHYSICAL_ADDRESS PtSegPa;
+    SIZE_T PtSegSize;
+    MEMORY_CACHING_TYPE PtSegCache;
+} SWR_ADAPTER, *PSWR_ADAPTER;
+
+typedef struct _SWR_PROCESS {
+    HANDLE DxgkProcess;
+} SWR_PROCESS, *PSWR_PROCESS;
+
+/* ------------------------------------------------------------ debug counters */
+
+enum {
+    C_Add, C_Start, C_Stop, C_Remove, C_Qai, C_CreateDevice, C_DestroyDevice,
+    C_CreateContext, C_DestroyContext, C_CreateAlloc, C_DestroyAlloc, C_StdAlloc,
+    C_OpenAlloc, C_CloseAlloc, C_Paging, C_Submit, C_Complete, C_Preempt, C_Render,
+    C_Present, C_Patch, C_Escape, C_Reset, C_Restart, C_Power, C_SyncFail,
+    C_CreateProcess, C_DestroyProcess, C_SetRoot, C_RootSize, C_SubmitVirt, C_UpdatePt,
+    C_PteWritten, C_FlushTlb, C_Count
+};
+static const PCWSTR gCountName[C_Count] = {
+    L"CntAdd", L"CntStart", L"CntStop", L"CntRemove", L"CntQai", L"CntCreateDevice", L"CntDestroyDevice",
+    L"CntCreateContext", L"CntDestroyContext", L"CntCreateAlloc", L"CntDestroyAlloc", L"CntStdAlloc",
+    L"CntOpenAlloc", L"CntCloseAlloc", L"CntPaging", L"CntSubmit", L"CntComplete", L"CntPreempt", L"CntRender",
+    L"CntPresent", L"CntPatch", L"CntEscape", L"CntReset", L"CntRestart", L"CntPower", L"CntSyncFail",
+    L"CntCreateProcess", L"CntDestroyProcess", L"CntSetRoot", L"CntRootSize", L"CntSubmitVirt", L"CntUpdatePt",
+    L"CntPteWritten", L"CntFlushTlb"
+};
+static volatile LONG gLevelMask;            /* bit n = PAGETABLELEVELDESC level n asked */
+static volatile LONG gUpdLevelMask;         /* bit n = UPDATE_PAGE_TABLE for level n */
+static volatile LONG gUpdModeMask;          /* bit n = update mode n seen */
+static volatile LONG gCount[C_Count];
+static volatile LONG gQaiMask;              /* bit n = QAI type n seen (n < 32) */
+static volatile LONG gQaiUnsupported;       /* bit n = QAI type n answered NOT_SUPPORTED */
+static volatile LONG gPagingMask;           /* bit n = paging operation n seen */
+static volatile LONG gStdAllocMask;         /* bit n = standard allocation type n seen */
+static volatile LONG gLastSyncStatus;
+static volatile LONG gStartStatus = -1;
+
+static UCHAR gQi[12 * 20];
+static ULONG gQiN;
+static PSWR_ADAPTER gAdapter;               /* single adapter */
+static WCHAR gParamPathBuf[260];
+static UNICODE_STRING gParamPath;
+
+static __forceinline VOID Count(int i) { InterlockedIncrement(&gCount[i]); }
+
+static VOID RegPutDword(PCWSTR Name, ULONG Value)
+{
+    if (gParamPath.Length == 0 || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, gParamPath.Buffer, Name, REG_DWORD, &Value, sizeof(Value));
+}
+
+static ULONG RegGetDword(PCWSTR Name, ULONG Default)
+{
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    UNICODE_STRING name;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    ULONG len = 0, value = Default;
+
+    if (gParamPath.Length == 0 || KeGetCurrentIrql() != PASSIVE_LEVEL) return Default;
+    InitializeObjectAttributes(&oa, &gParamPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa))) return Default;
+    RtlInitUnicodeString(&name, Name);
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, info, sizeof(buf), &len)) &&
+        info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+        value = *(ULONG UNALIGNED *)info->Data;
+    }
+    ZwClose(key);
+    return value;
+}
+
+/* Call sequence: one byte per DDI call (ids in the kit's Render.ps1, QAI = 0x80 | type). */
+#define SWR_SEQ_MAX 4096
+static UCHAR gSeq[SWR_SEQ_MAX];
+static volatile LONG gSeqN;
+static volatile LONG gSeqWritten;
+
+static VOID SeqFlush(VOID)
+{
+    LONG n = gSeqN;
+    if (n > SWR_SEQ_MAX) n = SWR_SEQ_MAX;
+    if (gParamPath.Length == 0 || KeGetCurrentIrql() != PASSIVE_LEVEL || n == gSeqWritten) return;
+    (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, gParamPath.Buffer, L"Seq", REG_BINARY, gSeq, (ULONG)n);
+    RegPutDword(L"SeqCount", (ULONG)gSeqN);
+    gSeqWritten = n;
+    /* 0.3.2: no file survived the 0.3.1 blue screen, so also force the hive to disk. */
+    {
+        OBJECT_ATTRIBUTES ka;
+        HANDLE hk;
+        InitializeObjectAttributes(&ka, &gParamPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        if (NT_SUCCESS(ZwOpenKey(&hk, KEY_WRITE, &ka))) { (VOID)ZwFlushKey(hk); ZwClose(hk); }
+    }
+    /* 0.3.1: the registry is flushed lazily and lost on a blue screen, so the same
+     * bytes also go to a file written through to disk on every call. */
+    {
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK io;
+        HANDLE h;
+        RtlInitUnicodeString(&name, L"\\DosDevices\\C:\\switchrender-seq.bin");
+        InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        if (NT_SUCCESS(ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                    FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH | FILE_NON_DIRECTORY_FILE,
+                                    NULL, 0))) {
+            ULONG hdr[2];
+            hdr[0] = SWR_VERSION;
+            hdr[1] = (ULONG)n;
+            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &io, hdr, sizeof(hdr), NULL, NULL);
+            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &io, gSeq, (ULONG)n, NULL, NULL);
+            ZwClose(h);
+        }
+    }
+}
+
+static VOID SwrTrace(UCHAR Id)
+{
+    LONG i = InterlockedIncrement(&gSeqN) - 1;
+    if (i < SWR_SEQ_MAX) gSeq[i] = Id;
+    SeqFlush();
+}
+
+/* Writes all counters. PASSIVE_LEVEL only (checked in RegPutDword). */
+static VOID Flush(VOID)
+{
+    int i;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    RegPutDword(L"Version", SWR_VERSION);
+    RegPutDword(L"StartStatus", (ULONG)gStartStatus);
+    RegPutDword(L"QaiMask", (ULONG)gQaiMask);
+    RegPutDword(L"QaiUnsupported", (ULONG)gQaiUnsupported);
+    RegPutDword(L"PagingMask", (ULONG)gPagingMask);
+    RegPutDword(L"StdAllocMask", (ULONG)gStdAllocMask);
+    RegPutDword(L"LastSyncStatus", (ULONG)gLastSyncStatus);
+    RegPutDword(L"LevelMask", (ULONG)gLevelMask);
+    RegPutDword(L"UpdLevelMask", (ULONG)gUpdLevelMask);
+    RegPutDword(L"UpdModeMask", (ULONG)gUpdModeMask);
+    RegPutDword(L"UpdLeafTopPage", (ULONG)gUpdHwm);
+    RegPutDword(L"UpdNoVa", (ULONG)gUpdNoVa);
+    for (i = 0; i < C_Count; i++) RegPutDword(gCountName[i], (ULONG)gCount[i]);
+    SeqFlush();
+}
+
+static __forceinline VOID SetBit(volatile LONG *Mask, ULONG Bit)
+{
+    if (Bit < 32) InterlockedOr(Mask, (LONG)(1u << Bit));
+}
+
+/* ------------------------------------------------------------ fence completion */
+
+/* Runs synchronized with the (virtual) interrupt: reports one fence event. */
+static BOOLEAN SwrNotifySync(PVOID Context)
+{
+    PSWR_ADAPTER a = (PSWR_ADAPTER)Context;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA n;
+
+    RtlZeroMemory(&n, sizeof(n));
+    if (a->NotifyKind == 1) {
+        n.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+        n.DmaPreempted.PreemptionFenceId = (UINT)a->PreemptReport;
+        n.DmaPreempted.LastCompletedFenceId = (UINT)a->NotifyFence;
+        n.DmaPreempted.NodeOrdinal = 0;
+        n.DmaPreempted.EngineOrdinal = 0;
+    } else {
+        n.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        n.DmaCompleted.SubmissionFenceId = (UINT)a->NotifyFence;
+        n.DmaCompleted.NodeOrdinal = 0;
+        n.DmaCompleted.EngineOrdinal = 0;
+    }
+    a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
+    a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    return TRUE;
+}
+
+static VOID SwrReport(PSWR_ADAPTER a, LONG Kind, LONG Fence)
+{
+    BOOLEAN ret = FALSE;
+    NTSTATUS st;
+    KIRQL old;
+
+    /* NotifyFence/NotifyKind are shared with SwrNotifySync; serialize reporters. */
+    KeAcquireSpinLock(&a->Lock, &old);
+    a->NotifyKind = Kind;
+    a->NotifyFence = Fence;
+    st = a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SwrNotifySync, a, 0, &ret);
+    if (!NT_SUCCESS(st)) {
+        /* No interrupt resource on a root device: report directly. */
+        Count(C_SyncFail);
+        InterlockedExchange(&gLastSyncStatus, (LONG)st);
+        (VOID)SwrNotifySync(a);
+    }
+    KeReleaseSpinLock(&a->Lock, old);
+}
+
+static VOID SwrCompleteDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
+{
+    PSWR_ADAPTER a = (PSWR_ADAPTER)Context;
+    LONG sub, pre;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(A1);
+    UNREFERENCED_PARAMETER(A2);
+
+    /* Nothing is executed yet: everything submitted is done. */
+    sub = a->SubmittedFence;
+    if (sub != a->CompletedFence) {
+        InterlockedExchange(&a->CompletedFence, sub);
+        Count(C_Complete);
+        SwrReport(a, 0, sub);
+    }
+    pre = InterlockedExchange(&a->PreemptFence, 0);
+    if (pre != 0) {
+        a->PreemptReport = pre;
+        SwrReport(a, 1, a->CompletedFence);
+    }
+}
+
+/* ------------------------------------------------------------ PnP / adapter */
+
+static DXGKDDI_ADD_DEVICE SwrAddDevice;
+static NTSTATUS SwrAddDevice(PDEVICE_OBJECT Pdo, PVOID *MiniportDeviceContext)
+{ SwrTrace(1);
+    PSWR_ADAPTER a;
+
+    Count(C_Add);
+    if (Pdo == NULL || MiniportDeviceContext == NULL) return STATUS_INVALID_PARAMETER;
+    a = (PSWR_ADAPTER)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), SWR_TAG);
+    if (a == NULL) return STATUS_NO_MEMORY;
+    a->Pdo = Pdo;
+    KeInitializeSpinLock(&a->Lock);
+    KeInitializeDpc(&a->CompleteDpc, SwrCompleteDpc, a);
+    *MiniportDeviceContext = a;
+    gAdapter = a;
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_START_DEVICE SwrStartDevice;
+static NTSTATUS SwrStartDevice(PVOID MiniportDeviceContext, PDXGK_START_INFO DxgkStartInfo,
+                               PDXGKRNL_INTERFACE DxgkInterface, PULONG NumberOfVideoPresentSources,
+                               PULONG NumberOfChildren)
+{ SwrTrace(2);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)MiniportDeviceContext;
+
+    UNREFERENCED_PARAMETER(DxgkStartInfo);
+    Count(C_Start);
+    RtlCopyMemory(&a->Dxgk, DxgkInterface, sizeof(a->Dxgk));
+    a->SubmittedFence = 0;
+    a->CompletedFence = 0;
+    a->PreemptFence = 0;
+    gPtMode = RegGetDword(L"PtMode", 0);
+    RegPutDword(L"PtModeUsed", gPtMode);
+    /* Page-table memory segment (PtMode 1 only): physically contiguous, kept until RemoveDevice. */
+    if (gPtMode == 1 && a->PtSegVa == NULL) {
+        /* 0.2.0 failed with MmCached + 36-bit limit even at 8 MB, while switchgpu gets
+         * several MB with MmNonCached below 4 GB. Try both, record which worked. */
+        static const MEMORY_CACHING_TYPE cache[2] = { MmNonCached, MmCached };
+        PHYSICAL_ADDRESS lo, hi, bound;
+        SIZE_T sz;
+        ULONG tries = 0, c, h;
+        lo.QuadPart = 0;
+        bound.QuadPart = 0;
+        for (sz = SWR_PTSEG_SIZE; sz >= SWR_PTSEG_MIN && a->PtSegVa == NULL; sz /= 2) {
+            for (h = 0; h < 2 && a->PtSegVa == NULL; h++) {
+                hi.QuadPart = h == 0 ? 0xFFFFFFFFll : 0xFFFFFFFFFll;
+                for (c = 0; c < 2 && a->PtSegVa == NULL; c++) {
+                    tries++;
+                    a->PtSegVa = MmAllocateContiguousMemorySpecifyCache(sz, lo, hi, bound, cache[c]);
+                    if (a->PtSegVa) { a->PtSegSize = sz; a->PtSegCache = cache[c]; RegPutDword(L"PtSegHiMode", h); }
+                }
+            }
+        }
+        RegPutDword(L"PtSegTries", tries);
+        if (a->PtSegVa == NULL) { gStartStatus = (LONG)STATUS_NO_MEMORY; Flush(); return STATUS_NO_MEMORY; }
+        RegPutDword(L"PtSegCache", (ULONG)a->PtSegCache);
+        RtlZeroMemory(a->PtSegVa, a->PtSegSize);
+        a->PtSegPa = MmGetPhysicalAddress(a->PtSegVa);
+    }
+    RegPutDword(L"PtSegSize", (ULONG)a->PtSegSize);
+    RegPutDword(L"PtSegPaLo", a->PtSegPa.LowPart);
+    RegPutDword(L"PtSegPaHi", (ULONG)a->PtSegPa.HighPart);
+    /* Render-only: no video present sources and no children. */
+    *NumberOfVideoPresentSources = 0;
+    *NumberOfChildren = 0;
+    a->Started = TRUE;
+    gStartStatus = 0;
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_STOP_DEVICE SwrStopDevice;
+static NTSTATUS SwrStopDevice(PVOID MiniportDeviceContext)
+{ SwrTrace(3);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)MiniportDeviceContext;
+    Count(C_Stop);
+    a->Started = FALSE;
+    KeRemoveQueueDpc(&a->CompleteDpc);
+    KeFlushQueuedDpcs();
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_REMOVE_DEVICE SwrRemoveDevice;
+static NTSTATUS SwrRemoveDevice(PVOID MiniportDeviceContext)
+{ SwrTrace(4);
+    Count(C_Remove);
+    Flush();
+    if (gAdapter == MiniportDeviceContext) gAdapter = NULL;
+    if (MiniportDeviceContext) {
+        PSWR_ADAPTER a = (PSWR_ADAPTER)MiniportDeviceContext;
+        if (a->PtSegVa) MmFreeContiguousMemorySpecifyCache(a->PtSegVa, a->PtSegSize, a->PtSegCache);
+        ExFreePoolWithTag(MiniportDeviceContext, SWR_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_DISPATCH_IO_REQUEST SwrDispatchIoRequest;
+static NTSTATUS SwrDispatchIoRequest(PVOID MiniportDeviceContext, ULONG VidPnSourceId, PVIDEO_REQUEST_PACKET VideoRequestPacket)
+{ SwrTrace(5);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(VidPnSourceId);
+    UNREFERENCED_PARAMETER(VideoRequestPacket);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static DXGKDDI_INTERRUPT_ROUTINE SwrInterruptRoutine;
+static BOOLEAN SwrInterruptRoutine(PVOID MiniportDeviceContext, ULONG MessageNumber)
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(MessageNumber);
+    return FALSE;
+}
+
+static DXGKDDI_DPC_ROUTINE SwrDpcRoutine;
+static VOID SwrDpcRoutine(PVOID MiniportDeviceContext)
+{
+    PSWR_ADAPTER a = (PSWR_ADAPTER)MiniportDeviceContext;
+    a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+}
+
+static DXGKDDI_QUERY_CHILD_RELATIONS SwrQueryChildRelations;
+static NTSTATUS SwrQueryChildRelations(PVOID MiniportDeviceContext, PDXGK_CHILD_DESCRIPTOR ChildRelations, ULONG ChildRelationsSize)
+{ SwrTrace(8);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    if (ChildRelations && ChildRelationsSize) RtlZeroMemory(ChildRelations, ChildRelationsSize);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_QUERY_CHILD_STATUS SwrQueryChildStatus;
+static NTSTATUS SwrQueryChildStatus(PVOID MiniportDeviceContext, PDXGK_CHILD_STATUS ChildStatus, BOOLEAN NonDestructiveOnly)
+{ SwrTrace(9);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(ChildStatus);
+    UNREFERENCED_PARAMETER(NonDestructiveOnly);
+    return STATUS_INVALID_PARAMETER;
+}
+
+static DXGKDDI_QUERY_DEVICE_DESCRIPTOR SwrQueryDeviceDescriptor;
+static NTSTATUS SwrQueryDeviceDescriptor(PVOID MiniportDeviceContext, ULONG ChildUid, PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
+{ SwrTrace(10);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(ChildUid);
+    UNREFERENCED_PARAMETER(DeviceDescriptor);
+    return STATUS_MONITOR_NO_DESCRIPTOR;
+}
+
+static DXGKDDI_SET_POWER_STATE SwrSetPowerState;
+static NTSTATUS SwrSetPowerState(PVOID MiniportDeviceContext, ULONG DeviceUid, DEVICE_POWER_STATE DevicePowerState, POWER_ACTION ActionType)
+{ SwrTrace(11);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(DeviceUid);
+    UNREFERENCED_PARAMETER(DevicePowerState);
+    UNREFERENCED_PARAMETER(ActionType);
+    Count(C_Power);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_NOTIFY_ACPI_EVENT SwrNotifyAcpiEvent;
+static NTSTATUS SwrNotifyAcpiEvent(PVOID MiniportDeviceContext, DXGK_EVENT_TYPE EventType, ULONG Event, PVOID Argument, PULONG AcpiFlags)
+{ SwrTrace(12);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(EventType);
+    UNREFERENCED_PARAMETER(Event);
+    UNREFERENCED_PARAMETER(Argument);
+    UNREFERENCED_PARAMETER(AcpiFlags);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_RESET_DEVICE SwrResetDevice;
+static VOID SwrResetDevice(PVOID MiniportDeviceContext)
+{ SwrTrace(13);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+}
+
+static DXGKDDI_UNLOAD SwrUnload;
+static VOID SwrUnload(VOID)
+{ SwrTrace(14);
+}
+
+static DXGKDDI_QUERY_INTERFACE SwrQueryInterface;
+static NTSTATUS SwrQueryInterface(PVOID MiniportDeviceContext, PQUERY_INTERFACE QueryInterface)
+{ SwrTrace(15);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    /* Record which interfaces dxgkrnl asks for: GUID (16) + Size (2) + Version (2), up to 12. */
+    if (QueryInterface && QueryInterface->InterfaceType && gQiN < 12) {
+        UCHAR *e = &gQi[gQiN * 20];
+        RtlCopyMemory(e, QueryInterface->InterfaceType, 16);
+        RtlCopyMemory(e + 16, &QueryInterface->Size, 2);
+        RtlCopyMemory(e + 18, &QueryInterface->Version, 2);
+        gQiN++;
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL && gParamPath.Length)
+            (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, gParamPath.Buffer, L"QiList", REG_BINARY, gQi, gQiN * 20);
+    }
+    return STATUS_NOT_SUPPORTED;
+}
+
+static DXGKDDI_CONTROL_ETW_LOGGING SwrControlEtwLogging;
+static VOID SwrControlEtwLogging(BOOLEAN Enable, ULONG Flags, UCHAR Level)
+{ SwrTrace(16);
+    UNREFERENCED_PARAMETER(Enable);
+    UNREFERENCED_PARAMETER(Flags);
+    UNREFERENCED_PARAMETER(Level);
+}
+
+/* ------------------------------------------------------------ adapter info */
+
+/*
+ * CapsMode (Parameters, DWORD) switches parts of DRIVERCAPS so the kit can find
+ * which one dxgkrnl rejects (0.1.0 stopped with problem 43 right after DRIVERCAPS):
+ *   bit0  MultiEngineAware = 0
+ *   bit1  PreemptionCaps = NONE
+ *   bit2  SupportNonVGA = FALSE
+ *   bit3  HighestAcceptableAddress = 4 GB - 1 (dxgkrnl: "can't see all of available
+ *         physical memory", RAM on the Switch ends at 0x17FFFFFFF)
+ *   bit4  MaxAllocationListSlotId = 0xFFFF, no aperture commit limit
+ * 0.2.0 always reports WDDM 2.0 with VirtualAddressingSupported + GpuMmuSupported.
+ *
+ * SegMode (Parameters, DWORD):
+ *   bit0  also report an aperture segment (id 2) and let allocations use it
+ *   bit1  allocations may also use the page-table segment
+ *   bit2  page-table segment without PopulatedFromSystemMemory
+ */
+static NTSTATUS SwrDriverCaps(DXGK_DRIVERCAPS *c, UINT Size)
+{
+    ULONG mode = RegGetDword(L"CapsMode", 0);
+
+    RegPutDword(L"CapsSize", Size);
+    RegPutDword(L"CapsSizeBuilt", (ULONG)sizeof(DXGK_DRIVERCAPS));
+    RegPutDword(L"CapsModeUsed", mode);
+    if (Size < FIELD_OFFSET(DXGK_DRIVERCAPS, WDDMVersion) + sizeof(c->WDDMVersion)) return STATUS_BUFFER_TOO_SMALL;
+    /* The structure grows with the interface version; clear what dxgkrnl passed. */
+    RtlZeroMemory(c, Size);
+    c->HighestAcceptableAddress.QuadPart = (mode & 8) ? 0xFFFFFFFFll : 0xFFFFFFFFFll;   /* 36-bit: must cover all RAM */
+    c->MaxAllocationListSlotId = (mode & 16) ? 0xFFFF : SWR_LIST_SIZE;
+    c->ApertureSegmentCommitLimit = (mode & 16) ? 0 : (SIZE_T)SWR_APERTURE_SIZE;
+    c->PresentationCaps.NoScreenToScreenBlt = 1;
+    c->PresentationCaps.NoOverlapScreenBlt = 1;
+    c->SchedulingCaps.MultiEngineAware = (mode & 1) ? 0 : 1;
+    c->MemoryManagementCaps.Value = 0;
+    c->MemoryManagementCaps.PagingNode = 0;
+    c->MemoryManagementCaps.VirtualAddressingSupported = 1;
+    c->MemoryManagementCaps.GpuMmuSupported = 1;
+    c->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+    c->WDDMVersion = DXGKDDI_WDDMv2;
+    /* dxgkrnl (ETW 0.2.1): "Driver reports WDDM version 2.0 or higher but does not
+     * support FlipOnVSyncMmIo cap" -> ADAPTER_RENDER fails, even without displays. */
+    c->FlipCaps.FlipOnVSyncMmIo = 1;
+    if (Size >= FIELD_OFFSET(DXGK_DRIVERCAPS, SupportSmoothRotation)) {
+        if (!(mode & 2)) {
+            c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+            c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        }
+        c->SupportNonVGA = (mode & 4) ? FALSE : TRUE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID SwrFillSegment(PHYSICAL_ADDRESS *Base, PHYSICAL_ADDRESS *Cpu, SIZE_T *Size, SIZE_T *Commit, DXGK_SEGMENTFLAGS *Flags)
+{
+    Base->QuadPart = (LONGLONG)SWR_APERTURE_BASE;
+    Cpu->QuadPart = 0;
+    *Size = (SIZE_T)SWR_APERTURE_SIZE;
+    *Commit = (SIZE_T)SWR_APERTURE_SIZE;
+    Flags->Value = 0;
+    Flags->Aperture = 1;
+    Flags->CacheCoherent = 1;
+}
+
+static DXGKDDI_QUERYADAPTERINFO SwrQueryAdapterInfo;
+static NTSTATUS SwrQueryAdapterInfo(HANDLE hAdapter, const DXGKARG_QUERYADAPTERINFO *q)
+{
+    NTSTATUS st = STATUS_NOT_SUPPORTED;
+
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_Qai);
+    SwrTrace((UCHAR)(0x80u | ((ULONG)q->Type & 0x7Fu)));
+    SetBit(&gQaiMask, (ULONG)q->Type);
+
+    switch (q->Type) {
+    case DXGKQAITYPE_UMDRIVERPRIVATE:
+        if (q->OutputDataSize < sizeof(SWR_UMD_INFO)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        {
+            SWR_UMD_INFO *u = (SWR_UMD_INFO *)q->pOutputData;
+            RtlZeroMemory(u, sizeof(*u));
+            u->Version = 1;
+            u->KmdVersion = SWR_VERSION;
+        }
+        st = STATUS_SUCCESS;
+        break;
+
+    case DXGKQAITYPE_DRIVERCAPS:
+        st = SwrDriverCaps((DXGK_DRIVERCAPS *)q->pOutputData, q->OutputDataSize);
+        break;
+
+    case DXGKQAITYPE_QUERYSEGMENT:
+        if (q->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        {
+            DXGK_QUERYSEGMENTOUT *o = (DXGK_QUERYSEGMENTOUT *)q->pOutputData;
+            if (o->pSegmentDescriptor != NULL) {
+                DXGK_SEGMENTDESCRIPTOR *d = o->pSegmentDescriptor;
+                RtlZeroMemory(d, sizeof(*d));
+                SwrFillSegment(&d->BaseAddress, &d->CpuTranslatedAddress, &d->Size, &d->CommitLimit, &d->Flags);
+            }
+            o->NbSegment = 1;
+            o->PagingBufferSegmentId = 0;
+            o->PagingBufferSize = SWR_PAGING_SIZE;
+            o->PagingBufferPrivateDataSize = 0;
+        }
+        st = STATUS_SUCCESS;
+        break;
+
+    case DXGKQAITYPE_QUERYSEGMENT3:
+        if (q->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT3)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        {
+            DXGK_QUERYSEGMENTOUT3 *o = (DXGK_QUERYSEGMENTOUT3 *)q->pOutputData;
+            if (o->pSegmentDescriptor != NULL) {
+                DXGK_SEGMENTDESCRIPTOR3 *d = o->pSegmentDescriptor;
+                RtlZeroMemory(d, sizeof(*d));
+                SwrFillSegment(&d->BaseAddress, &d->CpuTranslatedAddress, &d->Size, &d->CommitLimit, &d->Flags);
+            }
+            o->NbSegment = 1;
+            o->PagingBufferSegmentId = 0;
+            o->PagingBufferSize = SWR_PAGING_SIZE;
+            o->PagingBufferPrivateDataSize = 0;
+        }
+        st = STATUS_SUCCESS;
+        break;
+
+    case DXGKQAITYPE_QUERYSEGMENT4:
+        if (q->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT4)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        {
+            DXGK_QUERYSEGMENTOUT4 *o = (DXGK_QUERYSEGMENTOUT4 *)q->pOutputData;
+            ULONG sm = RegGetDword(L"SegMode", 0);
+            /* 0.3.2 blue-screened inside dxgkrnl right after answering 0 segments
+             * (PtMode 0), and 0.2.2 with only the RAM page-table segment. 0.3.3
+             * reports the aperture segment by default (as 0.1.5, which worked). */
+            UINT n = gPtMode == 1 ? ((sm & 1) ? 2 : 1) : ((sm & 8) ? 0 : 1);
+            SIZE_T stride = o->SegmentDescriptorStride ? o->SegmentDescriptorStride : sizeof(DXGK_SEGMENTDESCRIPTOR4);
+            RegPutDword(L"SegModeUsed", sm);
+            RegPutDword(L"SegStride", (ULONG)o->SegmentDescriptorStride);
+            if (o->pSegmentDescriptor != NULL && gPtMode != 1 && n == 1) {
+                /* PtMode 0 + SegMode bit0: only the aperture segment (id 1). */
+                DXGK_SEGMENTDESCRIPTOR4 *d = (DXGK_SEGMENTDESCRIPTOR4 *)o->pSegmentDescriptor;
+                RtlZeroMemory(d, stride);
+                SwrFillSegment(&d->BaseAddress, &d->CpuTranslatedAddress, &d->Size, &d->CommitLimit, &d->Flags);
+            } else if (o->pSegmentDescriptor != NULL && gPtMode == 1) {
+                DXGK_SEGMENTDESCRIPTOR4 *d = (DXGK_SEGMENTDESCRIPTOR4 *)o->pSegmentDescriptor;
+                PSWR_ADAPTER a = gAdapter;
+                if (a == NULL || a->PtSegVa == NULL) { st = STATUS_DEVICE_NOT_READY; break; }
+                RtlZeroMemory(d, stride);
+                d->Flags.Value = 0;
+                d->Flags.CpuVisible = 1;
+                d->Flags.CacheCoherent = a->PtSegCache == MmCached ? 1 : 0;
+                d->Flags.PopulatedFromSystemMemory = (sm & 4) ? 0 : 1;
+                d->BaseAddress = a->PtSegPa;
+                d->CpuTranslatedAddress = a->PtSegPa;
+                d->Size = a->PtSegSize;
+                d->CommitLimit = a->PtSegSize;
+                if (n > 1) {
+                    d = (DXGK_SEGMENTDESCRIPTOR4 *)(o->pSegmentDescriptor + stride);
+                    RtlZeroMemory(d, stride);
+                    SwrFillSegment(&d->BaseAddress, &d->CpuTranslatedAddress, &d->Size, &d->CommitLimit, &d->Flags);
+                }
+            }
+            o->NbSegment = n;
+            o->PagingBufferSegmentId = 0;
+            o->PagingBufferSize = SWR_PAGING_SIZE;
+            o->PagingBufferPrivateDataSize = 0;
+            if (o->SegmentDescriptorStride == 0) o->SegmentDescriptorStride = sizeof(DXGK_SEGMENTDESCRIPTOR4);
+        }
+        if (st == STATUS_NOT_SUPPORTED) st = STATUS_SUCCESS;
+        break;
+
+    case DXGKQAITYPE_GPUMMUCAPS:
+        if (q->OutputDataSize < sizeof(DXGK_GPUMMUCAPS)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        {
+            DXGK_GPUMMUCAPS *m = (DXGK_GPUMMUCAPS *)q->pOutputData;
+            RtlZeroMemory(m, q->OutputDataSize);
+            m->ReadOnlyMemorySupported = 1;       /* GM20B PTE read-only bit */
+            m->CacheCoherentMemorySupported = 1;
+            m->ExplicitPageTableInvalidation = 0;
+            m->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
+            if (gPtMode == 1) {
+                m->VirtualAddressBitCount = SWR_VA_BITS;
+                m->LeafPageTableSizeFor64KPagesInBytes = (1u << (27 - 16)) * 8u;   /* 2048 x 8 = 16 KB */
+                m->PageTableLevelCount = 2;
+            } else {
+                m->VirtualAddressBitCount = SWR_SYS_VA_BITS;                     /* 39 */
+                m->LeafPageTableSizeFor64KPagesInBytes = PAGE_SIZE;              /* must be a CPU page multiple */
+                m->PageTableLevelCount = SWR_SYS_LEVELS;
+            }
+        }
+        st = STATUS_SUCCESS;
+        break;
+
+    case DXGKQAITYPE_PAGETABLELEVELDESC:
+        if (q->OutputDataSize < sizeof(DXGK_PAGE_TABLE_LEVEL_DESC) || q->pInputData == NULL ||
+            q->InputDataSize < sizeof(DXGK_QUERYPAGETABLELEVELDESCIN)) { st = STATUS_INVALID_PARAMETER; break; }
+        {
+            UINT lvl = ((DXGK_QUERYPAGETABLELEVELDESCIN *)q->pInputData)->LevelIndex;
+            DXGK_PAGE_TABLE_LEVEL_DESC *l = (DXGK_PAGE_TABLE_LEVEL_DESC *)q->pOutputData;
+            SetBit(&gLevelMask, lvl);
+            if (lvl >= (gPtMode == 1 ? 2u : SWR_SYS_LEVELS)) { st = STATUS_INVALID_PARAMETER; break; }
+            RtlZeroMemory(l, sizeof(*l));
+            if (gPtMode == 1) {
+                /* Level 0 = leaf (the DualPte docs call the directory "level one"). */
+                l->PageTableIndexBitCount = lvl == 0 ? SWR_LEAF_BITS : SWR_ROOT_BITS;
+                l->PageTableSegmentId = SWR_SEG_PT;
+                l->PagingProcessPageTableSegmentId = SWR_SEG_PT;
+            } else {
+                l->PageTableIndexBitCount = SWR_SYS_BITS;   /* segment 0 = system memory, at most 4 KB */
+                l->PageTableSegmentId = 0;
+                l->PagingProcessPageTableSegmentId = 0;
+            }
+            l->PageTableSizeInBytes = (1u << l->PageTableIndexBitCount) * 8u;
+            l->PageTableAlignmentInBytes = 0;
+        }
+        st = STATUS_SUCCESS;
+        break;
+
+    case DXGKQAITYPE_PHYSICALADAPTERCAPS:
+        if (q->OutputDataSize < FIELD_OFFSET(DXGK_PHYSICALADAPTERCAPS, Flags) + sizeof(DXGK_PHYSICALADAPTERFLAGS)) {
+            st = STATUS_BUFFER_TOO_SMALL; break;
+        }
+        {
+            DXGK_PHYSICALADAPTERCAPS *c = (DXGK_PHYSICALADAPTERCAPS *)q->pOutputData;
+            /* 0.3.4: keep whatever dxgkrnl put in DxgkPhysicalAdapterHandle
+             * (0.2.2-0.3.3 overwrote it with the miniport context and dxgkrnl
+             * blue-screened a little later). */
+            HANDLE keep = c->DxgkPhysicalAdapterHandle;
+            RegPutDword(L"PhysHandleIn", (ULONG)(ULONG_PTR)keep);
+            RtlZeroMemory(c, q->OutputDataSize);
+            c->NumExecutionNodes = 1;
+            c->PagingNodeIndex = 0;
+            c->DxgkPhysicalAdapterHandle = keep;
+            c->Flags.GpuMmuSupported = 1;
+        }
+        st = STATUS_SUCCESS;
+        break;
+
+    case 47:    /* DXGKQAITYPE_64BITONLYCAPS: asked even of WDDM 1.3 drivers; NOT_SUPPORTED is
+                 * logged by dxgkrnl as an invalid status. Answer "no capabilities". */
+        if (q->pOutputData && q->OutputDataSize) RtlZeroMemory(q->pOutputData, q->OutputDataSize);
+        st = STATUS_SUCCESS;
+        break;
+
+    default:
+        break;
+    }
+    if (st == STATUS_NOT_SUPPORTED) SetBit(&gQaiUnsupported, (ULONG)q->Type);
+    RegPutDword(L"QaiLastType", (ULONG)q->Type);
+    RegPutDword(L"QaiLastStatus", (ULONG)st);
+    Flush();
+    SwrTrace(62);       /* QAI returned (tells a crash inside the QAI from one after it) */
+    return st;
+}
+
+static DXGKDDI_GETNODEMETADATA SwrGetNodeMetadata;
+static NTSTATUS SwrGetNodeMetadata(HANDLE hAdapter, UINT NodeOrdinalAndAdapterIndex, DXGKARG_GETNODEMETADATA *m)
+{ SwrTrace(18);
+    UNREFERENCED_PARAMETER(hAdapter);
+    if ((NodeOrdinalAndAdapterIndex & 0xFFFF) != 0) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(m, sizeof(*m));
+    m->EngineType = DXGK_ENGINE_TYPE_3D;
+    (VOID)RtlStringCchCopyW(m->FriendlyName, DXGK_MAX_METADATA_NAME_LENGTH, L"GM20B 3D");
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ devices / contexts */
+
+static DXGKDDI_CREATEDEVICE SwrCreateDevice;
+static NTSTATUS SwrCreateDevice(HANDLE hAdapter, DXGKARG_CREATEDEVICE *c)
+{ SwrTrace(19);
+    PSWR_DEVICE d;
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_CreateDevice);
+    d = (PSWR_DEVICE)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), SWR_TAG);
+    if (d == NULL) return STATUS_NO_MEMORY;
+    d->RuntimeHandle = c->hDevice;
+    RegPutDword(L"DevFlags", c->Flags.Value);
+    c->hDevice = d;
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_DESTROYDEVICE SwrDestroyDevice;
+static NTSTATUS SwrDestroyDevice(HANDLE hDevice)
+{ SwrTrace(20);
+    Count(C_DestroyDevice);
+    if (hDevice) ExFreePoolWithTag(hDevice, SWR_TAG);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_CREATECONTEXT SwrCreateContext;
+static NTSTATUS SwrCreateContext(HANDLE hDevice, DXGKARG_CREATECONTEXT *c)
+{ SwrTrace(21);
+    PSWR_CONTEXT x;
+    UNREFERENCED_PARAMETER(hDevice);
+    Count(C_CreateContext);
+    if (c->NodeOrdinal != 0) return STATUS_INVALID_PARAMETER;
+    x = (PSWR_CONTEXT)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*x), SWR_TAG);
+    if (x == NULL) return STATUS_NO_MEMORY;
+    x->RuntimeHandle = c->hContext;
+    x->NodeOrdinal = c->NodeOrdinal;
+    x->System = (BOOLEAN)c->Flags.SystemContext;
+    /* Field by field: DXGK_CONTEXTINFO is embedded and its size depends on the version. */
+    /*
+     * CtxMode (Parameters) for the W3 probe: 0.1.2 was stopped right after the
+     * system CreateContext. bit0 system context without lists, bit1 16-byte DMA
+     * private data, bit2 DMA buffers in the aperture segment.
+     */
+    {
+        ULONG cm = RegGetDword(L"CtxMode", 0);
+        BOOLEAN sys = (BOOLEAN)c->Flags.SystemContext;
+        RegPutDword(L"CtxFlags", c->Flags.Value);
+        RegPutDword(L"CtxNode", c->NodeOrdinal);
+        RegPutDword(L"CtxModeUsed", cm);
+        c->ContextInfo.DmaBufferSize = SWR_DMA_SIZE;
+        c->ContextInfo.DmaBufferSegmentSet = (cm & 4) ? 1 : 0;
+        c->ContextInfo.DmaBufferPrivateDataSize = (cm & 2) ? 16 : 0;
+        c->ContextInfo.AllocationListSize = ((cm & 1) && sys) ? 0 : SWR_LIST_SIZE;
+        c->ContextInfo.PatchLocationListSize = ((cm & 1) && sys) ? 0 : SWR_LIST_SIZE;
+    }
+    c->hContext = x;
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_DESTROYCONTEXT SwrDestroyContext;
+static NTSTATUS SwrDestroyContext(HANDLE hContext)
+{ SwrTrace(22);
+    Count(C_DestroyContext);
+    if (hContext) ExFreePoolWithTag(hContext, SWR_TAG);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ allocations */
+
+static DXGKDDI_CREATEALLOCATION SwrCreateAllocation;
+static NTSTATUS SwrCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOCATION *c)
+{ SwrTrace(23);
+    UINT i;
+
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_CreateAlloc);
+    for (i = 0; i < c->NumAllocations; i++) {
+        DXGK_ALLOCATIONINFO *ai = &c->pAllocationInfo[i];
+        PSWR_ALLOCATION al;
+        ULONGLONG size = PAGE_SIZE;
+
+        al = (PSWR_ALLOCATION)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*al), SWR_TAG);
+        if (al == NULL) {
+            while (i-- > 0) { ExFreePoolWithTag(c->pAllocationInfo[i].hAllocation, SWR_TAG); c->pAllocationInfo[i].hAllocation = NULL; }
+            return STATUS_NO_MEMORY;
+        }
+        if (ai->pPrivateDriverData && ai->PrivateDriverDataSize >= sizeof(SWR_ALLOC_DATA) &&
+            ((SWR_ALLOC_DATA *)ai->pPrivateDriverData)->Magic == SWR_ALLOC_MAGIC) {
+            al->Data = *(SWR_ALLOC_DATA *)ai->pPrivateDriverData;
+            if (al->Data.Size) size = al->Data.Size;
+        } else {
+            RtlZeroMemory(&al->Data, sizeof(al->Data));
+            al->Data.Magic = SWR_ALLOC_MAGIC;
+        }
+        size = (size + PAGE_SIZE - 1) & ~((ULONGLONG)PAGE_SIZE - 1);
+        if (size > (1ull << 32)) { ExFreePoolWithTag(al, SWR_TAG); size = 0; }
+        if (size == 0) {
+            while (i-- > 0) { ExFreePoolWithTag(c->pAllocationInfo[i].hAllocation, SWR_TAG); c->pAllocationInfo[i].hAllocation = NULL; }
+            return STATUS_INVALID_PARAMETER;
+        }
+        al->Data.Size = size;
+
+        ai->Alignment = 0;
+        ai->Size = (SIZE_T)size;
+        ai->PitchAlignedSize = 0;
+        ai->HintedBank.Value = 0;
+        ai->PreferredSegment.Value = 0;
+        {
+            ULONG sm = RegGetDword(L"SegMode", 0);
+            UINT set = DXGK_SEGMENT_SET_SYSTEMMEMORY;
+            if (gPtMode == 1) {
+                if (sm & 1) set |= 1u << (SWR_SEG_APERTURE - 1);
+                if (sm & 2) set |= 1u << (SWR_SEG_PT - 1);
+            } else if (!(sm & 8)) {
+                set |= 1u;                              /* aperture is segment 1 */
+            }
+            ai->SupportedReadSegmentSet = set;
+            ai->SupportedWriteSegmentSet = set;
+        }
+        ai->EvictionSegmentSet = 0;
+        ai->PhysicalAdapterIndex = 0;
+        ai->FlagsWddm2.Value = 0;
+        ai->FlagsWddm2.CpuVisible = 1;
+        ai->pAllocationUsageHint = NULL;
+        ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+        ai->hAllocation = al;
+    }
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_DESTROYALLOCATION SwrDestroyAllocation;
+static NTSTATUS SwrDestroyAllocation(HANDLE hAdapter, const DXGKARG_DESTROYALLOCATION *d)
+{ SwrTrace(24);
+    UINT i;
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_DestroyAlloc);
+    for (i = 0; i < d->NumAllocations; i++) {
+        if (d->pAllocationList[i]) ExFreePoolWithTag(d->pAllocationList[i], SWR_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_DESCRIBEALLOCATION SwrDescribeAllocation;
+static NTSTATUS SwrDescribeAllocation(HANDLE hAdapter, DXGKARG_DESCRIBEALLOCATION *d)
+{ SwrTrace(25);
+    PSWR_ALLOCATION al = (PSWR_ALLOCATION)d->hAllocation;
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (al == NULL) return STATUS_INVALID_PARAMETER;
+    d->Width = al->Data.Width;
+    d->Height = al->Data.Height;
+    d->Format = (D3DDDIFORMAT)al->Data.Format;
+    d->MultisampleMethod.NumSamples = 0;
+    d->MultisampleMethod.NumQualityLevels = 0;
+    d->RefreshRate.Numerator = 0;
+    d->RefreshRate.Denominator = 0;
+    d->PrivateDriverFormatAttribute = 0;
+    return STATUS_SUCCESS;
+}
+
+static VOID SwrStdSurface(SWR_ALLOC_DATA *o, UINT Width, UINT Height, D3DDDIFORMAT Format)
+{
+    RtlZeroMemory(o, sizeof(*o));
+    o->Magic = SWR_ALLOC_MAGIC;
+    o->Width = Width;
+    o->Height = Height;
+    o->Pitch = Width * 4;
+    o->Format = (ULONG)Format;
+    o->Size = (ULONGLONG)o->Pitch * Height;
+    if (o->Size == 0) o->Size = PAGE_SIZE;
+}
+
+static DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA SwrGetStandardAllocationDriverData;
+static NTSTATUS SwrGetStandardAllocationDriverData(HANDLE hAdapter, DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *s)
+{ SwrTrace(26);
+    SWR_ALLOC_DATA d;
+
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_StdAlloc);
+    SetBit(&gStdAllocMask, (ULONG)s->StandardAllocationType);
+    switch (s->StandardAllocationType) {
+    case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE:
+        SwrStdSurface(&d, s->pCreateSharedPrimarySurfaceData->Width, s->pCreateSharedPrimarySurfaceData->Height,
+                      s->pCreateSharedPrimarySurfaceData->Format);
+        break;
+    case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
+        SwrStdSurface(&d, s->pCreateShadowSurfaceData->Width, s->pCreateShadowSurfaceData->Height,
+                      s->pCreateShadowSurfaceData->Format);
+        s->pCreateShadowSurfaceData->Pitch = d.Pitch;
+        break;
+    case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE:
+        SwrStdSurface(&d, s->pCreateStagingSurfaceData->Width, s->pCreateStagingSurfaceData->Height, D3DDDIFMT_A8R8G8B8);
+        s->pCreateStagingSurfaceData->Pitch = d.Pitch;
+        break;
+    case D3DKMDT_STANDARDALLOCATION_GDISURFACE:
+        SwrStdSurface(&d, s->pCreateGdiSurfaceData->Width, s->pCreateGdiSurfaceData->Height,
+                      s->pCreateGdiSurfaceData->Format);
+        s->pCreateGdiSurfaceData->Pitch = d.Pitch;
+        break;
+    default:
+        Flush();
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (s->pAllocationPrivateDriverData) RtlCopyMemory(s->pAllocationPrivateDriverData, &d, sizeof(d));
+    s->AllocationPrivateDriverDataSize = sizeof(d);
+    s->ResourcePrivateDriverDataSize = 0;
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_OPENALLOCATIONINFO SwrOpenAllocation;
+static NTSTATUS SwrOpenAllocation(HANDLE hDevice, const DXGKARG_OPENALLOCATION *o)
+{ SwrTrace(27);
+    UINT i;
+    PSWR_DEVICE d = (PSWR_DEVICE)hDevice;
+    UNREFERENCED_PARAMETER(d);
+    Count(C_OpenAlloc);
+    for (i = 0; i < o->NumAllocations; i++) {
+        /* The device-specific handle is the adapter allocation itself. */
+        PVOID al = NULL;
+        if (gAdapter != NULL) {
+            DXGKARGCB_GETHANDLEDATA g;
+            RtlZeroMemory(&g, sizeof(g));
+            g.hObject = o->pOpenAllocation[i].hAllocation;
+            g.Type = DXGK_HANDLE_ALLOCATION;
+            al = gAdapter->Dxgk.DxgkCbGetHandleData(&g);
+        }
+        o->pOpenAllocation[i].hDeviceSpecificAllocation = al;
+    }
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_CLOSEALLOCATION SwrCloseAllocation;
+static NTSTATUS SwrCloseAllocation(HANDLE hDevice, const DXGKARG_CLOSEALLOCATION *c)
+{ SwrTrace(28);
+    UNREFERENCED_PARAMETER(hDevice);
+    UNREFERENCED_PARAMETER(c);
+    Count(C_CloseAlloc);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ scheduling */
+
+/*
+ * GM20B entries (same encoding as switchgpu H1, without the SMMU tag):
+ *   PTE: (addr >> 8) | 1 (valid), aperture 0 in the high word
+ *   PDE: small page table only, ((addr >> 8) << 32) | (5 << 32), big page table 0
+ * CPU_VIRTUAL mode: dxgkrnl maps the page table and the driver writes it now.
+ */
+static NTSTATUS SwrUpdatePageTable(const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u)
+{
+    ULONGLONG *pt;
+    UINT i;
+
+    Count(C_UpdatePt);
+    SetBit(&gUpdLevelMask, u->PageTableLevel);
+    SetBit(&gUpdModeMask, (ULONG)u->UpdateMode);
+    if (u->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || u->PageTableAddress.CpuVirtual == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (u->PageTableLevel >= (gPtMode == 1 ? 2u : SWR_SYS_LEVELS) || u->pPageTableEntries == NULL) return STATUS_INVALID_PARAMETER;
+    if (gPtMode != 1) {
+        /* System-memory book-keeping tables: plain "address | valid" entries.
+         * The GM20B tables are built from the leaf updates in a later stage. */
+        pt = (ULONGLONG *)u->PageTableAddress.CpuVirtual;
+        for (i = 0; i < u->NumPageTableEntries; i++) {
+            const DXGK_PTE *e = &u->pPageTableEntries[i];
+            pt[u->StartIndex + i] = e->Valid ? ((e->PageAddress << 12) | (e->ReadOnly ? 2ull : 0ull) | 1ull) : 0ull;
+        }
+        if (u->PageTableLevel == 0) {
+            if (u->FirstPteVirtualAddress == 0) InterlockedIncrement(&gUpdNoVa);
+            else {
+                LONG top = (LONG)((u->FirstPteVirtualAddress >> 12) + u->NumPageTableEntries);
+                if (top > gUpdHwm) InterlockedExchange(&gUpdHwm, top);
+            }
+        }
+        InterlockedExchangeAdd(&gCount[C_PteWritten], (LONG)u->NumPageTableEntries);
+        return STATUS_SUCCESS;
+    }
+    pt = (ULONGLONG *)u->PageTableAddress.CpuVirtual;
+    for (i = 0; i < u->NumPageTableEntries; i++) {
+        const DXGK_PTE *e = &u->pPageTableEntries[i];
+        ULONGLONG addr = e->PageAddress << 12;
+        ULONGLONG v = 0;
+        if (e->Valid) {
+            if (u->PageTableLevel == 0) {
+                v = (addr >> 8) | 1ull;
+                if (e->ReadOnly) v |= 4ull;
+            } else {
+                v = ((addr >> 8) << 32) | (5ull << 32);
+            }
+        }
+        pt[u->StartIndex + i] = v;
+    }
+    InterlockedExchangeAdd(&gCount[C_PteWritten], (LONG)u->NumPageTableEntries);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_BUILDPAGINGBUFFER SwrBuildPagingBuffer;
+static NTSTATUS SwrBuildPagingBuffer(HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *p)
+{ SwrTrace(29);
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_Paging);
+    SetBit(&gPagingMask, (ULONG)p->Operation);
+    switch (p->Operation) {
+    case DXGK_OPERATION_UPDATE_PAGE_TABLE:
+        return SwrUpdatePageTable(&p->UpdatePageTable);
+    case DXGK_OPERATION_FLUSH_TLB:
+        Count(C_FlushTlb);      /* no GPU yet */
+        return STATUS_SUCCESS;
+    default:
+        /* No GPU yet: nothing to transfer or fill. An empty paging buffer is fine. */
+        return STATUS_SUCCESS;
+    }
+}
+
+static DXGKDDI_PATCH SwrPatch;
+static NTSTATUS SwrPatch(HANDLE hAdapter, const DXGKARG_PATCH *p)
+{ SwrTrace(30);
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(p);
+    Count(C_Patch);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_SUBMITCOMMAND SwrSubmitCommand;
+static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s)
+{ SwrTrace(31);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
+    Count(C_Submit);
+    InterlockedExchange(&a->SubmittedFence, (LONG)s->SubmissionFenceId);
+    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_PREEMPTCOMMAND SwrPreemptCommand;
+static NTSTATUS SwrPreemptCommand(HANDLE hAdapter, const DXGKARG_PREEMPTCOMMAND *p)
+{ SwrTrace(32);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
+    Count(C_Preempt);
+    InterlockedExchange(&a->PreemptFence, (LONG)p->PreemptionFenceId);
+    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_QUERYCURRENTFENCE SwrQueryCurrentFence;
+static NTSTATUS SwrQueryCurrentFence(HANDLE hAdapter, DXGKARG_QUERYCURRENTFENCE *q)
+{ SwrTrace(33);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
+    q->CurrentFence = (UINT)a->CompletedFence;
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_RESETFROMTIMEOUT SwrResetFromTimeout;
+static NTSTATUS SwrResetFromTimeout(HANDLE hAdapter)
+{ SwrTrace(34);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
+    Count(C_Reset);
+    KeRemoveQueueDpc(&a->CompleteDpc);
+    InterlockedExchange(&a->PreemptFence, 0);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_RESTARTFROMTIMEOUT SwrRestartFromTimeout;
+static NTSTATUS SwrRestartFromTimeout(HANDLE hAdapter)
+{ SwrTrace(35);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
+    Count(C_Restart);
+    InterlockedExchange(&a->SubmittedFence, 0);
+    InterlockedExchange(&a->CompletedFence, 0);
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_COLLECTDBGINFO SwrCollectDbgInfo;
+static NTSTATUS SwrCollectDbgInfo(HANDLE hAdapter, const DXGKARG_COLLECTDBGINFO *c)
+{ SwrTrace(36);
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(c);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_RENDER SwrRender;
+static NTSTATUS SwrRender(HANDLE hContext, DXGKARG_RENDER *r)
+{ SwrTrace(37);
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(r);
+    Count(C_Render);
+    /* No user-mode driver yet: an empty DMA buffer. */
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_PRESENT SwrPresent;
+static NTSTATUS SwrPresent(HANDLE hContext, DXGKARG_PRESENT *p)
+{ SwrTrace(38);
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(p);
+    Count(C_Present);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_ESCAPE SwrEscape;
+static NTSTATUS SwrEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *e)
+{ SwrTrace(39);
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_Escape);
+    /* Escape 'SWRV' returns the driver version (test tools). */
+    if (e->pPrivateDriverData && e->PrivateDriverDataSize >= 2 * sizeof(ULONG) &&
+        ((ULONG *)e->pPrivateDriverData)[0] == 0x56525753u) {
+        ((ULONG *)e->pPrivateDriverData)[1] = SWR_VERSION;
+        Flush();
+        return STATUS_SUCCESS;
+    }
+    Flush();
+    return STATUS_INVALID_PARAMETER;
+}
+
+/* ------------------------------------------------------------ display stubs (no sources) */
+
+static DXGKDDI_SETPALETTE SwrSetPalette;
+static NTSTATUS SwrSetPalette(HANDLE hAdapter, const DXGKARG_SETPALETTE *p)
+{ SwrTrace(40); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_SETPOINTERPOSITION SwrSetPointerPosition;
+static NTSTATUS SwrSetPointerPosition(HANDLE hAdapter, const DXGKARG_SETPOINTERPOSITION *p)
+{ SwrTrace(41); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_SETPOINTERSHAPE SwrSetPointerShape;
+static NTSTATUS SwrSetPointerShape(HANDLE hAdapter, const DXGKARG_SETPOINTERSHAPE *p)
+{ SwrTrace(42); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_ISSUPPORTEDVIDPN SwrIsSupportedVidPn;
+static NTSTATUS SwrIsSupportedVidPn(HANDLE hAdapter, DXGKARG_ISSUPPORTEDVIDPN *p)
+{ SwrTrace(43); UNREFERENCED_PARAMETER(hAdapter); p->IsVidPnSupported = TRUE; return STATUS_SUCCESS; }
+
+static DXGKDDI_RECOMMENDFUNCTIONALVIDPN SwrRecommendFunctionalVidPn;
+static NTSTATUS SwrRecommendFunctionalVidPn(HANDLE hAdapter, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *p)
+{ SwrTrace(44); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN; }
+
+static DXGKDDI_ENUMVIDPNCOFUNCMODALITY SwrEnumVidPnCofuncModality;
+static NTSTATUS SwrEnumVidPnCofuncModality(HANDLE hAdapter, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *p)
+{ SwrTrace(45); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_SUCCESS; }
+
+static DXGKDDI_SETVIDPNSOURCEADDRESS SwrSetVidPnSourceAddress;
+static NTSTATUS SwrSetVidPnSourceAddress(HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p)
+{ SwrTrace(46); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_SETVIDPNSOURCEVISIBILITY SwrSetVidPnSourceVisibility;
+static NTSTATUS SwrSetVidPnSourceVisibility(HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEVISIBILITY *p)
+{ SwrTrace(47); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_SUCCESS; }
+
+static DXGKDDI_COMMITVIDPN SwrCommitVidPn;
+static NTSTATUS SwrCommitVidPn(HANDLE hAdapter, const DXGKARG_COMMITVIDPN *p)
+{ SwrTrace(48); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_SUCCESS; }
+
+static DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH SwrUpdateActiveVidPnPresentPath;
+static NTSTATUS SwrUpdateActiveVidPnPresentPath(HANDLE hAdapter, const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *p)
+{ SwrTrace(49); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_SUCCESS; }
+
+static DXGKDDI_RECOMMENDMONITORMODES SwrRecommendMonitorModes;
+static NTSTATUS SwrRecommendMonitorModes(HANDLE hAdapter, const DXGKARG_RECOMMENDMONITORMODES *p)
+{ SwrTrace(50); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_SUCCESS; }
+
+static DXGKDDI_RECOMMENDVIDPNTOPOLOGY SwrRecommendVidPnTopology;
+static NTSTATUS SwrRecommendVidPnTopology(HANDLE hAdapter, const DXGKARG_RECOMMENDVIDPNTOPOLOGY *p)
+{ SwrTrace(51); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY; }
+
+static DXGKDDI_GETSCANLINE SwrGetScanLine;
+static NTSTATUS SwrGetScanLine(HANDLE hAdapter, DXGKARG_GETSCANLINE *p)
+{ SwrTrace(52); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_CONTROLINTERRUPT SwrControlInterrupt;
+static NTSTATUS SwrControlInterrupt(HANDLE hAdapter, const DXGK_INTERRUPT_TYPE t, BOOLEAN Enable)
+{ SwrTrace(53); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(t); UNREFERENCED_PARAMETER(Enable); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_QUERYVIDPNHWCAPABILITY SwrQueryVidPnHWCapability;
+static NTSTATUS SwrQueryVidPnHWCapability(HANDLE hAdapter, DXGKARG_QUERYVIDPNHWCAPABILITY *p)
+{ SwrTrace(54); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP SwrStopAndRelease;
+static NTSTATUS SwrStopAndRelease(PVOID MiniportDeviceContext, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId, PDXGK_DISPLAY_INFORMATION DisplayInfo)
+{ SwrTrace(55);
+    UNREFERENCED_PARAMETER(TargetId);
+    UNREFERENCED_PARAMETER(DisplayInfo);
+    (VOID)SwrStopDevice(MiniportDeviceContext);
+    return STATUS_NOT_SUPPORTED;
+}
+
+/* ------------------------------------------------------------ WDDM 2.0 GpuMmu */
+
+static DXGKDDI_CREATEPROCESS SwrCreateProcess;
+static NTSTATUS SwrCreateProcess(HANDLE hAdapter, DXGKARG_CREATEPROCESS *c)
+{ SwrTrace(56);
+    PSWR_PROCESS pr;
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_CreateProcess);
+    pr = (PSWR_PROCESS)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pr), SWR_TAG);
+    if (pr == NULL) return STATUS_NO_MEMORY;
+    pr->DxgkProcess = c->hDxgkProcess;
+    c->hKmdProcess = pr;
+    Flush();
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_DESTROYPROCESS SwrDestroyProcess;
+static NTSTATUS SwrDestroyProcess(HANDLE hAdapter, HANDLE hKmdProcess)
+{ SwrTrace(57);
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_DestroyProcess);
+    if (hKmdProcess) ExFreePoolWithTag(hKmdProcess, SWR_TAG);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_SETROOTPAGETABLE SwrSetRootPageTable;
+static VOID SwrSetRootPageTable(HANDLE hAdapter, const DXGKARG_SETROOTPAGETABLE *r)
+{ SwrTrace(58);
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_SetRoot);
+    RegPutDword(L"RootNumEntries", r->NumEntries);
+    RegPutDword(L"RootAddrLo", (ULONG)r->Address.SegmentOffset);
+    RegPutDword(L"RootSegId", r->Address.SegmentId);
+}
+
+static DXGKDDI_GETROOTPAGETABLESIZE SwrGetRootPageTableSize;
+static SIZE_T SwrGetRootPageTableSize(HANDLE hAdapter, DXGKARG_GETROOTPAGETABLESIZE *g)
+{ SwrTrace(59);
+    UINT n;
+    UNREFERENCED_PARAMETER(hAdapter);
+    Count(C_RootSize);
+    n = g->NumberOfPte;
+    if (n == 0) n = 1;
+    if (n > (1u << SWR_ROOT_BITS)) n = 1u << SWR_ROOT_BITS;
+    n = (n + 511u) & ~511u;                     /* whole 4 KB pages of 8-byte PDEs */
+    if (n > (1u << SWR_ROOT_BITS)) n = 1u << SWR_ROOT_BITS;
+    g->NumberOfPte = n;
+    RegPutDword(L"RootLastPte", n);
+    return (SIZE_T)n * 8u;
+}
+
+static DXGKDDI_SUBMITCOMMANDVIRTUAL SwrSubmitCommandVirtual;
+static NTSTATUS SwrSubmitCommandVirtual(HANDLE hAdapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *s)
+{
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
+    Count(C_SubmitVirt);
+    InterlockedExchange(&a->SubmittedFence, (LONG)s->SubmissionFenceId);
+    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_CALIBRATEGPUCLOCK SwrCalibrateGpuClock;
+static NTSTATUS SwrCalibrateGpuClock(HANDLE hAdapter, UINT32 NodeOrdinal, UINT32 EngineOrdinal, DXGKARG_CALIBRATEGPUCLOCK *c)
+{
+    LARGE_INTEGER f, t;
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(NodeOrdinal);
+    UNREFERENCED_PARAMETER(EngineOrdinal);
+    SwrTrace(60);
+    /* No GPU timer yet: report the CPU performance counter as the GPU clock. */
+    t = KeQueryPerformanceCounter(&f);
+    c->GpuFrequency = (ULONGLONG)f.QuadPart;
+    c->GpuClockCounter = (ULONGLONG)t.QuadPart;
+    c->CpuClockCounter = (ULONGLONG)t.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_SETSTABLEPOWERSTATE SwrSetStablePowerState;
+static VOID SwrSetStablePowerState(HANDLE hAdapter, const DXGKARG_SETSTABLEPOWERSTATE *a)
+{ SwrTrace(61);
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(a);
+}
+
+/* Stubs for DDIs dxgkrnl may call (0.3.4: traced to find what is called after
+ * QUERYSEGMENT4, where 0.2.2-0.3.3 blue-screened). */
+static DXGKDDI_QUERYDEPENDENTENGINEGROUP SwrQueryDependentEngineGroup;
+static NTSTATUS SwrQueryDependentEngineGroup(HANDLE hAdapter, DXGKARG_QUERYDEPENDENTENGINEGROUP *a)
+{ SwrTrace(63); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(a); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_QUERYENGINESTATUS SwrQueryEngineStatus;
+static NTSTATUS SwrQueryEngineStatus(HANDLE hAdapter, DXGKARG_QUERYENGINESTATUS *a)
+{ SwrTrace(64); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(a); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_RESETENGINE SwrResetEngine;
+static NTSTATUS SwrResetEngine(HANDLE hAdapter, DXGKARG_RESETENGINE *a)
+{ SwrTrace(65); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(a); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_CANCELCOMMAND SwrCancelCommand;
+static NTSTATUS SwrCancelCommand(HANDLE hAdapter, const DXGKARG_CANCELCOMMAND *a)
+{ SwrTrace(66); UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(a); return STATUS_SUCCESS; }
+
+static DXGKDDI_NOTIFY_SURPRISE_REMOVAL SwrNotifySurpriseRemoval;
+static NTSTATUS SwrNotifySurpriseRemoval(PVOID MiniportDeviceContext, DXGK_SURPRISE_REMOVAL_TYPE t)
+{ SwrTrace(67); UNREFERENCED_PARAMETER(MiniportDeviceContext); UNREFERENCED_PARAMETER(t); return STATUS_SUCCESS; }
+
+/* ------------------------------------------------------------ entry */
+
+DRIVER_INITIALIZE DriverEntry;
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    DRIVER_INITIALIZATION_DATA init;
+    static const WCHAR suffix[] = L"\\Parameters";
+    NTSTATUS st;
+
+    if (RegistryPath && RegistryPath->Length + sizeof(suffix) <= sizeof(gParamPathBuf)) {
+        RtlCopyMemory(gParamPathBuf, RegistryPath->Buffer, RegistryPath->Length);
+        RtlCopyMemory((PUCHAR)gParamPathBuf + RegistryPath->Length, suffix, sizeof(suffix));
+        RtlInitUnicodeString(&gParamPath, gParamPathBuf);
+        (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, gParamPathBuf);
+    }
+
+    /*
+     * Boot guard (0.3.3): 0.3.2 blue-screened at every boot after a complete
+     * install and Windows could only be repaired offline. The kit writes
+     * LoadsLeft = 1 right before it installs or restarts the device; each load
+     * uses one, so after a crash the next boot does not load the driver.
+     */
+    {
+        ULONG left = RegGetDword(L"LoadsLeft", 0);
+        if (left == 0) {
+            RegPutDword(L"GuardBlocked", RegGetDword(L"GuardBlocked", 0) + 1);
+            SeqFlush();
+            return STATUS_UNSUCCESSFUL;
+        }
+        RegPutDword(L"LoadsLeft", left - 1);
+        {
+            OBJECT_ATTRIBUTES ka;
+            HANDLE hk;
+            InitializeObjectAttributes(&ka, &gParamPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+            if (NT_SUCCESS(ZwOpenKey(&hk, KEY_WRITE, &ka))) { (VOID)ZwFlushKey(hk); ZwClose(hk); }
+        }
+    }
+
+    RtlZeroMemory(&init, sizeof(init));
+    init.Version = DXGKDDI_INTERFACE_VERSION;
+    init.DxgkDdiAddDevice = SwrAddDevice;
+    init.DxgkDdiStartDevice = SwrStartDevice;
+    init.DxgkDdiStopDevice = SwrStopDevice;
+    init.DxgkDdiRemoveDevice = SwrRemoveDevice;
+    init.DxgkDdiDispatchIoRequest = SwrDispatchIoRequest;
+    init.DxgkDdiInterruptRoutine = SwrInterruptRoutine;
+    init.DxgkDdiDpcRoutine = SwrDpcRoutine;
+    init.DxgkDdiQueryChildRelations = SwrQueryChildRelations;
+    init.DxgkDdiQueryChildStatus = SwrQueryChildStatus;
+    init.DxgkDdiQueryDeviceDescriptor = SwrQueryDeviceDescriptor;
+    init.DxgkDdiSetPowerState = SwrSetPowerState;
+    init.DxgkDdiNotifyAcpiEvent = SwrNotifyAcpiEvent;
+    init.DxgkDdiResetDevice = SwrResetDevice;
+    init.DxgkDdiUnload = SwrUnload;
+    init.DxgkDdiQueryInterface = SwrQueryInterface;
+    init.DxgkDdiControlEtwLogging = SwrControlEtwLogging;
+    init.DxgkDdiQueryAdapterInfo = SwrQueryAdapterInfo;
+    init.DxgkDdiCreateDevice = SwrCreateDevice;
+    init.DxgkDdiCreateAllocation = SwrCreateAllocation;
+    init.DxgkDdiDestroyAllocation = SwrDestroyAllocation;
+    init.DxgkDdiDescribeAllocation = SwrDescribeAllocation;
+    init.DxgkDdiGetStandardAllocationDriverData = SwrGetStandardAllocationDriverData;
+    init.DxgkDdiPatch = SwrPatch;
+    init.DxgkDdiSubmitCommand = SwrSubmitCommand;
+    init.DxgkDdiPreemptCommand = SwrPreemptCommand;
+    init.DxgkDdiBuildPagingBuffer = SwrBuildPagingBuffer;
+    init.DxgkDdiSetPalette = SwrSetPalette;
+    init.DxgkDdiSetPointerPosition = SwrSetPointerPosition;
+    init.DxgkDdiSetPointerShape = SwrSetPointerShape;
+    init.DxgkDdiResetFromTimeout = SwrResetFromTimeout;
+    init.DxgkDdiRestartFromTimeout = SwrRestartFromTimeout;
+    init.DxgkDdiEscape = SwrEscape;
+    init.DxgkDdiCollectDbgInfo = SwrCollectDbgInfo;
+    init.DxgkDdiQueryCurrentFence = SwrQueryCurrentFence;
+    init.DxgkDdiIsSupportedVidPn = SwrIsSupportedVidPn;
+    init.DxgkDdiRecommendFunctionalVidPn = SwrRecommendFunctionalVidPn;
+    init.DxgkDdiEnumVidPnCofuncModality = SwrEnumVidPnCofuncModality;
+    init.DxgkDdiSetVidPnSourceAddress = SwrSetVidPnSourceAddress;
+    init.DxgkDdiSetVidPnSourceVisibility = SwrSetVidPnSourceVisibility;
+    init.DxgkDdiCommitVidPn = SwrCommitVidPn;
+    init.DxgkDdiUpdateActiveVidPnPresentPath = SwrUpdateActiveVidPnPresentPath;
+    init.DxgkDdiRecommendMonitorModes = SwrRecommendMonitorModes;
+    init.DxgkDdiRecommendVidPnTopology = SwrRecommendVidPnTopology;
+    init.DxgkDdiGetScanLine = SwrGetScanLine;
+    init.DxgkDdiControlInterrupt = SwrControlInterrupt;
+    init.DxgkDdiDestroyDevice = SwrDestroyDevice;
+    init.DxgkDdiOpenAllocation = SwrOpenAllocation;
+    init.DxgkDdiCloseAllocation = SwrCloseAllocation;
+    init.DxgkDdiRender = SwrRender;
+    init.DxgkDdiPresent = SwrPresent;
+    init.DxgkDdiCreateContext = SwrCreateContext;
+    init.DxgkDdiDestroyContext = SwrDestroyContext;
+    init.DxgkDdiQueryVidPnHWCapability = SwrQueryVidPnHWCapability;
+    init.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = SwrStopAndRelease;
+    init.DxgkDdiGetNodeMetadata = SwrGetNodeMetadata;
+    init.DxgkDdiCreateProcess = SwrCreateProcess;
+    init.DxgkDdiDestroyProcess = SwrDestroyProcess;
+    init.DxgkDdiSetRootPageTable = SwrSetRootPageTable;
+    init.DxgkDdiGetRootPageTableSize = SwrGetRootPageTableSize;
+    init.DxgkDdiSubmitCommandVirtual = SwrSubmitCommandVirtual;
+    init.DxgkDdiCalibrateGpuClock = SwrCalibrateGpuClock;
+    init.DxgkDdiSetStablePowerState = SwrSetStablePowerState;
+    init.DxgkDdiQueryDependentEngineGroup = SwrQueryDependentEngineGroup;
+    init.DxgkDdiQueryEngineStatus = SwrQueryEngineStatus;
+    init.DxgkDdiResetEngine = SwrResetEngine;
+    init.DxgkDdiCancelCommand = SwrCancelCommand;
+    init.DxgkDdiNotifySurpriseRemoval = SwrNotifySurpriseRemoval;
+
+    st = DxgkInitialize(DriverObject, RegistryPath, &init);
+    RegPutDword(L"InitStatus", (ULONG)st);
+    RegPutDword(L"Version", SWR_VERSION);
+    return st;
+}

@@ -12,6 +12,33 @@
  *   - no user-mode driver.
  * Later stages forward work to switchgpu (GM20B channels) instead.
  *
+ * 0.4.0 (W4, 2026-12-05): back to WDDM 1.3 after the WDDM 2.0 GpuMmu attempt
+ * (0.2.x-0.3.4, kept in attic/) blue-screened inside dxgkrnl right after
+ * QUERYSEGMENT4 with no dump on the Switch. GPU virtual addresses stay with
+ * switchgpu (per-process GM20B VA spaces, as NVK uses today). Kept from that
+ * work: the boot guard (LoadsLeft) and the call-order trace that is forced to
+ * disk (hive flush + C:\switchrender-seq.bin).
+ *
+ * 0.5.0 (W5a, 2026-12-05): the WDDM 1.3 submission path without the GPU.
+ * D3DKMTRender hands the driver a command buffer of SWR_CMD records; Render
+ * copies them into the DMA buffer and puts one SWR_DMA_PRIV per call in the
+ * DMA buffer private data, because SubmitCommand only gets the physical
+ * address of the DMA buffer. SWR_OP_STORE records a value that escape 'SWRS'
+ * returns after the fence completed; SWR_OP_HANG never completes, so dxgkrnl
+ * times out and runs the TDR path (ResetFromTimeout/RestartFromTimeout).
+ *
+ * 0.6.0 (W5b, 2026-12-05): submissions run on the GM20B. SubmitCommand only
+ * queues a job; a system thread hands each job to switchgpu through its H3
+ * interface (the one NVK uses), from a kernel handle (switchgpu 0.22.0+):
+ * one VM, one 64 KiB memory object (results + pushbuffer) and one GPU
+ * context, opened on the first job and closed after 5 s without work so the
+ * GPU can power down. Each job is a pushbuffer of host semaphore releases
+ * (the fence id, and the STORE value); the job completes when switchgpu's
+ * WAIT says so, and the value reported back is the one the GPU wrote. If
+ * switchgpu is missing, jobs complete without the GPU as in 0.5.0. GPU hangs
+ * and faults are left to switchgpu's recovery (the job is completed anyway),
+ * so Windows does not run its TDR (which blue-screened in 0.5.0).
+ *
  * Debug values go to HKLM\SYSTEM\CurrentControlSet\Services\switchrender\Parameters
  * (written only at PASSIVE_LEVEL).
  */
@@ -22,8 +49,21 @@
 #include <dispmprt.h>
 #include <ntstrsafe.h>
 
-#define SWR_VERSION        0x00000105u      /* 0.1.5 */
+/* switchgpu H3 interface (shared header, stdint types). */
+typedef UINT32 uint32_t;
+typedef UINT64 uint64_t;
+#include "../../SwitchGpu/src/swgpu-uapi.h"
+/* {2cc9cb4d-6412-4f31-a781-5d781e094b63} */
+static const GUID SWR_GPU_INTERFACE = { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81, 0x5d, 0x78, 0x1e, 0x09, 0x4b, 0x63 } };
+#define SWR_GPU_MEM_SIZE   0x10000u         /* results (first page) + pushbuffer */
+#define SWR_GPU_PUSH_OFF   0x1000u
+#define SWR_GPU_IDLE_MS    5000u
+#define SWR_GPU_WAIT_MS    2000u
+#define SWR_QUEUE          256u
+
+#define SWR_VERSION        0x00000602u      /* 0.6.2 */
 #define SWR_TAG            'RwsS'
+#define SWR_SEQ_FILE       L"\\DosDevices\\C:\\switchrender-seq.bin"
 #define SWR_APERTURE_BASE  0x100000000ull   /* GPU logical base of the aperture segment */
 #define SWR_APERTURE_SIZE  (512ull * 1024 * 1024)
 #define SWR_DMA_SIZE       (64u * 1024)
@@ -41,6 +81,58 @@ typedef struct _SWR_ALLOC_DATA {
     ULONG Reserved;
     ULONGLONG Size;
 } SWR_ALLOC_DATA;
+
+/* W5a: command buffer records (D3DKMTRender) and DMA buffer private data. */
+#define SWR_CMD_MAGIC      0x31435753u      /* 'SWC1' */
+#define SWR_OP_NOP         0u
+#define SWR_OP_STORE       1u               /* remember Value when the fence completes */
+#define SWR_OP_HANG        2u               /* never complete: TDR test */
+typedef struct _SWR_CMD {
+    ULONG Magic;
+    ULONG Op;
+    ULONG Value;
+    ULONG Reserved;
+} SWR_CMD;
+
+#define SWR_PRIV_MAGIC     0x50524753u      /* 'SGRP' */
+typedef struct _SWR_DMA_PRIV {
+    ULONG Magic;
+    ULONG Commands;                         /* SWR_CMD records in this Render call */
+    ULONG Hang;                             /* a SWR_OP_HANG record was seen */
+    ULONG Store;                            /* a SWR_OP_STORE record was seen */
+    ULONG Value;                            /* last SWR_OP_STORE value */
+    ULONG Reserved[3];
+} SWR_DMA_PRIV;
+#define SWR_DMAPRIV_SIZE   (4u * sizeof(SWR_DMA_PRIV))   /* per DMA buffer */
+
+/* Escape 'SWRS' (W5a status), ULONG[0] = magic, filled from [1]. */
+#define SWR_ESC_VERSION    0x56525753u      /* 'SWRV' */
+#define SWR_ESC_STATUS     0x53525753u      /* 'SWRS' */
+typedef struct _SWR_ESC_STATUS_DATA {
+    ULONG Magic;
+    ULONG Version;
+    ULONG Submitted;
+    ULONG Completed;
+    ULONG Value;                            /* last stored value whose fence completed */
+    ULONG Renders;
+    ULONG Submits;
+    ULONG Resets;
+    ULONG Restarts;
+    ULONG Hung;
+    ULONG HangSubmits;
+    ULONG GpuState;                         /* 0 closed, 1 open, 2 switchgpu unavailable */
+    ULONG GpuStatus;                        /* last NTSTATUS from switchgpu */
+    ULONG GpuExecs;                         /* jobs run on the GPU */
+    ULONG GpuErrors;                        /* jobs whose GPU run failed */
+    ULONG GpuMirror;                        /* last fence id the GPU wrote */
+} SWR_ESC_STATUS_DATA;
+
+typedef struct _SWR_JOB {
+    ULONG Fence;
+    ULONG Store;
+    ULONG Value;
+    ULONG Hang;
+} SWR_JOB;
 
 typedef struct _SWR_UMD_INFO {
     ULONG Version;
@@ -74,6 +166,28 @@ typedef struct _SWR_ADAPTER {
     volatile LONG PreemptReport;            /* preemption fence being reported */
     volatile LONG NotifyFence;              /* value used by the sync callback */
     volatile LONG NotifyKind;               /* 0 = completed, 1 = preempted */
+    volatile LONG Hung;                     /* W5a: a HANG submission is pending */
+    volatile LONG PendingValue;             /* value stored by the newest submitted STORE */
+    volatile LONG PendingValueFence;        /* its fence */
+    volatile LONG Value;                    /* value whose fence completed */
+    /* 0.6.0: job queue (SubmitCommand -> worker thread) */
+    KSPIN_LOCK QLock;
+    SWR_JOB Queue[SWR_QUEUE];
+    ULONG QHead, QTail;
+    KEVENT WorkEvent;
+    volatile LONG StopWorker;
+    PKTHREAD Worker;
+    volatile LONG PreemptReady;             /* worker dropped the queue: DPC reports the preemption */
+    volatile LONG QueueOverflow;
+    volatile LONG WarmRequest;              /* 0.6.2: an app device was created: wake the GPU now */
+    /* GPU link, worker thread only (except the counters) */
+    HANDLE GpuFile;
+    ULONG GpuCtx;
+    ULONG GpuMem;
+    volatile ULONG *GpuKva;
+    ULONG64 GpuVa;
+    ULONG64 GpuIdleSince;
+    volatile LONG GpuState, GpuStatus, GpuExecs, GpuErrors, GpuMirror;
 } SWR_ADAPTER, *PSWR_ADAPTER;
 
 /* ------------------------------------------------------------ debug counters */
@@ -82,13 +196,14 @@ enum {
     C_Add, C_Start, C_Stop, C_Remove, C_Qai, C_CreateDevice, C_DestroyDevice,
     C_CreateContext, C_DestroyContext, C_CreateAlloc, C_DestroyAlloc, C_StdAlloc,
     C_OpenAlloc, C_CloseAlloc, C_Paging, C_Submit, C_Complete, C_Preempt, C_Render,
-    C_Present, C_Patch, C_Escape, C_Reset, C_Restart, C_Power, C_SyncFail, C_Count
+    C_Present, C_Patch, C_Escape, C_Reset, C_Restart, C_Power, C_SyncFail, C_HangSubmit, C_RenderCmd, C_Count
 };
 static const PCWSTR gCountName[C_Count] = {
     L"CntAdd", L"CntStart", L"CntStop", L"CntRemove", L"CntQai", L"CntCreateDevice", L"CntDestroyDevice",
     L"CntCreateContext", L"CntDestroyContext", L"CntCreateAlloc", L"CntDestroyAlloc", L"CntStdAlloc",
     L"CntOpenAlloc", L"CntCloseAlloc", L"CntPaging", L"CntSubmit", L"CntComplete", L"CntPreempt", L"CntRender",
-    L"CntPresent", L"CntPatch", L"CntEscape", L"CntReset", L"CntRestart", L"CntPower", L"CntSyncFail"
+    L"CntPresent", L"CntPatch", L"CntEscape", L"CntReset", L"CntRestart", L"CntPower", L"CntSyncFail",
+    L"CntHangSubmit", L"CntRenderCmd"
 };
 static volatile LONG gCount[C_Count];
 static volatile LONG gQaiMask;              /* bit n = QAI type n seen (n < 32) */
@@ -134,10 +249,20 @@ static ULONG RegGetDword(PCWSTR Name, ULONG Default)
 }
 
 /* Call sequence: one byte per DDI call (ids in the kit's Render.ps1, QAI = 0x80 | type). */
-#define SWR_SEQ_MAX 192
+#define SWR_SEQ_MAX 4096
 static UCHAR gSeq[SWR_SEQ_MAX];
 static volatile LONG gSeqN;
 static volatile LONG gSeqWritten;
+
+/* The registry is written to disk lazily and is lost on a blue screen. */
+static VOID SwrFlushParams(VOID)
+{
+    OBJECT_ATTRIBUTES ka;
+    HANDLE hk;
+    if (gParamPath.Length == 0 || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    InitializeObjectAttributes(&ka, &gParamPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&hk, KEY_WRITE, &ka))) { (VOID)ZwFlushKey(hk); ZwClose(hk); }
+}
 
 static VOID SeqFlush(VOID)
 {
@@ -147,6 +272,26 @@ static VOID SeqFlush(VOID)
     (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, gParamPath.Buffer, L"Seq", REG_BINARY, gSeq, (ULONG)n);
     RegPutDword(L"SeqCount", (ULONG)gSeqN);
     gSeqWritten = n;
+    SwrFlushParams();
+    /* Also a file written through to disk: survives a blue screen. */
+    {
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK io;
+        HANDLE h;
+        RtlInitUnicodeString(&name, SWR_SEQ_FILE);
+        InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        if (NT_SUCCESS(ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                    FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH | FILE_NON_DIRECTORY_FILE,
+                                    NULL, 0))) {
+            ULONG hdr[2];
+            hdr[0] = SWR_VERSION;
+            hdr[1] = (ULONG)n;
+            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &io, hdr, sizeof(hdr), NULL, NULL);
+            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &io, gSeq, (ULONG)n, NULL, NULL);
+            ZwClose(h);
+        }
+    }
 }
 
 static VOID SwrTrace(UCHAR Id)
@@ -232,18 +377,278 @@ static VOID SwrCompleteDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
     UNREFERENCED_PARAMETER(A1);
     UNREFERENCED_PARAMETER(A2);
 
-    /* Nothing is executed yet: everything submitted is done. */
+    /* Nothing is executed yet: everything submitted before a HANG is done. */
     sub = a->SubmittedFence;
     if (sub != a->CompletedFence) {
         InterlockedExchange(&a->CompletedFence, sub);
+        if (a->PendingValueFence != 0 && (LONG)(sub - a->PendingValueFence) >= 0)
+            InterlockedExchange(&a->Value, a->PendingValue);
         Count(C_Complete);
         SwrReport(a, 0, sub);
     }
-    pre = InterlockedExchange(&a->PreemptFence, 0);
-    if (pre != 0) {
-        a->PreemptReport = pre;
-        SwrReport(a, 1, a->CompletedFence);
+    /* The worker answers preemption (after dropping the jobs it has not run). */
+    pre = InterlockedExchange(&a->PreemptReady, 0);
+    if (pre != 0) SwrReport(a, 1, a->CompletedFence);
+}
+
+/* ------------------------------------------------------------ GPU link (switchgpu H3) */
+
+static ULONG SwrMethod(ULONG Subchannel, ULONG MethodBytes, ULONG Count)
+{
+    return 0x20000000u | (Count << 16) | (Subchannel << 13) | (MethodBytes >> 2);
+}
+
+static NTSTATUS SwrGpuIoctl(PSWR_ADAPTER a, ULONG Code, PVOID Buf, ULONG Len)
+{
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = ZwDeviceIoControlFile(a->GpuFile, NULL, NULL, NULL, &io, Code, Buf, Len, Buf, Len);
+    /* The handle is synchronous (FILE_SYNCHRONOUS_IO_NONALERT): no STATUS_PENDING. */
+    if (NT_SUCCESS(st)) st = io.Status;
+    return st;
+}
+
+/* Closing the handle frees the context, the memory and the VM in switchgpu. */
+static VOID SwrGpuClose(PSWR_ADAPTER a)
+{
+    if (a->GpuFile != NULL) ZwClose(a->GpuFile);
+    a->GpuFile = NULL;
+    a->GpuKva = NULL;
+    a->GpuCtx = 0;
+    a->GpuMem = 0;
+}
+
+static NTSTATUS SwrGpuOpen(PSWR_ADAPTER a)
+{
+    PWSTR list = NULL;
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st;
+    struct swgpu_h3_info info;
+    struct swgpu_h3_mem_alloc mem;
+    struct swgpu_h3_vm_bind *bind;
+    struct swgpu_h3_ctx_create ctx;
+    ULONG tries;
+
+    st = IoGetDeviceInterfaces(&SWR_GPU_INTERFACE, NULL, 0, &list);
+    if (!NT_SUCCESS(st)) return st;
+    if (list == NULL || list[0] == 0) { if (list) ExFreePool(list); return STATUS_DEVICE_DOES_NOT_EXIST; }
+    RtlInitUnicodeString(&name, list);
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = ZwCreateFile(&a->GpuFile, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL, 0,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    ExFreePool(list);
+    if (!NT_SUCCESS(st)) { a->GpuFile = NULL; return st; }
+
+    RtlZeroMemory(&info, sizeof(info));
+    st = SwrGpuIoctl(a, SWGPU_IOCTL_H3_INFO, &info, sizeof(info));
+    if (NT_SUCCESS(st) && info.version != SWGPU_UAPI_VERSION) st = STATUS_REVISION_MISMATCH;
+    if (!NT_SUCCESS(st)) goto fail;
+    RegPutDword(L"GpuDriverVersion", info.driver_version);
+
+    RtlZeroMemory(&mem, sizeof(mem));
+    mem.version = SWGPU_UAPI_VERSION;
+    mem.size = SWR_GPU_MEM_SIZE;
+    st = SwrGpuIoctl(a, SWGPU_IOCTL_H3_MEM_ALLOC, &mem, sizeof(mem));
+    if (NT_SUCCESS(st) && (mem.cpu_ptr == 0 || (LONG64)mem.cpu_ptr > 0)) st = STATUS_INVALID_ADDRESS;  /* must be a kernel VA */
+    if (!NT_SUCCESS(st)) goto fail;
+    a->GpuMem = mem.handle;
+    a->GpuKva = (volatile ULONG *)(ULONG_PTR)mem.cpu_ptr;
+    a->GpuVa = (info.va_start + 0xFFFFull) & ~0xFFFFull;
+
+    bind = (struct swgpu_h3_vm_bind *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*bind), SWR_TAG);
+    if (bind == NULL) { st = STATUS_NO_MEMORY; goto fail; }
+    bind->version = SWGPU_UAPI_VERSION;
+    bind->count = 1;
+    bind->ops[0].op = SWGPU_H3_BIND_MAP;
+    bind->ops[0].mem_handle = a->GpuMem;
+    bind->ops[0].va = a->GpuVa;
+    bind->ops[0].size = SWR_GPU_MEM_SIZE;
+    st = SwrGpuIoctl(a, SWGPU_IOCTL_H3_VM_BIND, bind, sizeof(*bind));
+    if (NT_SUCCESS(st) && (bind->result != 0 || bind->done != 1)) st = bind->result ? (NTSTATUS)bind->result : STATUS_UNSUCCESSFUL;
+    ExFreePoolWithTag(bind, SWR_TAG);
+    if (!NT_SUCCESS(st)) goto fail;
+
+    /* The GPU is powered down while idle (switchgpu G1): CTX_CREATE asks it to
+     * wake and returns STATUS_DEVICE_NOT_READY until it runs. Retry up to 10 s. */
+    for (tries = 0; ; tries++) {
+        LARGE_INTEGER delay;
+        RtlZeroMemory(&ctx, sizeof(ctx));
+        ctx.version = SWGPU_UAPI_VERSION;
+        st = SwrGpuIoctl(a, SWGPU_IOCTL_H3_CTX_CREATE, &ctx, sizeof(ctx));
+        if (NT_SUCCESS(st) && ctx.result != 0) st = (NTSTATUS)ctx.result;
+        if ((st != STATUS_DEVICE_NOT_READY && st != STATUS_DEVICE_BUSY) || tries >= 100 || a->StopWorker) break;
+        delay.QuadPart = -10ll * 1000 * 100;   /* 100 ms */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
+    RegPutDword(L"GpuCtxTries", tries);
+    if (!NT_SUCCESS(st)) goto fail;
+    a->GpuCtx = ctx.ctx;
+    RegPutDword(L"GpuCtx", ctx.ctx);
+    return STATUS_SUCCESS;
+fail:
+    SwrGpuClose(a);
+    return st;
+}
+
+/* One job on the GPU: semaphore releases of the fence id (+0) and the STORE
+ * value (+16) into the result page, then WAIT for switchgpu's fence. */
+static NTSTATUS SwrGpuRun(PSWR_ADAPTER a, const SWR_JOB *j, PULONG Value)
+{
+    volatile ULONG *res = a->GpuKva;
+    volatile ULONG *push = (volatile ULONG *)((volatile UCHAR *)a->GpuKva + SWR_GPU_PUSH_OFF);
+    ULONG64 rva = a->GpuVa;
+    struct swgpu_h3_exec ex;
+    struct swgpu_h3_wait w;
+    ULONG n = 0;
+    NTSTATUS st;
+
+    res[0] = 0;
+    res[4] = 0;
+    push[n++] = SwrMethod(0, 0x0010u, 4u);
+    push[n++] = (ULONG)(rva >> 32);
+    push[n++] = (ULONG)rva;
+    push[n++] = j->Fence;
+    push[n++] = 0x01000002u;                /* release, WFI, 4 bytes */
+    if (j->Store) {
+        push[n++] = SwrMethod(0, 0x0010u, 4u);
+        push[n++] = (ULONG)((rva + 16u) >> 32);
+        push[n++] = (ULONG)(rva + 16u);
+        push[n++] = j->Value;
+        push[n++] = 0x01000002u;
+    }
+    KeMemoryBarrier();
+
+    RtlZeroMemory(&ex, sizeof(ex));
+    ex.version = SWGPU_UAPI_VERSION;
+    ex.ctx = a->GpuCtx;
+    ex.count = 1;
+    ex.entries[0].va = rva + SWR_GPU_PUSH_OFF;
+    ex.entries[0].size_dw = n;
+    for (n = 0; ; n++) {
+        st = SwrGpuIoctl(a, SWGPU_IOCTL_H3_EXEC, &ex, sizeof(ex));
+        if (NT_SUCCESS(st) && ex.result != 0) st = (NTSTATUS)ex.result;
+        if ((st != STATUS_DEVICE_NOT_READY && st != STATUS_DEVICE_BUSY) || n >= 50) break;
+        {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -10ll * 1000 * 20;   /* 20 ms */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+    }
+    if (!NT_SUCCESS(st)) return st;
+
+    RtlZeroMemory(&w, sizeof(w));
+    w.version = SWGPU_UAPI_VERSION;
+    w.ctx = a->GpuCtx;
+    w.fence = ex.fence;
+    w.timeout_ms = SWR_GPU_WAIT_MS;
+    st = SwrGpuIoctl(a, SWGPU_IOCTL_H3_WAIT, &w, sizeof(w));
+    if (NT_SUCCESS(st)) st = (NTSTATUS)w.result;   /* 0, TIMEOUT, LOST, FAULTED */
+    if (st != STATUS_SUCCESS) return st == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : st;
+    KeMemoryBarrier();
+    InterlockedExchange(&a->GpuMirror, (LONG)res[0]);
+    if (res[0] != j->Fence) return STATUS_DATA_ERROR;
+    if (j->Store) *Value = res[4];
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN SwrPopJob(PSWR_ADAPTER a, SWR_JOB *j)
+{
+    KIRQL old;
+    BOOLEAN have;
+    KeAcquireSpinLock(&a->QLock, &old);
+    have = a->QHead != a->QTail;
+    if (have) { *j = a->Queue[a->QHead % SWR_QUEUE]; a->QHead++; }
+    KeReleaseSpinLock(&a->QLock, old);
+    return have;
+}
+
+/* Preemption at a DMA buffer boundary: jobs not started yet are dropped
+ * (dxgkrnl resubmits them), then the DPC reports the preemption. */
+static VOID SwrCheckPreempt(PSWR_ADAPTER a)
+{
+    KIRQL old;
+    LONG pre;
+    if (a->Hung) return;                    /* a hung engine does not answer */
+    pre = InterlockedExchange(&a->PreemptFence, 0);
+    if (pre == 0) return;
+    KeAcquireSpinLock(&a->QLock, &old);
+    a->QHead = a->QTail;
+    KeReleaseSpinLock(&a->QLock, old);
+    a->PreemptReport = pre;
+    InterlockedExchange(&a->PreemptReady, 1);
+    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+}
+
+static VOID SwrWorker(PVOID Context)
+{
+    PSWR_ADAPTER a = (PSWR_ADAPTER)Context;
+    LARGE_INTEGER timeout;
+    SWR_JOB j;
+
+    timeout.QuadPart = -10ll * 1000 * 1000;   /* 1 s */
+    for (;;) {
+        (VOID)KeWaitForSingleObject(&a->WorkEvent, Executive, KernelMode, FALSE, &timeout);
+        if (a->StopWorker) break;
+        /* 0.6.2: wake the GPU when an app creates a device, before its first job:
+         * the wake can take seconds and a job waiting for it can hit the TDR. */
+        if (InterlockedExchange(&a->WarmRequest, 0) && a->GpuState != 1) {
+            NTSTATUS st = SwrGpuOpen(a);
+            InterlockedExchange(&a->GpuStatus, st);
+            InterlockedExchange(&a->GpuState, NT_SUCCESS(st) ? 1 : 2);
+            a->GpuIdleSince = KeQueryInterruptTime();
+        }
+        for (;;) {
+            ULONG value;
+            SwrCheckPreempt(a);
+            if (!SwrPopJob(a, &j)) break;
+            if (j.Hang) { InterlockedExchange(&a->Hung, 1); Count(C_HangSubmit); continue; }
+            if (a->Hung) continue;          /* never completes until the TDR reset */
+            value = j.Value;
+            if (a->GpuState == 0) {
+                NTSTATUS st = SwrGpuOpen(a);
+                InterlockedExchange(&a->GpuStatus, st);
+                InterlockedExchange(&a->GpuState, NT_SUCCESS(st) ? 1 : 2);
+            }
+            if (a->GpuState == 1) {
+                NTSTATUS st = SwrGpuRun(a, &j, &value);
+                InterlockedIncrement(&a->GpuExecs);
+                if (!NT_SUCCESS(st)) {
+                    /* Left to switchgpu's recovery: reopen on the next job. */
+                    InterlockedIncrement(&a->GpuErrors);
+                    InterlockedExchange(&a->GpuStatus, st);
+                    SwrGpuClose(a);
+                    InterlockedExchange(&a->GpuState, 0);
+                    value = 0;
+                }
+                a->GpuIdleSince = KeQueryInterruptTime();
+            }
+            if (j.Store) {
+                InterlockedExchange(&a->PendingValue, (LONG)value);
+                InterlockedExchange(&a->PendingValueFence, (LONG)j.Fence);
+            }
+            InterlockedExchange(&a->SubmittedFence, (LONG)j.Fence);
+            KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+        }
+        if (a->GpuState == 1 && KeQueryInterruptTime() - a->GpuIdleSince > SWR_GPU_IDLE_MS * 10000ull) {
+            SwrGpuClose(a);                 /* let switchgpu power the GPU down */
+            InterlockedExchange(&a->GpuState, 0);
+        }
+    }
+    SwrGpuClose(a);
+    InterlockedExchange(&a->GpuState, 0);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID SwrStopWorker(PSWR_ADAPTER a)
+{
+    if (a->Worker == NULL) return;
+    InterlockedExchange(&a->StopWorker, 1);
+    KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
+    (VOID)KeWaitForSingleObject(a->Worker, Executive, KernelMode, FALSE, NULL);
+    ObDereferenceObject(a->Worker);
+    a->Worker = NULL;
 }
 
 /* ------------------------------------------------------------ PnP / adapter */
@@ -260,6 +665,8 @@ static NTSTATUS SwrAddDevice(PDEVICE_OBJECT Pdo, PVOID *MiniportDeviceContext)
     a->Pdo = Pdo;
     KeInitializeSpinLock(&a->Lock);
     KeInitializeDpc(&a->CompleteDpc, SwrCompleteDpc, a);
+    KeInitializeSpinLock(&a->QLock);
+    KeInitializeEvent(&a->WorkEvent, SynchronizationEvent, FALSE);
     *MiniportDeviceContext = a;
     gAdapter = a;
     Flush();
@@ -279,6 +686,19 @@ static NTSTATUS SwrStartDevice(PVOID MiniportDeviceContext, PDXGK_START_INFO Dxg
     a->SubmittedFence = 0;
     a->CompletedFence = 0;
     a->PreemptFence = 0;
+    a->Hung = 0;
+    a->PendingValueFence = 0;
+    a->QHead = a->QTail = 0;
+    a->StopWorker = 0;
+    if (a->Worker == NULL) {
+        HANDLE th;
+        NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, SwrWorker, a);
+        if (NT_SUCCESS(st)) {
+            (VOID)ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&a->Worker, NULL);
+            ZwClose(th);
+        }
+        RegPutDword(L"WorkerStatus", (ULONG)st);
+    }
     /* Render-only: no video present sources and no children. */
     *NumberOfVideoPresentSources = 0;
     *NumberOfChildren = 0;
@@ -294,6 +714,7 @@ static NTSTATUS SwrStopDevice(PVOID MiniportDeviceContext)
     PSWR_ADAPTER a = (PSWR_ADAPTER)MiniportDeviceContext;
     Count(C_Stop);
     a->Started = FALSE;
+    SwrStopWorker(a);
     KeRemoveQueueDpc(&a->CompleteDpc);
     KeFlushQueuedDpcs();
     Flush();
@@ -306,6 +727,7 @@ static NTSTATUS SwrRemoveDevice(PVOID MiniportDeviceContext)
     Count(C_Remove);
     Flush();
     if (gAdapter == MiniportDeviceContext) gAdapter = NULL;
+    if (MiniportDeviceContext) SwrStopWorker((PSWR_ADAPTER)MiniportDeviceContext);
     if (MiniportDeviceContext) ExFreePoolWithTag(MiniportDeviceContext, SWR_TAG);
     return STATUS_SUCCESS;
 }
@@ -545,6 +967,7 @@ static NTSTATUS SwrQueryAdapterInfo(HANDLE hAdapter, const DXGKARG_QUERYADAPTERI
     RegPutDword(L"QaiLastType", (ULONG)q->Type);
     RegPutDword(L"QaiLastStatus", (ULONG)st);
     Flush();
+    SwrTrace(62);       /* QAI returned */
     return st;
 }
 
@@ -565,8 +988,12 @@ static DXGKDDI_CREATEDEVICE SwrCreateDevice;
 static NTSTATUS SwrCreateDevice(HANDLE hAdapter, DXGKARG_CREATEDEVICE *c)
 { SwrTrace(19);
     PSWR_DEVICE d;
-    UNREFERENCED_PARAMETER(hAdapter);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_CreateDevice);
+    if (!c->Flags.SystemDevice && a != NULL && a->Worker != NULL) {
+        InterlockedExchange(&a->WarmRequest, 1);
+        KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
+    }
     d = (PSWR_DEVICE)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), SWR_TAG);
     if (d == NULL) return STATUS_NO_MEMORY;
     d->RuntimeHandle = c->hDevice;
@@ -610,7 +1037,7 @@ static NTSTATUS SwrCreateContext(HANDLE hDevice, DXGKARG_CREATECONTEXT *c)
         RegPutDword(L"CtxModeUsed", cm);
         c->ContextInfo.DmaBufferSize = SWR_DMA_SIZE;
         c->ContextInfo.DmaBufferSegmentSet = (cm & 4) ? 1 : 0;
-        c->ContextInfo.DmaBufferPrivateDataSize = (cm & 2) ? 16 : 0;
+        c->ContextInfo.DmaBufferPrivateDataSize = SWR_DMAPRIV_SIZE;   /* W5a: always */
         c->ContextInfo.AllocationListSize = ((cm & 1) && sys) ? 0 : SWR_LIST_SIZE;
         c->ContextInfo.PatchLocationListSize = ((cm & 1) && sys) ? 0 : SWR_LIST_SIZE;
     }
@@ -816,9 +1243,37 @@ static DXGKDDI_SUBMITCOMMAND SwrSubmitCommand;
 static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s)
 { SwrTrace(31);
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
+    BOOLEAN hang = FALSE, store = FALSE;
+    ULONG value = 0;
+    KIRQL old;
     Count(C_Submit);
-    InterlockedExchange(&a->SubmittedFence, (LONG)s->SubmissionFenceId);
-    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+    /* Walk the private data of this submission (one SWR_DMA_PRIV per Render call). */
+    if (s->pDmaBufferPrivateData != NULL &&
+        s->DmaBufferPrivateDataSubmissionEndOffset > s->DmaBufferPrivateDataSubmissionStartOffset &&
+        s->DmaBufferPrivateDataSubmissionEndOffset <= s->DmaBufferPrivateDataSize) {
+        const UCHAR *p = (const UCHAR *)s->pDmaBufferPrivateData + s->DmaBufferPrivateDataSubmissionStartOffset;
+        const UCHAR *end = (const UCHAR *)s->pDmaBufferPrivateData + s->DmaBufferPrivateDataSubmissionEndOffset;
+        for (; p + sizeof(SWR_DMA_PRIV) <= end; p += sizeof(SWR_DMA_PRIV)) {
+            const SWR_DMA_PRIV *v = (const SWR_DMA_PRIV *)p;
+            if (v->Magic != SWR_PRIV_MAGIC) break;
+            if (v->Hang) hang = TRUE;
+            if (v->Store) { store = TRUE; value = v->Value; }
+        }
+    }
+    /* 0.6.0: the worker thread runs it (in order) and completes the fence. */
+    KeAcquireSpinLock(&a->QLock, &old);
+    if (a->QTail - a->QHead < SWR_QUEUE) {
+        SWR_JOB *j = &a->Queue[a->QTail % SWR_QUEUE];
+        j->Fence = s->SubmissionFenceId;
+        j->Store = store;
+        j->Value = value;
+        j->Hang = hang;
+        a->QTail++;
+    } else {
+        InterlockedIncrement(&a->QueueOverflow);
+    }
+    KeReleaseSpinLock(&a->QLock, old);
+    KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -828,7 +1283,7 @@ static NTSTATUS SwrPreemptCommand(HANDLE hAdapter, const DXGKARG_PREEMPTCOMMAND 
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Preempt);
     InterlockedExchange(&a->PreemptFence, (LONG)p->PreemptionFenceId);
-    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+    KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -847,6 +1302,14 @@ static NTSTATUS SwrResetFromTimeout(HANDLE hAdapter)
     Count(C_Reset);
     KeRemoveQueueDpc(&a->CompleteDpc);
     InterlockedExchange(&a->PreemptFence, 0);
+    InterlockedExchange(&a->Hung, 0);       /* the "engine" is reset */
+    InterlockedExchange(&a->PendingValueFence, 0);
+    {
+        KIRQL old;
+        KeAcquireSpinLock(&a->QLock, &old);
+        a->QHead = a->QTail;                /* drop jobs that did not run */
+        KeReleaseSpinLock(&a->QLock, old);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -872,10 +1335,36 @@ static NTSTATUS SwrCollectDbgInfo(HANDLE hAdapter, const DXGKARG_COLLECTDBGINFO 
 static DXGKDDI_RENDER SwrRender;
 static NTSTATUS SwrRender(HANDLE hContext, DXGKARG_RENDER *r)
 { SwrTrace(37);
+    SWR_DMA_PRIV priv;
+    UINT n, i, bytes;
     UNREFERENCED_PARAMETER(hContext);
-    UNREFERENCED_PARAMETER(r);
     Count(C_Render);
-    /* No user-mode driver yet: an empty DMA buffer. */
+    if (r->CommandLength == 0) return STATUS_SUCCESS;
+    if ((r->CommandLength % sizeof(SWR_CMD)) != 0 || r->pCommand == NULL) return STATUS_INVALID_PARAMETER;
+    n = r->CommandLength / (UINT)sizeof(SWR_CMD);
+    bytes = n * (UINT)sizeof(SWR_CMD);
+    if (r->DmaBufferPrivateDataSize < sizeof(SWR_DMA_PRIV) || r->pDmaBufferPrivateData == NULL)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    if (r->DmaSize < bytes) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    RtlZeroMemory(&priv, sizeof(priv));
+    priv.Magic = SWR_PRIV_MAGIC;
+    /* The command buffer is mapped from the process: copy and check every record. */
+    __try {
+        for (i = 0; i < n; i++) {
+            SWR_CMD c = ((const SWR_CMD *)r->pCommand)[i];
+            if (c.Magic != SWR_CMD_MAGIC || c.Op > SWR_OP_HANG) return STATUS_INVALID_PARAMETER;
+            if (c.Op == SWR_OP_HANG) priv.Hang = 1;
+            if (c.Op == SWR_OP_STORE) { priv.Store = 1; priv.Value = c.Value; }
+            ((SWR_CMD *)r->pDmaBuffer)[i] = c;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    priv.Commands = n;
+    InterlockedExchangeAdd(&gCount[C_RenderCmd], (LONG)n);
+    *(SWR_DMA_PRIV *)r->pDmaBufferPrivateData = priv;
+    r->pDmaBuffer = (PUCHAR)r->pDmaBuffer + bytes;
+    r->pDmaBufferPrivateData = (PUCHAR)r->pDmaBufferPrivateData + sizeof(SWR_DMA_PRIV);
     return STATUS_SUCCESS;
 }
 
@@ -891,11 +1380,34 @@ static NTSTATUS SwrPresent(HANDLE hContext, DXGKARG_PRESENT *p)
 static DXGKDDI_ESCAPE SwrEscape;
 static NTSTATUS SwrEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *e)
 { SwrTrace(39);
-    UNREFERENCED_PARAMETER(hAdapter);
+    PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Escape);
+    /* Escape 'SWRS' returns the W5a submission state (test tools). */
+    if (e->pPrivateDriverData && e->PrivateDriverDataSize >= sizeof(SWR_ESC_STATUS_DATA) &&
+        ((ULONG *)e->pPrivateDriverData)[0] == SWR_ESC_STATUS) {
+        SWR_ESC_STATUS_DATA *d = (SWR_ESC_STATUS_DATA *)e->pPrivateDriverData;
+        RtlZeroMemory(d, sizeof(*d));
+        d->Magic = SWR_ESC_STATUS;
+        d->Version = SWR_VERSION;
+        d->Submitted = (ULONG)a->SubmittedFence;
+        d->Completed = (ULONG)a->CompletedFence;
+        d->Value = (ULONG)a->Value;
+        d->Renders = (ULONG)gCount[C_Render];
+        d->Submits = (ULONG)gCount[C_Submit];
+        d->Resets = (ULONG)gCount[C_Reset];
+        d->Restarts = (ULONG)gCount[C_Restart];
+        d->Hung = (ULONG)a->Hung;
+        d->HangSubmits = (ULONG)gCount[C_HangSubmit];
+        d->GpuState = (ULONG)a->GpuState;
+        d->GpuStatus = (ULONG)a->GpuStatus;
+        d->GpuExecs = (ULONG)a->GpuExecs;
+        d->GpuErrors = (ULONG)a->GpuErrors;
+        d->GpuMirror = (ULONG)a->GpuMirror;
+        return STATUS_SUCCESS;
+    }
     /* Escape 'SWRV' returns the driver version (test tools). */
     if (e->pPrivateDriverData && e->PrivateDriverDataSize >= 2 * sizeof(ULONG) &&
-        ((ULONG *)e->pPrivateDriverData)[0] == 0x56525753u) {
+        ((ULONG *)e->pPrivateDriverData)[0] == SWR_ESC_VERSION) {
         ((ULONG *)e->pPrivateDriverData)[1] = SWR_VERSION;
         Flush();
         return STATUS_SUCCESS;
@@ -989,6 +1501,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory((PUCHAR)gParamPathBuf + RegistryPath->Length, suffix, sizeof(suffix));
         RtlInitUnicodeString(&gParamPath, gParamPathBuf);
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, gParamPathBuf);
+    }
+
+    /*
+     * Boot guard: the kit writes LoadsLeft = 1 right before it installs or
+     * restarts the device; each load uses one, so after a blue screen the next
+     * boot does not load the driver (0.3.2 could only be repaired offline).
+     */
+    {
+        ULONG left = RegGetDword(L"LoadsLeft", 0);
+        if (left == 0) {
+            RegPutDword(L"GuardBlocked", RegGetDword(L"GuardBlocked", 0) + 1);
+            SwrFlushParams();
+            return STATUS_UNSUCCESSFUL;
+        }
+        RegPutDword(L"LoadsLeft", left - 1);
+        SwrFlushParams();
     }
 
     RtlZeroMemory(&init, sizeof(init));
