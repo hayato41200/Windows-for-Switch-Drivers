@@ -391,13 +391,22 @@ static VOID APIENTRY BrSetRenderTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
                                         const UINT *uavInit, UINT uavStart, UINT nUav, UINT uavRangeStart, UINT uavRangeSize)
 {
     ID3D11RenderTargetView *v[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    ID3D11UnorderedAccessView *u[D3D11_1_UAV_SLOT_COUNT];
     UINT i;
-    (void)clear; (void)uav; (void)uavInit; (void)uavStart; (void)uavRangeStart; (void)uavRangeSize;
+    static LONG uavLogs;
+    (void)clear;
     if (n > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) n = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
     for (i = 0; i < n; i++) v[i] = rtv[i].pDrvPrivate ? RTV(rtv[i])->Rtv : NULL;
-    ID3D11DeviceContext_OMSetRenderTargets(DEV(h)->Ctx, n, v,
-        dsv.pDrvPrivate ? ((ID3D11DepthStencilView **)dsv.pDrvPrivate)[0] : NULL);   /* SWR_DSV starts with the view; UAVs: W7 */
-    if (nUav) Log("bridge: SetRenderTargets: %u UAVs ignored", nUav);
+    if (nUav > D3D11_1_UAV_SLOT_COUNT) nUav = D3D11_1_UAV_SLOT_COUNT;
+    for (i = 0; i < nUav; i++) u[i] = uav[i].pDrvPrivate ? (ID3D11UnorderedAccessView *)((SWR_OBJ *)uav[i].pDrvPrivate)->Obj : NULL;
+    /* W6g: pixel shader UAVs. No UAV in the call and an empty changed range =
+     * the UAVs did not change (D3D11 OMSetRenderTargets): keep them. DXVK binds
+     * [uavStart, uavStart + nUav) and unbinds the rest, as D3D11 does. */
+    if (InterlockedIncrement(&uavLogs) <= 10 && (nUav || uavRangeSize))
+        Log("bridge: SetRenderTargets %u RTVs, UAVs start %u count %u range %u+%u", n, uavStart, nUav, uavRangeStart, uavRangeSize);
+    ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(DEV(h)->Ctx, n, v,
+        dsv.pDrvPrivate ? ((ID3D11DepthStencilView **)dsv.pDrvPrivate)[0] : NULL,   /* SWR_DSV starts with the view */
+        uavStart, (nUav || uavRangeSize) ? nUav : D3D11_KEEP_UNORDERED_ACCESS_VIEWS, u, uavInit);
 }
 
 static VOID APIENTRY BrSetViewports(D3D10DDI_HDEVICE h, UINT n, UINT clear, const D3D10_DDI_VIEWPORT *vp)

@@ -552,6 +552,7 @@ function Invoke-D3D {
   else { Sum 'W6D DIRECT RESULT FAIL (DXVK + NVK alone made no device either)' }
   if ($dtxt -match 'D3D TRIANGLE RESULT PASS') { Sum 'W6E DIRECT TRIANGLE RESULT PASS (DXVK + NVK alone drew the triangle)' } else { Sum 'W6E DIRECT TRIANGLE RESULT FAIL' }
   if ($dtxt -match 'D3D TEXDEPTH RESULT PASS') { Sum 'W6F DIRECT TEXDEPTH RESULT PASS (DXVK + NVK alone)' } else { Sum 'W6F DIRECT TEXDEPTH RESULT FAIL' }
+  if ($dtxt -match 'D3D COMPUTE RESULT PASS') { Sum 'W6G DIRECT COMPUTE RESULT PASS (DXVK + NVK alone)' } else { Sum 'W6G DIRECT COMPUTE RESULT FAIL' }
   foreach ($dl in @(Get-ChildItem 'C:\Users\Public\swrdirect' -Filter '*.log' -ErrorAction SilentlyContinue)) {
     Log ''
     Log ('--- DXVK log (direct) ' + $dl.FullName)
@@ -561,7 +562,7 @@ function Invoke-D3D {
   Log '--- d3dprobe.exe'
   $out = & $exe -work 2>&1
   $code = $LASTEXITCODE
-  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|w6f .*(hr=0x[89A-F]|magenta|query)') { $Summary.Add("d3d: $l") } }
+  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|w6f .*(hr=0x[89A-F]|magenta|query)|w6g .*(hr=0x[89A-F]|wrong|green|mip|parts)') { $Summary.Add("d3d: $l") } }
   Sum ("d3d: d3dprobe exit code {0}" -f $code)
   $txt = ($out | ForEach-Object { "$_" }) -join "`n"
   if ($txt -match 'D3D WORK RESULT: texture') { Sum 'W6C DEVICE RESULT PASS (the D3D11 device was created and texture, view, clear and flush reached swrumd.dll)' }
@@ -576,6 +577,9 @@ function Invoke-D3D {
   if ($txt -match 'D3D TEXDEPTH RESULT PASS') { Sum 'W6F TEXDEPTH RESULT PASS (texture, depth buffer, scissor, constant buffers and event query through swrumd.dll)' }
   elseif ($txt -match 'D3D TEXDEPTH RESULT FAIL [(]wrong') { Sum 'W6F TEXDEPTH RESULT FAIL (drawn, wrong pixels)' }
   else { Sum 'W6F TEXDEPTH RESULT FAIL (not drawn; see the w6f lines and swrumd.log)' }
+  if ($txt -match 'D3D COMPUTE RESULT PASS') { Sum 'W6G COMPUTE RESULT PASS (compute, UAVs, tessellation, indirect draw and GenMips through swrumd.dll)' }
+  elseif ($txt -match 'D3D COMPUTE RESULT FAIL [(]wrong') { Sum 'W6G COMPUTE RESULT FAIL (ran, wrong results; see the w6g parts line)' }
+  else { Sum 'W6G COMPUTE RESULT FAIL (not run; see the w6g lines and swrumd.log)' }
   foreach ($dl in @(Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue)) {
     Log ''
     Log ('--- DXVK log ' + $dl.FullName)
