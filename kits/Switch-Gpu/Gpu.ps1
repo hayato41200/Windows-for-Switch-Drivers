@@ -38,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL', 'Present', 'Soak', 'GLLoop')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL', 'Present', 'Soak', 'GLLoop', 'SleepCheck', 'RecoverCheck')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1186,6 +1186,10 @@ function Invoke-H2Fault {
   if ($after -notmatch 'slots in use 0;') { $pass = $false }
   $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
   $rec = if ($null -ne $q.H2Recoveries) { [int]$q.H2Recoveries } else { 0 }
+  # H2Recoveries is the driver's count since it loaded, kept in the registry
+  # across reboots: a smaller value than before means the count started
+  # again at 0 after a reboot, so this run made all of it.
+  if ($rec -lt $rec0) { $rec0 = 0 }
   Sum ('H2c recoveries this run {0} (refused {1}); last: reason {2} (1 fault 2 hang 3 reset 4 G1), culprit chid {3}, MMU fault {4}, fault inst {5}, engine {6}, PBDMA channel {7}, result {8}, {9} us, channels rebuilt {10}' -f `
     ($rec - $rec0), $q.H2RecoverRefused, $q.H2LastReason, $q.H2LastCulprit, (Hex $q.H2LastMmuFault), (Hex $q.H2LastFaultInst), (Hex $q.H2LastEngineStatus), (Hex $q.H2LastPbdmaChannel), (Hex $q.H2LastRecoverResult), $q.H2LastRecoverUs, $q.H2LastRebuilt)
   if (($rec - $rec0) -lt 2) { Sum 'H2c expected at least 2 recoveries'; $pass = $false }
@@ -1766,6 +1770,52 @@ function Invoke-GLLoop {
   Send-Logs @($Log, 'C:\SwitchWOA-Soak.txt')
 }
 
+function Invoke-SleepCheck([string]$Tag = 'SLEEP') {
+  # W2: one quick round of the soak tests (vkcube 600 frames, D3D11 window
+  # and offscreen, OpenGL via Zink, cached memory), with the last sleep /
+  # hibernate / wake events from the System log. Run it once before sleep
+  # and again after waking: both rounds must pass with no new GPU recovery.
+  $vk = Join-Path $Here 'vulkan'
+  $gl = Join-Path $vk 'gl'
+  $env:VK_DRIVER_FILES = Join-Path $vk 'nouveau_icd.json'
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  Remove-Item Env:SWGPU_TRACE, Env:SWGPU_PRESENT, Env:SWGPU_CACHED, Env:NVK_DEBUG, Env:NAK_DEBUG, Env:GALLIUM_DRIVER, Env:DXVK_LOG_PATH -ErrorAction SilentlyContinue
+  $env:DXVK_LOG_LEVEL = 'none'
+  $dv = 'unknown'
+  try { $dv = (Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceID -like 'ACPI\SWOA0F01*' } | Select-Object -First 1).DriverVersion } catch { }
+  $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+  Sum ('SleepCheck: switchgpu ' + $dv + ', now ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ', last boot ' + $os.LastBootUpTime)
+  # Sleep and wake events: Kernel-Power 42 (going to sleep), 107 (resumed),
+  # 506/507 (modern standby enter/exit), Power-Troubleshooter 1 (woke up).
+  try {
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1, 42, 107, 506, 507 } -MaxEvents 12 -ErrorAction Stop |
+            Where-Object { $_.ProviderName -like '*Kernel-Power*' -or $_.ProviderName -like '*Power-Troubleshooter*' })
+    if ($ev.Count -eq 0) { Sum '  no sleep or wake events in the System log' }
+    foreach ($e in ($ev | Select-Object -First 6)) {
+      $msg = ($e.Message -split "`r?`n" | Where-Object { $_ -ne '' } | Select-Object -First 1)
+      Sum ('  event {0} {1} {2}: {3}' -f $e.TimeCreated.ToString('MM-dd HH:mm:ss'), ($e.ProviderName -replace 'Microsoft-Windows-', ''), $e.Id, $msg)
+    }
+  } catch { Sum ('  could not read the System log: ' + $_.Exception.Message) }
+  $tests = @(
+    @('vkcube', (Join-Path $vk 'vkcube.exe'), '--c 600 --width 960 --height 540', $vk, 120, ''),
+    @('d3d11 window', (Join-Path $vk 'd3dh6w.exe'), '', $vk, 180, 'H6W RESULT PASS'),
+    @('d3d11 offscreen', (Join-Path $vk 'd3dh6.exe'), '', $vk, 120, 'H6 RESULT PASS'),
+    @('opengl zink', (Join-Path $gl 'glza.exe'), '', $gl, 60, 'GLZ RESULT PASS'),
+    @('cached memory', (Join-Path $vk 'vkh5.exe'), '19', $vk, 120, 'H5 RESULT PASS'))
+  Remove-Item 'C:\SwitchWOA-Soak.txt' -ErrorAction SilentlyContinue
+  $fails = 0
+  foreach ($t in $tests) {
+    if (-not (Test-Path $t[1])) { Sum ('  the kit has no ' + $t[1]); $fails++; continue }
+    $r = Invoke-SoakRun $t[0] $t[1] $t[2] $t[3] $t[4] $t[5]
+    if ($r.Ok) { Sum ('  {0}: PASS ({1:N1} s)' -f $t[0], $r.Sec) } else { $fails++; Sum ('  {0}: FAIL{1}' -f $t[0], $r.Why) }
+  }
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  Sum ('SleepCheck: driver recoveries {0}, last reason {1}' -f $q.H2Recoveries, $q.H2LastReason)
+  if ($fails -eq 0) { Sum ('W2 ' + $Tag + ' RESULT PASS') } else { Sum ('W2 ' + $Tag + ' RESULT FAIL (' + $fails + ' of 5, output in C:\SwitchWOA-Soak.txt)') }
+  Send-Logs @($Log, 'C:\SwitchWOA-Soak.txt')
+}
+
 function Invoke-Feat {
   # H5: vkh5.exe draws the H4 triangle with one vkcube feature at a time
   # (0 plain, 1 barrier first, 2 depth D16, 3 uniform buffer, 4 texture,
@@ -1862,6 +1912,11 @@ switch ($Mode) {
   'Present' { Invoke-Cube $false $true }
   'Soak' { Invoke-Soak $Minutes; Show-Device }
   'GLLoop' { Invoke-GLLoop; Show-Device }
+  'SleepCheck' { Invoke-SleepCheck; Show-Device }
+  # W2: the H2c fault test (a channel faults, another hangs; both are
+  # recovered), then one quick round of the soak tests, which must all pass
+  # with no further recovery.
+  'RecoverCheck' { Invoke-H2Fault; Sum '----- after the recoveries -----'; Invoke-SleepCheck 'RECOVER'; Show-Device }
   'VkInstall' { Invoke-VkInstall }
   'VkRemove' { Invoke-VkRemove }
   'VkMulti' { Invoke-VkMulti; Show-Device }
