@@ -75,3 +75,11 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 - 試験: `vkh5 19`（キャッシュ付きメモリーを GPU と CPU で 40 回やり取りして全部確かめる）、キットの `Present.cmd`。
 - 実機（2026-12-04）: vkcube 960x540 約 53 → 115 fps、D3D11 ウィンドウ表示 81 → 126 fps、OpenGL 65 fps、Feat 14/14、キャッシュ試験 0/40 ずれ。
 - 残り: GPU の完了待ち（約 2 ms）と StretchBlt（約 1.4 ms）。
+
+## x64 版のビルド（★B）
+
+- NVK: `cross-x64.ini`（`cross-arm64.ini` の aarch64 を x86_64 に変え、bindgen に `-resource-dir=C:/Program Files/LLVM/lib/clang/23` を足したもの）で `build-x64` を作る。オプションは ARM64 と同じ。PATH に `build-host` の `mesa_clc` / `vtn_bindgen2` と `C:\msys64\mingw64in` を足す。
+- libelf: MSYS2 の `mingw-w64-clang-x86_64-libelf` を `deps\libelf-x64` に置く（NVK には必須）。
+- Vulkan ローダーと vkcube: `vk	oolchain-x64.cmake` で `b-loader-x64` / `b-cube-x64`。
+- DXVK: `dxvkuild-winx64-llvm.txt`（llvm-mingw）で `build-dxvk-x64`。
+- 試験アプリ: `x86_64-w64-mingw32-clang` で vkh5 / d3dh6 / d3dh6w を `buildktest-x64` に。

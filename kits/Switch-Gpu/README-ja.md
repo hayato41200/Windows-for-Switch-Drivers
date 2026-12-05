@@ -141,3 +141,7 @@ Mesa の NVK（Vulkan）を switchgpu の上で動かすための IOCTL です�
 ## W2 回復の試験（RecoverCheck.cmd）
 
 `RecoverCheck.cmd` は、まず H2c の試験（1 つのチャンネルがメモリー違反を起こし、別のチャンネルが止まる。ドライバーが両方を回復する）を実行します。そのあと SleepCheck と同じ 5 つの試験を 1 回ずつ実行し、回復の後も GPU が普通に使えるかを確かめます。`H2c RESULT PASS` と `W2 RECOVER RESULT PASS` の両方が出れば合格です。
+
+## ★B x64 アプリ（X64.cmd）
+
+`vulkan-x64` には x64 版の NVK、Vulkan ローダー、DXVK（d3d11.dll / dxgi.dll）と試験アプリ（vkcube、vkh5、d3dh6、d3dh6w）が入っています。x64 のアプリは Windows のエミュレーションで動き、同じフォルダーの x64 の DLL を読み込みます。`X64.cmd` は、各試験を x64 版と ARM64 版の両方で実行し、合否と時間を並べます。x64 版がすべて PASS すれば `B X64 RESULT PASS` が出ます。

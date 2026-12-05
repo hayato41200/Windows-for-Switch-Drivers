@@ -38,7 +38,7 @@ param(
   [ValidateSet('Install', 'Status', 'Resident', 'ResidentStatus', 'ResidentStop',
                'Submit', 'Irq', 'Copy', 'Blit', 'Cycle', 'InstallDisplay',
                'F3On', 'F3Off', 'F3Status', 'F4On', 'F4Off', 'Remove', 'VerboseOn', 'VerboseOff',
-               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL', 'Present', 'Soak', 'GLLoop', 'SleepCheck', 'RecoverCheck')]
+               'Mem', 'MemWorker', 'Chan', 'ChanWorker', 'Fault', 'FaultWorker', 'H3', 'H3Leak', 'Vk', 'Tri', 'Cube', 'CubeDump', 'Feat', 'D3D', 'VkInstall', 'VkRemove', 'VkMulti', 'GL', 'Present', 'Soak', 'GLLoop', 'SleepCheck', 'RecoverCheck', 'X64')]
   [string]$Mode,
   [switch]$Detail,
   [int]$Seed = 0,
@@ -1816,6 +1816,43 @@ function Invoke-SleepCheck([string]$Tag = 'SLEEP') {
   Send-Logs @($Log, 'C:\SwitchWOA-Soak.txt')
 }
 
+function Invoke-X64 {
+  # B: x64 programs on Windows on ARM (emulated by Windows) use the x64
+  # builds in vulkan-x64 (NVK, Vulkan loader, DXVK, test programs). Each
+  # test runs with the x64 build and then with the ARM64 build in vulkan\
+  # to compare. Every run must pass with no GPU recovery.
+  $x = Join-Path $Here 'vulkan-x64'
+  $a = Join-Path $Here 'vulkan'
+  if (-not (Test-Path (Join-Path $x 'vulkan_nouveau.dll'))) { Sum 'X64: the kit has no vulkan-x64\vulkan_nouveau.dll'; return }
+  $env:VK_LOADER_DEBUG = 'error'
+  $env:NVK_I_WANT_A_BROKEN_VULKAN_DRIVER = '1'
+  Remove-Item Env:SWGPU_TRACE, Env:SWGPU_PRESENT, Env:SWGPU_CACHED, Env:NVK_DEBUG, Env:NAK_DEBUG, Env:GALLIUM_DRIVER, Env:DXVK_LOG_PATH -ErrorAction SilentlyContinue
+  $env:DXVK_LOG_LEVEL = 'none'
+  Remove-Item 'C:\SwitchWOA-Soak.txt' -ErrorAction SilentlyContinue
+  $tests = @(
+    @('cached memory', 'vkh5.exe', '19', 120, 'H5 RESULT PASS'),
+    @('triangle', 'vkh5.exe', '0', 120, 'H5 RESULT PASS'),
+    @('vkcube 960x540 600 frames', 'vkcube.exe', '--c 600 --width 960 --height 540', 180, ''),
+    @('d3d11 offscreen', 'd3dh6.exe', '', 120, 'H6 RESULT PASS'),
+    @('d3d11 window 600 frames', 'd3dh6w.exe', '', 180, 'H6W RESULT PASS'))
+  $fails = 0
+  foreach ($t in $tests) {
+    foreach ($arch in @('x64', 'arm64')) {
+      $dir = if ($arch -eq 'x64') { $x } else { $a }
+      $exe = Join-Path $dir $t[1]
+      if (-not (Test-Path $exe)) { Sum ('  {0} {1}: the kit has no {2}' -f $arch, $t[0], $exe); if ($arch -eq 'x64') { $fails++ }; continue }
+      $env:VK_DRIVER_FILES = Join-Path $dir 'nouveau_icd.json'
+      $r = Invoke-SoakRun ($arch + ' ' + $t[0]) $exe $t[2] $dir $t[3] $t[4]
+      if ($r.Ok) { Sum ('  {0,-5} {1}: PASS ({2:N1} s)' -f $arch, $t[0], $r.Sec) }
+      else { Sum ('  {0,-5} {1}: FAIL{2}' -f $arch, $t[0], $r.Why); if ($arch -eq 'x64') { $fails++ } }
+    }
+  }
+  $q = Get-ItemProperty $Key -ErrorAction SilentlyContinue
+  Sum ('X64: driver recoveries {0}' -f $q.H2Recoveries)
+  if ($fails -eq 0) { Sum 'B X64 RESULT PASS (compare the x64 and arm64 times above)' } else { Sum ('B X64 RESULT FAIL (' + $fails + ' x64 runs failed, output in C:\SwitchWOA-Soak.txt)') }
+  Send-Logs @($Log, 'C:\SwitchWOA-Soak.txt')
+}
+
 function Invoke-Feat {
   # H5: vkh5.exe draws the H4 triangle with one vkcube feature at a time
   # (0 plain, 1 barrier first, 2 depth D16, 3 uniform buffer, 4 texture,
@@ -1913,6 +1950,7 @@ switch ($Mode) {
   'Soak' { Invoke-Soak $Minutes; Show-Device }
   'GLLoop' { Invoke-GLLoop; Show-Device }
   'SleepCheck' { Invoke-SleepCheck; Show-Device }
+  'X64' { Invoke-X64; Show-Device }
   # W2: the H2c fault test (a channel faults, another hangs; both are
   # recovered), then one quick round of the soak tests, which must all pass
   # with no further recovery.

@@ -1,0 +1,16 @@
+[binaries]
+c = 'D:/Codex/h3/tools/llvm-mingw-20261117-ucrt-x86_64/bin/x86_64-w64-mingw32-clang.exe'
+cpp = 'D:/Codex/h3/tools/llvm-mingw-20261117-ucrt-x86_64/bin/x86_64-w64-mingw32-clang++.exe'
+ar = 'D:/Codex/h3/tools/llvm-mingw-20261117-ucrt-x86_64/bin/llvm-ar.exe'
+strip = 'D:/Codex/h3/tools/llvm-mingw-20261117-ucrt-x86_64/bin/llvm-strip.exe'
+windres = 'D:/Codex/h3/tools/llvm-mingw-20261117-ucrt-x86_64/bin/x86_64-w64-mingw32-windres.exe'
+glslang = 'C:/msys64/mingw64/bin/glslangValidator.exe'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
