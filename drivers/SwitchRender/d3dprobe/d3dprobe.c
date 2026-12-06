@@ -5,7 +5,8 @@
  *   -all  : try every adapter, not only ours
  *   -dxvk : (0.6.0, W6d) DXVK + NVK called directly, then the same work
  *   -work : (0.4.0, W6c) on a new device: texture + RTV + clear + flush
- *           (0.5.0 Map readback, 0.7.0 W6e: then a triangle, 0.8.0 W6f: texture + depth, 0.9.0 W6g: compute + tessellation)
+ *           (0.5.0 Map readback, 0.7.0 W6e: then a triangle, 0.8.0 W6f: texture + depth, 0.9.0 W6g: compute + tessellation,
+ *            0.10.0 W7g: ClearView, Discard, SO targets, offer/reclaim, shared textures)
  *   -lists: (0.2.0, W6b) try our adapter once per swrumd version list
  *           (writes C:\Users\Public\swrumd.cfg = 0..4, deleted at the end)
  * Exit: 0 device created, 1 no device, 2 our adapter not found. */
@@ -16,6 +17,8 @@
 #include <wchar.h>
 #include <dxgi.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include "tri_vs.h"   /* gen-shaders.sh (fxc) */
 #include "tri_ps.h"
 #include "w6f_vs.h"
@@ -628,6 +631,143 @@ static void Compute(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 /* 0.6.0 (W6d): -dxvk = the same work on DXVK + NVK called directly (no D3D
  * runtime, no swrumd.dll), with the DLLs swrumd.dll uses in System32\swrdxvk.
  * Tells "DXVK/NVK fail in this process" apart from "fail inside the runtime". */
+/* 0.10.0 (W7g): the calls real programs made in W7f. ClearView with a rect,
+ * Discard, SOSetTargets, Offer/Reclaim, and a shared texture opened again on
+ * the same device (shared for real) and on a second device (opens, contents
+ * not shared). Pixels are read back as 32-bit words. */
+static int ReadTex(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, UINT *px)
+{
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D *st = NULL;
+    D3D11_MAPPED_SUBRESOURCE m;
+    int ok = 0;
+    ID3D11Texture2D_GetDesc(tex, &td);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &st))) return 0;
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)st, (ID3D11Resource *)tex);
+    memset(&m, 0, sizeof m);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+        for (UINT y = 0; y < 64; y++) memcpy(px + y * 64, (const unsigned char *)m.pData + y * m.RowPitch, 64 * 4);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)st, 0);
+        ok = 1;
+    }
+    ID3D11Texture2D_Release(st);
+    return ok;
+}
+
+static void W7g(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDXGIAdapter1 *a)
+{
+    static const float blue[4] = { 0, 0, 1, 1 }, red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    static UINT px[64 * 64];
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D *tex = NULL, *sh = NULL, *op = NULL, *op2 = NULL;
+    ID3D11RenderTargetView *rtv = NULL, *rtv2 = NULL;
+    ID3D11DeviceContext1 *c1 = NULL;
+    int clearview = 0, share = 0, share2 = 0, misc = 1;
+    HRESULT hr;
+
+    memset(&td, 0, sizeof td);
+    td.Width = 64; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    hr = ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext1, (void **)&c1);
+    printf("    w7g QueryInterface(ID3D11DeviceContext1): hr=0x%08lX\n", (unsigned long)hr);
+    if (c1 && SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &tex)) &&
+        SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)tex, NULL, &rtv))) {
+        D3D11_RECT r = { 0, 0, 32, 64 };
+        int nr = 0, nb = 0;
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, blue);
+        ID3D11DeviceContext1_ClearView(c1, (ID3D11View *)rtv, red, &r, 1);
+        if (ReadTex(dev, ctx, tex, px)) {
+            for (int i = 0; i < 64 * 64; i++) { if (px[i] == 0xFF0000FFu) nr++; else if (px[i] == 0xFFFF0000u) nb++; }
+            clearview = (nr == 2048 && nb == 2048) ? 1 : -1;
+        }
+        printf("    w7g ClearView: red %d blue %d (want 2048 / 2048)\n", nr, nb);
+        ID3D11DeviceContext1_DiscardView(c1, (ID3D11View *)rtv);
+        ID3D11DeviceContext1_DiscardResource(c1, (ID3D11Resource *)tex);
+        printf("    w7g DiscardView / DiscardResource: done\n");
+    }
+    ID3D11DeviceContext_SOSetTargets(ctx, 0, NULL, NULL);
+    printf("    w7g SOSetTargets(0): done\n");
+    {
+        IDXGIDevice2 *dd = NULL;
+        IDXGIResource *res = NULL;
+        hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice2, (void **)&dd);
+        if (SUCCEEDED(hr) && tex) hr = ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIResource, (void **)&res);
+        if (SUCCEEDED(hr) && dd && res) {
+            BOOL disc = TRUE;
+            HRESULT h1 = IDXGIDevice2_OfferResources(dd, 1, &res, DXGI_OFFER_RESOURCE_PRIORITY_NORMAL);
+            HRESULT h2 = IDXGIDevice2_ReclaimResources(dd, 1, &res, &disc);
+            printf("    w7g OfferResources: hr=0x%08lX ReclaimResources: hr=0x%08lX discarded %d\n", (unsigned long)h1,
+                   (unsigned long)h2, disc);
+            if (FAILED(h1) || FAILED(h2)) misc = 0;
+        } else {
+            printf("    w7g Offer/Reclaim: no IDXGIDevice2 (hr=0x%08lX)\n", (unsigned long)hr);
+        }
+        if (res) IDXGIResource_Release(res);
+        if (dd) IDXGIDevice2_Release(dd);
+    }
+    /* shared texture: same device, then a second device */
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &sh);
+    printf("    w7g CreateTexture2D shared BGRA: hr=0x%08lX\n", (unsigned long)hr);
+    if (sh && SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)sh, NULL, &rtv2))) {
+        IDXGIResource *res = NULL;
+        HANDLE h = NULL;
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv2, green);
+        ID3D11DeviceContext_Flush(ctx);
+        if (SUCCEEDED(ID3D11Texture2D_QueryInterface(sh, &IID_IDXGIResource, (void **)&res))) {
+            hr = IDXGIResource_GetSharedHandle(res, &h);
+            printf("    w7g GetSharedHandle: hr=0x%08lX handle %p\n", (unsigned long)hr, h);
+            IDXGIResource_Release(res);
+        }
+        if (h) {
+            int ng = 0;
+            hr = ID3D11Device_OpenSharedResource(dev, h, &IID_ID3D11Texture2D, (void **)&op);
+            printf("    w7g OpenSharedResource (same device): hr=0x%08lX\n", (unsigned long)hr);
+            if (op && ReadTex(dev, ctx, op, px)) {
+                for (int i = 0; i < 64 * 64; i++) if (px[i] == 0xFF00FF00u) ng++;
+                share = ng == 4096 ? 1 : -1;
+            }
+            printf("    w7g opened texture: green %d of 4096\n", ng);
+            {
+                static const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+                ID3D11Device *dev2 = NULL;
+                ID3D11DeviceContext *ctx2 = NULL;
+                hr = D3D11CreateDevice((IDXGIAdapter *)a, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, &fl, 1, D3D11_SDK_VERSION, &dev2,
+                                       NULL, &ctx2);
+                printf("    w7g second device: hr=0x%08lX\n", (unsigned long)hr);
+                if (dev2) {
+                    hr = ID3D11Device_OpenSharedResource(dev2, h, &IID_ID3D11Texture2D, (void **)&op2);
+                    printf("    w7g OpenSharedResource (second device): hr=0x%08lX\n", (unsigned long)hr);
+                    if (op2 && ReadTex(dev2, ctx2, op2, px)) {
+                        int g2 = 0;
+                        for (int i = 0; i < 64 * 64; i++) if (px[i] == 0xFF00FF00u) g2++;
+                        printf("    w7g second device sees green %d of 4096 (0 expected: contents not shared yet)\n", g2);
+                    }
+                    share2 = op2 ? 1 : -1;
+                    if (op2) ID3D11Texture2D_Release(op2);
+                    ID3D11DeviceContext_Release(ctx2);
+                    ID3D11Device_Release(dev2);
+                }
+            }
+        }
+    }
+    if (op) ID3D11Texture2D_Release(op);
+    if (rtv2) ID3D11RenderTargetView_Release(rtv2);
+    if (sh) ID3D11Texture2D_Release(sh);
+    if (rtv) ID3D11RenderTargetView_Release(rtv);
+    if (tex) ID3D11Texture2D_Release(tex);
+    if (c1) ID3D11DeviceContext1_Release(c1);
+    if (clearview == 1 && share == 1 && share2 == 1 && misc)
+        printf("D3D W7G RESULT PASS (ClearView, Discard, SO targets, offer/reclaim, shared texture on the same and a second device)\n");
+    else
+        printf("D3D W7G RESULT FAIL (clearview %d, same-device share %d, second-device open %d, offer/reclaim %d)\n", clearview,
+               share, share2, misc);
+    fflush(stdout);
+}
+
 typedef HRESULT(WINAPI *PFN_CF1)(REFIID, void **);
 typedef HRESULT(WINAPI *PFN_CD)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT,
                                 ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
@@ -707,7 +847,7 @@ static int TryDevice(IDXGIAdapter1 *a, const char *tag)
     if (SUCCEEDED(hr)) printf(" feature_level=%s", FlName(got));
     printf("\n");
     fflush(stdout);
-    if (SUCCEEDED(hr) && g_work) { Work(dev, ctx); Triangle(dev, ctx); TexDepth(dev, ctx); Compute(dev, ctx); }
+    if (SUCCEEDED(hr) && g_work) { Work(dev, ctx); Triangle(dev, ctx); TexDepth(dev, ctx); Compute(dev, ctx); W7g(dev, ctx, a); }
     if (ctx) ID3D11DeviceContext_Release(ctx);
     if (dev) ID3D11Device_Release(dev);
     if (SUCCEEDED(hr)) printf("    device released\n");
@@ -725,7 +865,7 @@ int main(int argc, char **argv)
     }
     IDXGIFactory1 *f = NULL;
     HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f);
-    printf("d3dprobe 0.9.0 (W6g)\n");
+    printf("d3dprobe 0.10.0 (W7g)\n");
     if (FAILED(hr)) { printf("CreateDXGIFactory1 failed hr=0x%08lX\n", (unsigned long)hr); return 1; }
     int found = 0, created = 0;
     for (UINT i = 0; ; i++) {

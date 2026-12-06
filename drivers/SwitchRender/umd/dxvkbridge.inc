@@ -172,6 +172,9 @@ static UINT DxgiToDdiFormat(UINT f)
     }
 }
 
+static UINT ShareRegister(ID3D11Resource *res);   /* W7g: stubbridge.inc */
+static void ShareForget(ID3D11Resource *res);
+
 static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOURCE *a, HANDLE hRt)
 {
     D3DDDICB_ALLOCATE cb;
@@ -187,6 +190,7 @@ static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOU
     pd.Pitch = w * 4;
     pd.Format = DxgiToDdiFormat((UINT)a->Format);
     pd.Size = (UINT64)pd.Pitch * pd.Height;
+    pd.Reserved = ShareRegister(r->Res);   /* W7g: OpenResource finds the DXVK resource */
     memset(&ai, 0, sizeof(ai));
     ai.pPrivateDriverData = &pd;
     ai.PrivateDriverDataSize = sizeof(pd);
@@ -310,6 +314,7 @@ static VOID APIENTRY BrDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOU
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RES *r = RES(hResource);
+    if (r->KmAlloc) ShareForget(r->Res);
     if (r->Res) ID3D11Resource_Release(r->Res);
     r->Res = NULL;
     if (r->KmAlloc && d->Kt && d->Kt->pfnDeallocateCb) {
@@ -434,6 +439,7 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
 #include "drawbridge.inc"   /* W6e: shaders, input layout, states, draws */
 #include "computebridge.inc"   /* W6g: compute, UAVs, tessellation, indirect */
 #include "presentbridge.inc"   /* W7a: DXGI present / blt (logging) */
+#include "stubbridge.inc"   /* W7g: OpenResource, ClearView, Discard, SO targets, offer/reclaim */
 
 /* Called by CreateDevice after the stub tables are filled. */
 static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
@@ -465,6 +471,7 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     DrawBridgeInstall(f);
     ComputeBridgeInstall(f);
     PresentBridgeInstall(a->DXGIBaseDDI.pDXGIDDIBaseFunctions4);
+    StubBridgeInstall(f, a->DXGIBaseDDI.pDXGIDDIBaseFunctions4);
     /* every Map slot (staging, dynamic, ...) and every Unmap slot */
     for (i = 0; i < SWR_NDEV; i++) {
         const char *n = g_devNames[i];

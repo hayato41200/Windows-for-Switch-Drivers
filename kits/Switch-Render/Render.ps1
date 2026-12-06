@@ -15,6 +15,9 @@
   -Mode Tdr     : kmttest.exe -v -tdr (a submission that never completes), then
                   kmttest.exe -v again to show recovery. 0.18.0 (T2): the driver cleans
                   the hang up itself after 1.5 s, before Windows' TDR fires.
+  -Mode App     : 0.19.0+ (W7f): start Windows Terminal, Notepad and Paint one at a time
+                  with only that program allowed on swrumd.dll (running ones are skipped),
+                  capture each window to a PNG and log what swrumd.dll was asked to do.
   -Mode D3D     : 0.7.0+ (W6a): run d3dprobe.exe (DXGI adapter list + D3D11CreateDevice on
                   the switchrender adapter) and log the calls swrumd.dll recorded in
                   C:\Users\Public\swrumd.log.
@@ -24,7 +27,7 @@
 
   Log: C:\SwitchWOA-Render.txt
 #>
-param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'SendLogs')][string]$Mode)
+param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'SendLogs')][string]$Mode)
 
 $ErrorActionPreference = 'Continue'
 $Sys = Join-Path $env:windir 'Sysnative'
@@ -66,6 +69,8 @@ function Send-Logs {
       Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir ('dxvk-' + $_.Name)) -Force -ErrorAction SilentlyContinue }
       Get-ChildItem 'C:\Users\Public\swrdirect' -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir ('dxvk-direct-' + $_.Name)) -Force -ErrorAction SilentlyContinue }
       Get-ChildItem 'C:\Users\Public' -Filter 'swgpu-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir $_.Name) -Force -ErrorAction SilentlyContinue }
+      Get-ChildItem 'C:\Users\Public' -Filter 'swr-app-*.png' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir $_.Name) -Force -ErrorAction SilentlyContinue }
+      foreach ($n in 'WindowsTerminal', 'Notepad', 'mspaint') { Get-ChildItem 'C:\Users\Public' -Filter ($n + '_*.log') -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir ('dxvk-' + $_.Name)) -Force -ErrorAction SilentlyContinue } }
       if (Test-Path $SeqFile) { Copy-Item $SeqFile (Join-Path $dir 'switchrender-seq.bin') -Force -ErrorAction SilentlyContinue }
       Set-Content -Path (Join-Path $dir 'LAST-Render.txt') -Value ("$Mode  " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding ascii
       Write-Host ('Logs sent to ' + $dir) -ForegroundColor Green
@@ -563,7 +568,7 @@ function Invoke-D3D {
   Log '--- d3dprobe.exe'
   $out = & $exe -work 2>&1
   $code = $LASTEXITCODE
-  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|w6f .*(hr=0x[89A-F]|magenta|query)|w6g .*(hr=0x[89A-F]|wrong|green|mip|parts)') { $Summary.Add("d3d: $l") } }
+  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|w6f .*(hr=0x[89A-F]|magenta|query)|w6g .*(hr=0x[89A-F]|wrong|green|mip|parts)|w7g ') { $Summary.Add("d3d: $l") } }
   Sum ("d3d: d3dprobe exit code {0}" -f $code)
   $txt = ($out | ForEach-Object { "$_" }) -join "`n"
   if ($txt -match 'D3D WORK RESULT: texture') { Sum 'W6C DEVICE RESULT PASS (the D3D11 device was created and texture, view, clear and flush reached swrumd.dll)' }
@@ -581,6 +586,10 @@ function Invoke-D3D {
   if ($txt -match 'D3D COMPUTE RESULT PASS') { Sum 'W6G COMPUTE RESULT PASS (compute, UAVs, tessellation, indirect draw and GenMips through swrumd.dll)' }
   elseif ($txt -match 'D3D COMPUTE RESULT FAIL [(]wrong') { Sum 'W6G COMPUTE RESULT FAIL (ran, wrong results; see the w6g parts line)' }
   else { Sum 'W6G COMPUTE RESULT FAIL (not run; see the w6g lines and swrumd.log)' }
+  # 0.20.0 (W7g): the calls Terminal / Notepad / Paint made in W7f.
+  if ($txt -match 'D3D W7G RESULT PASS') { Sum 'W7G CALLS RESULT PASS (ClearView, Discard, SO targets, offer/reclaim, shared texture opened on the same and a second device)' }
+  elseif ($txt -match 'D3D W7G RESULT FAIL') { Sum ('W7G CALLS RESULT FAIL (' + ([regex]::Match($txt, 'D3D W7G RESULT FAIL \(([^)]*)\)').Groups[1].Value) + '; see the w7g lines)') }
+  else { Sum 'W7G CALLS RESULT FAIL (not run; see the w7g lines and swrumd.log)' }
   # 0.13.0 (W7b): d3dh6w -blt = blt-model swap chain, shown by the UMD's CPU present.
   # 0.12.0 (W7a): the H6 tests through the D3D11 runtime + swrumd.dll (-swr = switchrender adapter).
   # d3dh6 draws offscreen and reads back; d3dh6w presents a swap chain in a window and then reads
@@ -636,6 +645,110 @@ function Invoke-D3D {
     else { Sum 'W6B DEVICE RESULT FAIL (the runtime closed the adapter before CalcPrivateDeviceSize with every version list)' }
   } else {
     Sum 'W6A UMD RESULT: swrumd.dll wrote no log (the D3D runtime did not load it)'
+  }
+}
+
+# W7f (0.19.0): real programs on swrumd.dll, one at a time. Only the program under
+# test is listed in swrumd-allow.txt; programs that are already running are skipped
+# (never touched). The program is started, given 15 s, its window is captured to a
+# PNG, then it is closed (only the process this mode started).
+$AppCapSrc = @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Runtime.InteropServices;
+public static class SwrCap {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public static string Grab(IntPtr h, string path) {
+    RECT r;
+    if (!GetWindowRect(h, out r)) return "no window rectangle";
+    int w = r.R - r.L, hh = r.B - r.T;
+    if (w <= 0 || hh <= 0) return "empty window rectangle";
+    using (Bitmap bmp = new Bitmap(w, hh)) {
+      using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.L, r.T, 0, 0, new Size(w, hh));
+      bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+      HashSet<int> set = new HashSet<int>();
+      for (int y = 0; y < hh; y += 4) for (int x = 0; x < w; x += 4) set.Add(bmp.GetPixel(x, y).ToArgb());
+      return string.Format("{0}x{1} at {2},{3}, {4} colors", w, hh, r.L, r.T, set.Count);
+    }
+  }
+}
+'@
+$AllowFile = 'C:\Users\Public\swrumd-allow.txt'
+
+function Invoke-OneApp([string]$Label, [string]$Start, [string]$Proc) {
+  Log ''
+  Log ("--- app {0}: start {1}, process {2}.exe" -f $Label, $Start, $Proc)
+  $before = @(Get-Process -Name $Proc -ErrorAction SilentlyContinue)
+  if ($before.Count -gt 0) {
+    Sum ("W7F APP {0} SKIPPED ({1}.exe is already running; close it and run App.cmd again to include it)" -f $Label, $Proc)
+    return
+  }
+  Set-Content -Path $AllowFile -Value ($Proc + '.exe') -Encoding ascii
+  $mark = 0
+  if (Test-Path $UmdLog) { $mark = @(Get-Content $UmdLog).Count }
+  try { Start-Process -FilePath $Start | Out-Null } catch { Sum ("W7F APP {0} FAIL (could not start: {1})" -f $Label, $_.Exception.Message); return }
+  $p = $null
+  for ($i = 0; $i -lt 40 -and -not $p; $i++) {
+    Start-Sleep -Milliseconds 500
+    $p = Get-Process -Name $Proc -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+  }
+  if (-not $p) {
+    Sum ("W7F APP {0} FAIL (no window within 20 s)" -f $Label)
+  } else {
+    Log ("  window '{0}' pid {1}; waiting 15 s" -f $p.MainWindowTitle, $p.Id)
+    [void][SwrCap]::SetForegroundWindow($p.MainWindowHandle)
+    Start-Sleep -Seconds 15
+    $p.Refresh()
+    $png = 'C:\Users\Public\swr-app-' + $Label + '.png'
+    $cap = 'not captured'
+    try { if (-not $p.HasExited) { [void][SwrCap]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep -Milliseconds 500; $cap = [SwrCap]::Grab($p.MainWindowHandle, $png) } else { $cap = 'the program exited' } } catch { $cap = 'capture failed: ' + $_.Exception.Message }
+    Sum ("W7F APP {0} WINDOW: {1}" -f $Label, $cap)
+  }
+  # swrumd.log lines written by this program.
+  $lines = @()
+  if (Test-Path $UmdLog) { $all = @(Get-Content $UmdLog); if ($all.Count -gt $mark) { $lines = @($all[$mark..($all.Count - 1)] | Where-Object { $_ -match (' ' + [regex]::Escape($Proc) + '\.exe: ') }) } }
+  $open = @($lines | Where-Object { $_ -match 'OpenAdapter' }).Count
+  $dev = @($lines | Where-Object { $_ -match ': CreateDevice ->' }).Count
+  $pres = @($lines | Where-Object { $_ -match 'Present' }).Count
+  $stubs = @($lines | Where-Object { $_ -match ': (dev|dxgi) \w+ #1$' -and $_ -notmatch ': dev Calc' } | ForEach-Object { ($_ -split ': ')[-1] -replace ' #1$', '' })
+  Sum ("W7F APP {0} UMD: {1} log lines, OpenAdapter {2}x, CreateDevice {3}x, present lines {4}" -f $Label, $lines.Count, $open, $dev, $pres)
+  if ($stubs.Count -gt 0) { Sum ("W7F APP {0} STUBS CALLED: {1}" -f $Label, ($stubs -join ', ')) }
+  foreach ($l in $lines) { if ($l -match 'hr=0x[89A-F]|-> 0x[89A-F]|fail|error|refused|E_') { $Summary.Add(("app {0}: {1}" -f $Label, $l)) } }
+  Log ("  swrumd.log lines from {0}.exe: {1} (first 400 below)" -f $Proc, $lines.Count)
+  foreach ($l in @($lines | Select-Object -First 400)) { Log "  $l" }
+  foreach ($dl in @(Get-ChildItem 'C:\Users\Public' -Filter ($Proc + '_*.log') -ErrorAction SilentlyContinue)) {
+    Log ('  --- DXVK log ' + $dl.FullName)
+    foreach ($l in @(Get-Content $dl.FullName -TotalCount 120)) { Log "    $l"; if ($l -match '^err:') { $Summary.Add(("app {0} dxvk: {1}" -f $Label, $l)) } }
+  }
+  # Close only what this mode started.
+  foreach ($q in @(Get-Process -Name $Proc -ErrorAction SilentlyContinue)) {
+    try { [void]$q.CloseMainWindow() } catch { }
+  }
+  Start-Sleep -Seconds 3
+  foreach ($q in @(Get-Process -Name $Proc -ErrorAction SilentlyContinue)) {
+    try { Stop-Process -Id $q.Id -Force -ErrorAction Stop; Log ("  stopped {0}.exe pid {1}" -f $Proc, $q.Id) } catch { }
+  }
+  Remove-Item $AllowFile -Force -ErrorAction SilentlyContinue
+}
+
+function Invoke-App {
+  $umd = Join-Path $Sys 'swrumd.dll'
+  if (-not (Test-Path $umd)) { Sum 'swrumd.dll is NOT in System32 (run Install.cmd first)'; return }
+  try { Add-Type -TypeDefinition $AppCapSrc -ReferencedAssemblies System.Drawing; [void][SwrCap]::SetProcessDPIAware() } catch { Sum ('window capture unavailable: ' + $_.Exception.Message) }
+  Remove-Item $UmdLog -Force -ErrorAction SilentlyContinue
+  Remove-Item 'C:\Users\Public\swr-app-*.png' -Force -ErrorAction SilentlyContinue
+  foreach ($n in 'WindowsTerminal', 'Notepad', 'mspaint') { Remove-Item ('C:\Users\Public\' + $n + '_*.log') -Force -ErrorAction SilentlyContinue }
+  try {
+    Invoke-OneApp 'terminal' 'wt.exe' 'WindowsTerminal'
+    Invoke-OneApp 'notepad' 'notepad.exe' 'Notepad'
+    Invoke-OneApp 'paint' 'mspaint.exe' 'mspaint'
+  } finally {
+    Remove-Item $AllowFile -Force -ErrorAction SilentlyContinue
+    Log ('swrumd-allow.txt removed: ' + (-not (Test-Path $AllowFile)))
   }
 }
 
@@ -735,6 +848,10 @@ switch ($Mode) {
     Show-Status
     Invoke-D3D
     Show-Status
+  }
+  'App' {
+    Show-Status
+    Invoke-App
   }
   'Probe' {
     Invoke-Probe
