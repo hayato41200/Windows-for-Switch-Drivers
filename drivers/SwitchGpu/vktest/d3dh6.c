@@ -7,6 +7,7 @@
  *      Vulkan UBO in DXVK), proving the value was read
  * Shaders are compiled at run time with the system d3dcompiler_47.dll.
  * Writes C:\SwitchWOA-D3D.png and prints "H6 RESULT PASS" when both pass.
+ * -swr: the switchrender adapter through the D3D11 runtime + swrumd.dll (W7a).
  * SPDX-License-Identifier: MIT
  */
 #define COBJMACROS
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #define W 256
 #define H 256
@@ -200,7 +202,32 @@ static int check(const uint8_t *pix, int moved)
    return ok;
 }
 
-int main(void)
+/* -swr (W7a): use the switchrender adapter ("Nintendo Switch GPU") through the
+ * Windows D3D11 runtime and swrumd.dll instead of the default adapter.
+ * *wanted is set when -swr was given; NULL then means "not found". */
+static IDXGIAdapter *swr_adapter(int argc, char **argv, int *wanted)
+{
+   IDXGIFactory1 *f = NULL;
+   IDXGIAdapter1 *a = NULL;
+   *wanted = 0;
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], "-swr"))
+         *wanted = 1;
+   if (!*wanted || FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f)))
+      return NULL;
+   for (UINT i = 0; IDXGIFactory1_EnumAdapters1(f, i, &a) == S_OK; i++) {
+      DXGI_ADAPTER_DESC1 d;
+      if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d)) && wcsstr(d.Description, L"Nintendo Switch GPU")) {
+         IDXGIFactory1_Release(f);
+         return (IDXGIAdapter *)a;
+      }
+      IDXGIAdapter1_Release(a);
+   }
+   IDXGIFactory1_Release(f);
+   return NULL;
+}
+
+int main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
    char path[MAX_PATH];
@@ -216,7 +243,15 @@ int main(void)
 
    D3D_FEATURE_LEVEL fl = 0;
    const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_0 };
-   HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, want, 1, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+   int swr = 0;
+   IDXGIAdapter *adapter = swr_adapter(argc, argv, &swr);
+   if (swr && !adapter) {
+      printf("H6: -swr: switchrender adapter not found\n");
+      printf("H6 RESULT FAIL\n");
+      return 1;
+   }
+   HRESULT hr = D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL, 0, want, 1,
+                                  D3D11_SDK_VERSION, &dev, &fl, &ctx);
    if (FAILED(hr)) {
       printf("H6: D3D11CreateDevice failed: 0x%08lX\n", (unsigned long)hr);
       printf("H6 RESULT FAIL\n");

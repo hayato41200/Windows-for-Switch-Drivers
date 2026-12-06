@@ -18,6 +18,7 @@ param(
   [string[]]$ExtraIncludes = @(),   # searched after the WDK 10.0.19041 headers (e.g. km\spb\1.0)
   [string]$Wdk = '10.0.19041.0',   # switchwlan (WiFiCx/NetAdapterCx) builds against 10.0.26100.0
   [string]$Ntddi = '0x0A000008',   # 0x0A00000C = Windows 11 22H2 (NTDDI_WIN10_NI)
+  [string[]]$ExtraFiles = @(),      # copied next to the .sys before Inf2Cat (e.g. a user-mode driver DLL); .dll files are signed
   [switch]$NoSign,
   [switch]$Wdm                      # plain WDM driver (DriverEntry, no KMDF), e.g. an sdport miniport
 )
@@ -93,6 +94,10 @@ if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A) { throw 'output is not a PE file' }
 if ($Inf) {
   Copy-Item $Inf (Join-Path $OutDir (Split-Path $Inf -Leaf)) -Force
 }
+foreach ($f in $ExtraFiles) {
+  if (-not (Test-Path $f)) { throw "extra file missing: $f" }
+  Copy-Item $f (Join-Path $OutDir (Split-Path $f -Leaf)) -Force
+}
 if ($NoSign) { Write-Host "Built (unsigned): $sys"; return }
 
 # Test certificate (created once; the .cer is installed on the Switch).
@@ -106,6 +111,12 @@ Export-Certificate -Cert $cert -FilePath (Join-Path $CertDir 'SwitchWOA-Test.cer
 
 & $SignTool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My $sys
 if ($LASTEXITCODE -ne 0) { throw 'signtool failed (sys)' }
+foreach ($f in $ExtraFiles) {
+  if ($f -like '*.dll') {
+    & $SignTool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My (Join-Path $OutDir (Split-Path $f -Leaf))
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed ($f)" }
+  }
+}
 if ($Inf) {
   & $Inf2Cat "/driver:$OutDir" '/os:10_VB_ARM64' '/uselocaltime' | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Inf2Cat failed' }
