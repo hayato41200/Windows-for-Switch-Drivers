@@ -20,7 +20,7 @@ cl /nologo /c /W4 /wd4100 /wd4324 /wd4005 /O2 /Gy /GS /EHsc /std:c++17 /DUNICODE
 link /nologo /DLL /OUT:"%OUT%\switchidd.dll" "%OUT%\obj\SwitchIdd.obj" ^
   "%KIT%\Lib\%VER%\um\arm64\iddcx\1.4\iddcxstub.lib" ^
   "%KIT%\Lib\wdf\umdf\arm64\2.25\WdfDriverStubUm.lib" ^
-  d3d11.lib dxgi.lib avrt.lib kernel32.lib user32.lib ntdll.lib || exit /b 1
+  d3d11.lib dxgi.lib avrt.lib gdi32.lib kernel32.lib user32.lib ntdll.lib || exit /b 1
 rmdir /s /q "%OUT%\obj"
 del /q "%OUT%\*.lib" "%OUT%\*.exp" 2>nul
 copy /y "%SRC%switchidd.inf" "%OUT%\" >nul || exit /b 1

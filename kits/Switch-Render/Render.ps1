@@ -41,7 +41,7 @@
 
   Log: C:\SwitchWOA-Render.txt
 #>
-param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'Idd', 'Perf', 'Fault', 'SendLogs')][string]$Mode)
+param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'Idd', 'Perf', 'Fault', 'Panel', 'SendLogs')][string]$Mode)
 
 $ErrorActionPreference = 'Continue'
 $Sys = Join-Path $env:windir 'Sysnative'
@@ -969,6 +969,47 @@ function Get-ScreenNames {
 
 # Runs anim.ps1 on the given screen for $Seconds and logs, every 30 s: the IDD fps (last
 # "stat" line of swidd.log), DWM and whole-system CPU, the animated window's own fps.
+# 0.26.1 (W8b3a v2): when DWM loses the GPU (swrumd "GPU wait gave up") the desktop
+# freezes. In Panel mode the kit stops early, removes the IDD and restarts dwm.exe so
+# the Switch's screen comes back without a reboot.
+$script:GuardOn = $false
+$script:GuardBase = 0
+$script:GuardHit = $false
+function Get-GaveUpCount {
+  if (Test-Path $UmdLog) { return @(Select-String -Path $UmdLog -Pattern 'GPU wait gave up' -SimpleMatch -ErrorAction SilentlyContinue).Count }
+  return 0
+}
+function Test-Guard {
+  if (-not $script:GuardOn) { return $false }
+  if ($script:GuardHit) { return $true }
+  $n = Get-GaveUpCount
+  if ($n -gt $script:GuardBase) {
+    $script:GuardHit = $true
+    Sum ("W8B3 GUARD: DWM lost the GPU (GPU wait gave up +{0}); stopping early, the screen will come back" -f ($n - $script:GuardBase))
+    return $true
+  }
+  return $false
+}
+function Wait-Guarded([int]$Seconds) {
+  for ($w = 0; $w -lt $Seconds; $w += 5) {
+    Start-Sleep -Seconds 5
+    if (Test-Guard) { return $true }
+  }
+  return $false
+}
+function Restart-Dwm {
+  $d = @(Get-Process dwm -ErrorAction SilentlyContinue)
+  foreach ($q in $d) {
+    try { Stop-Process -Id $q.Id -Force -ErrorAction Stop; Log ("  stopped dwm.exe pid {0} (Windows starts it again)" -f $q.Id) } catch { Log ("  could not stop dwm.exe: {0}" -f $_.Exception.Message) }
+  }
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Seconds 1
+    $n = @(Get-Process dwm -ErrorAction SilentlyContinue | Where-Object { $d.Id -notcontains $_.Id })
+    if ($n.Count) { Sum ("W8B3 GUARD: dwm.exe restarted (pid {0})" -f $n[0].Id); return }
+  }
+  Sum 'W8B3 GUARD: dwm.exe did not come back in 20 s'
+}
+
 function Invoke-PerfRun([string]$Tag, [int]$Seconds, [string]$Target, [string]$IddLog, [string]$Exclude = '', [string]$Snap = '') {
   $animOut = Join-Path $IddDir ("anim-{0}.txt" -f $Tag)
   Remove-Item $animOut -Force -ErrorAction SilentlyContinue
@@ -982,7 +1023,7 @@ function Invoke-PerfRun([string]$Tag, [int]$Seconds, [string]$Target, [string]$I
   $restarts = 0
   $rows = New-Object System.Collections.Generic.List[object]
   for ($e = 30; $e -le $Seconds; $e += 30) {
-    Start-Sleep -Seconds 30
+    if ($script:GuardOn) { if (Wait-Guarded 30) { break } } else { Start-Sleep -Seconds 30 }
     $s1 = Get-SysTimes; $d1 = Get-DwmCpu; $t1 = Get-Date
     $ms = ($t1 - $tA).TotalMilliseconds
     $busy = 0.0
@@ -1018,13 +1059,16 @@ function Invoke-PerfRun([string]$Tag, [int]$Seconds, [string]$Target, [string]$I
   Sum ("W8B2 {0} AVERAGE over {1} s: idd {2:N1} fps (lowest 30 s {3:N1}, max gap {4} ms), load window {5:N1} fps, DWM CPU {6:N1} %, all CPU {7:N1} %, DWM memory {8}..{9} MB, DWM restarts {10}" -f $Tag, ($rows.Count * 30), (& $avg 'Idd'), (& $mn 'Idd'), (& $mx 'Gap'), (& $avg 'Anim'), (& $avg 'Dwm'), (& $avg 'All'), (& $mn 'Mb'), (& $mx 'Mb'), $restarts)
 }
 
-function Invoke-IddPhase([string]$Tag, [string]$Cfg, [int]$Seconds, [int]$PerfSeconds = 0, [string]$Exclude = '', [switch]$Plain) {
+function Invoke-IddPhase([string]$Tag, [string]$Cfg, [int]$Seconds, [int]$PerfSeconds = 0, [string]$Exclude = '', [switch]$Plain, [int]$HoldSeconds = 0) {
   Log ''
   Log ("=== IDD phase {0}: {1}" -f $Tag, $Cfg)
   $logFile = Join-Path $IddDir 'swidd.log'
   Remove-Item $logFile, (Join-Path $IddDir 'frame.bmp') -Force -ErrorAction SilentlyContinue
   Set-Content -Path (Join-Path $IddDir 'config.txt') -Value $Cfg -Encoding ascii
   $t0 = Get-Date
+  $script:GuardOn = $HoldSeconds -gt 0
+  $script:GuardBase = Get-GaveUpCount
+  $script:GuardHit = $false
   try {
     Remove-Idd
     $r = [SwoaRender]::CreateRootDevice($IddHwId)
@@ -1059,13 +1103,27 @@ function Invoke-IddPhase([string]$Tag, [string]$Cfg, [int]$Seconds, [int]$PerfSe
           Log '  display paths after extend:'
           foreach ($l in [SwoaRender]::Paths()) { Log "    $l" }
         }
-        if ($PerfSeconds -gt 0 -and $Plain) { Invoke-PerfRun $Tag $PerfSeconds 'new' $logFile $Exclude; break }
+        if ($PerfSeconds -gt 0 -and $Plain) {
+          Invoke-PerfRun $Tag $PerfSeconds 'new' $logFile $Exclude
+          # 0.26.0 (W8b3a): time to look at the Switch's screen and try the desktop.
+          if ($HoldSeconds -gt 0) {
+            Log ("  the GPU desktop stays on the Switch's screen for {0} s more (try it: mouse, windows, Start menu)" -f $HoldSeconds)
+            for ($h = 30; $h -le $HoldSeconds -and -not $script:GuardHit; $h += 30) {
+              if (Wait-Guarded 30) { break }
+              $pl = @(Get-Content $logFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'panel \d+ s:' } | Select-Object -Last 1)
+              Log ("  hold {0,3} s: {1}" -f $h, ($pl -join ''))
+            }
+          }
+          break
+        }
         if ($PerfSeconds -gt 0) { Invoke-PanelExperiment $Tag $logFile $Exclude; break }
       }
     }
     foreach ($d in Get-IddDevices) { Log ("IDD device {0}: status {1}, problem {2}" -f $d.InstanceId, $d.Status, (Get-Problem $d.InstanceId)) }
   } finally {
     Remove-Idd
+    if ($script:GuardOn -and (Test-Guard)) { Restart-Dwm }
+    $script:GuardOn = $false
   }
   $il = @()
   if (Test-Path $logFile) { $il = @(Get-Content $logFile) }
@@ -1099,8 +1157,17 @@ function Invoke-IddPhase([string]$Tag, [string]$Cfg, [int]$Seconds, [int]$PerfSe
   } catch { }
 }
 
-function Invoke-Idd([switch]$Perf, [switch]$Fault) {
-  if ($Fault) { $Perf = [switch]$true }
+function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
+  if ($Fault -or $Panel) { $Perf = [switch]$true }
+  if ($Panel) {
+    # 0.26.0 (W8b3a): switchdisplay 1.11.0 takes the IDD frames (escape 'SWDF').
+    $dv = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\switchdisplay\Parameters' -ErrorAction SilentlyContinue).Version
+    Sum ('switchdisplay version 0x{0:X}' -f [uint32]$dv)
+    if ($null -eq $dv -or [uint32]$dv -lt 0x10B01) {
+      Sum 'W8B3 STOPPED: switchdisplay is older than 1.11.1. Install the Switch-Display 1.11.1 kit (Install.cmd there), restart, then Install.cmd and Panel.cmd here.'
+      return
+    }
+  }
   $umd = Join-Path $Sys 'swrumd.dll'
   if (-not (Test-Path $umd)) { Sum 'swrumd.dll is NOT in System32 (run Install.cmd first)'; return }
   # 0.24.1: the kit's swrumd.dll must be the one installed (0.24.0 ran with the old one).
@@ -1145,7 +1212,22 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault) {
       return
     }
     foreach ($n in 'FastPresents', 'FastFlags', 'Jobs', 'SubmitFlagsOr') { Remove-ItemProperty -Path $Key -Name $n -ErrorAction SilentlyContinue }
-    if ($Fault) {
+    if ($Panel) {
+      $rc0 = Show-GpuRecovery 'start' $null
+      $scr = (Get-ScreenNames) -join ','
+      Log ('screens before the IDD: ' + $scr)
+      Log ''
+      Log '=== W8B3 phase P: the desktop composed on GM20B goes to the Switch screen (60 s load window, then 240 s to try it)'
+      Invoke-IddPhase 'P' ("render=1 edid=1 type=hdmi save=0 panel=1 luid=" + $swl) 320 60 $scr -Plain -HoldSeconds 240
+      [void](Show-GpuRecovery 'P' $rc0)
+      $dk = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\switchdisplay\Parameters' -ErrorAction SilentlyContinue
+      Sum ('W8B3 switchdisplay: IDD frames shown {0}, skipped {1}, errors {2} (last 0x{3:X8}), copy avg {4} us' -f $dk.IddFrames, $dk.IddSkipped, $dk.IddErrors, [uint32]$dk.IddLastStatus, $dk.IddCopyUsAvg)
+      $pl = @(Get-Content (Join-Path $IddDir 'swidd-P.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'panel' })
+      foreach ($l in @($pl | Select-Object -First 6)) { Sum ('W8B3 idd ' + $l) }
+      foreach ($l in @($pl | Select-Object -Last 2)) { Sum ('W8B3 idd ' + $l) }
+      if ([int]$dk.IddFrames -gt 0) { Sum 'W8B3 PANEL RESULT PASS (frames from the GPU desktop reached the Switch screen; check what you saw)' }
+      else { Sum 'W8B3 PANEL RESULT FAIL (no IDD frame reached the Switch screen)' }
+    } elseif ($Fault) {
       Set-Content -Path $DwmFile -Value '40' -Encoding ascii
       $rc0 = Show-GpuRecovery 'start' $null
       $scr = (Get-ScreenNames) -join ','
@@ -1338,6 +1420,10 @@ switch ($Mode) {
   'Fault' {
     Show-Status
     Invoke-Idd -Fault
+  }
+  'Panel' {
+    Show-Status
+    Invoke-Idd -Panel
   }
   'Probe' {
     Invoke-Probe

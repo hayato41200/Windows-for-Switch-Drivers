@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010A01u   /* 1.10.1 */
+#define SWD_VERSION        0x00010B02u   /* 1.11.2 (W8b3a: IDD frames to the panel, tiled rotate) */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 
@@ -336,8 +336,11 @@ static ULONG RegGetDword(PCWSTR Name, ULONG Default)
 #include "swd-flip.inc"
 #include "swd-g2a.inc"
 
+static VOID SwdIddFlushCounters(VOID);   /* swd-idd.inc */
+
 static VOID FlushCounters(PSWD_CONTEXT Ctx)
 {
+    SwdIddFlushCounters();
     if (Ctx->GpuPresent) SwdGpuFlushCounters(Ctx);
     if (Ctx->DoubleBuffer) SwdFlipFlush(Ctx);
     RegPutDword(L"Presents", (ULONG)Ctx->Presents);
@@ -1994,11 +1997,16 @@ NTSTATUS SwdSetPointerShape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETPOINT
     return STATUS_NOT_SUPPORTED;
 }
 
+static VOID SwdPresentForward(PSWD_CONTEXT Ctx, const DXGKARG_PRESENT_DISPLAYONLY *Present,
+                              BOOLEAN Tv, LONG Index, LONG W, LONG H,
+                              D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation,
+                              BOOLEAN IdentityGpu, BOOLEAN Full);
+#include "swd-idd.inc"
+
 static NTSTATUS ImplEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE pEscape)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(pEscape);
-    return STATUS_NOT_SUPPORTED;
+    /* 1.11.0 (W8b3a): SwitchIdd version query and frames */
+    return SwdIddEscape((PSWD_CONTEXT)hAdapter, pEscape);
 }
 
 /* --- VidPN */
@@ -2543,6 +2551,8 @@ NTSTATUS SwdPresentDisplayOnly(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PRESE
     if (!ctx->FbVa || !ctx->Visible[sid] || ctx->SystemDisplay) return STATUS_SUCCESS;
     toPanel = ctx->Active && ctx->PanelSrc == sid;
     toTv = ctx->Extend ? (ctx->TvSrc == sid) : toPanel;   /* without Extend: the 1.3.0 mirror */
+    /* 1.11.0 (W8b3a): the panel shows the IDD picture while its frames arrive */
+    if (toPanel && SwdIddOwnsPanel()) toPanel = FALSE;
     if (!toPanel && !toTv) return STATUS_SUCCESS;
     if (pPresent->BytesPerPixel != 4 || pPresent->Pitch <= 0 || !pPresent->pSource) {
         st = STATUS_INVALID_PARAMETER;
