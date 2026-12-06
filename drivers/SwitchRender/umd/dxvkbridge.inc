@@ -92,6 +92,9 @@ typedef struct SWR_DEV {
     HWND PresWnd;
     void *PresBits;
     UINT PresBitsSize;
+    /* W7c: kernel allocations for shared / displayable resources */
+    HANDLE RtDevice;
+    const D3DDDI_DEVICECALLBACKS *Kt;
 } SWR_DEV;
 _Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
 
@@ -99,6 +102,8 @@ typedef struct SWR_RES {
     ID3D11Resource *Res;
     UINT Dim;
     UINT Samples;       /* W6f: >1 = multisampled (views pick the MS dimensions) */
+    HANDLE RtRes;       /* W7c: runtime resource handle (for DeallocateCb) */
+    D3DKMT_HANDLE KmRes, KmAlloc;   /* W7c: kernel resource / allocation, 0 = none */
 } SWR_RES;
 
 typedef struct SWR_RTV {
@@ -133,6 +138,67 @@ static UINT CpuToD3D11(UINT m)
 static UINT MiscToD3D11(UINT m)
 {
     return m & (0x1 | 0x10 | 0x20 | 0x40 | 0x80);
+}
+
+/* ---- W7c: kernel allocations --------------------------------------------------
+ * Swap chain back buffers of a flip-model swap chain are created SHARED (+
+ * DISPLAYABLE_SURFACE): the runtime then needs a kernel resource to share. The
+ * pixels stay in the DXVK texture; the switchrender allocation (aperture segment)
+ * is the kernel object that carries the size and format. Private data layout =
+ * SWR_ALLOC_DATA in switchrender.c. */
+#define SWR_ALLOC_MAGIC 0x52574153u
+typedef struct SWR_ALLOC_DATA {
+    UINT Magic, Width, Height, Pitch, Format, Reserved;
+    UINT64 Size;
+} SWR_ALLOC_DATA;
+_Static_assert(sizeof(SWR_ALLOC_DATA) == 32, "SwitchRender allocation ABI");
+
+#define SWR_MISC_KERNEL (0x2u | 0x2000u | 0x20000u)   /* SHARED, CROSS_ADAPTER, DISPLAYABLE_SURFACE */
+
+static UINT DxgiToDdiFormat(UINT f)
+{
+    switch (f) {
+    case 28: case 29: return 32;   /* R8G8B8A8 -> D3DDDIFMT_A8B8G8R8 */
+    case 87: case 91: return 21;   /* B8G8R8A8 -> D3DDDIFMT_A8R8G8B8 */
+    case 88: case 93: return 22;   /* B8G8R8X8 -> D3DDDIFMT_X8R8G8B8 */
+    default: return 0;
+    }
+}
+
+static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOURCE *a, HANDLE hRt)
+{
+    D3DDDICB_ALLOCATE cb;
+    D3DDDI_ALLOCATIONINFO ai;
+    SWR_ALLOC_DATA pd;
+    HRESULT hr;
+    UINT w = a->pMipInfoList[0].TexelWidth, h = a->pMipInfoList[0].TexelHeight;
+    if (!d->Kt || !d->Kt->pfnAllocateCb) { Log("bridge: kernel allocation: no AllocateCb"); return; }
+    memset(&pd, 0, sizeof(pd));
+    pd.Magic = SWR_ALLOC_MAGIC;
+    pd.Width = w;
+    pd.Height = h ? h : 1;
+    pd.Pitch = w * 4;
+    pd.Format = DxgiToDdiFormat((UINT)a->Format);
+    pd.Size = (UINT64)pd.Pitch * pd.Height;
+    memset(&ai, 0, sizeof(ai));
+    ai.pPrivateDriverData = &pd;
+    ai.PrivateDriverDataSize = sizeof(pd);
+    if (a->pPrimaryDesc) {
+        ai.VidPnSourceId = a->pPrimaryDesc->VidPnSourceId;
+        ai.Flags.Primary = 1;
+    }
+    memset(&cb, 0, sizeof(cb));
+    cb.hResource = hRt;
+    cb.NumAllocations = 1;
+    cb.pAllocationInfo = &ai;
+    hr = d->Kt->pfnAllocateCb(d->RtDevice, &cb);
+    Log("bridge: kernel allocation %ux%u fmt %u (ddi %u) misc 0x%X%s -> 0x%08lX resource 0x%X allocation 0x%X", w, h,
+        (UINT)a->Format, pd.Format, a->MiscFlags, a->pPrimaryDesc ? " primary" : "", (unsigned long)hr, cb.hKMResource,
+        ai.hAllocation);
+    if (FAILED(hr)) { DevError(d, hr, "AllocateCb"); return; }
+    r->RtRes = hRt;
+    r->KmRes = cb.hKMResource;
+    r->KmAlloc = ai.hAllocation;
 }
 
 static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *a,
@@ -226,15 +292,29 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
     } else {
         Log("bridge: CreateResource dimension %u not done yet", (UINT)a->ResourceDimension);
     }
-    if (FAILED(hr)) DevError(d, hr, "CreateResource");
+    if (FAILED(hr)) { DevError(d, hr, "CreateResource"); return; }
+    if ((a->MiscFlags & SWR_MISC_KERNEL) || a->pPrimaryDesc) {
+        if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D) KernelAllocate(d, r, a, hRt.handle);
+        else Log("bridge: kernel allocation for dimension %u not done", (UINT)a->ResourceDimension);
+    }
 }
 
 static VOID APIENTRY BrDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 {
+    SWR_DEV *d = DEV(hDevice);
     SWR_RES *r = RES(hResource);
-    (void)hDevice;
     if (r->Res) ID3D11Resource_Release(r->Res);
     r->Res = NULL;
+    if (r->KmAlloc && d->Kt && d->Kt->pfnDeallocateCb) {
+        D3DDDICB_DEALLOCATE cb;
+        HRESULT hr;
+        memset(&cb, 0, sizeof(cb));
+        cb.hResource = r->RtRes;
+        hr = d->Kt->pfnDeallocateCb(d->RtDevice, &cb);
+        Log("bridge: kernel deallocation resource 0x%X -> 0x%08lX", r->KmRes, (unsigned long)hr);
+    }
+    r->KmAlloc = 0;
+    r->KmRes = 0;
 }
 
 static VOID APIENTRY BrCreateRenderTargetView(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATERENDERTARGETVIEW *a,
@@ -361,6 +441,8 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     if (FAILED(hr)) return hr;
     d->RtCore = a->hRTCoreLayer;
     d->Cb = a->pUMCallbacks;
+    d->RtDevice = a->hRTDevice.handle;
+    d->Kt = a->pKTCallbacks;
     f->pfnCreateResource = BrCreateResource;
     f->pfnDestroyResource = BrDestroyResource;
     f->pfnCreateRenderTargetView = BrCreateRenderTargetView;

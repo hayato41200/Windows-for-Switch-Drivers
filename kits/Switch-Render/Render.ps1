@@ -586,7 +586,7 @@ function Invoke-D3D {
   # its window back from the screen ("H6W SCREEN ... VISIBLE" = the frames really reached the screen).
   $h6 = @(
     @{ Exe = 'd3dh6.exe'; Args = '-swr'; Tag = 'W7A H6 OFFSCREEN'; Ok = 'H6 RESULT PASS' },
-    @{ Exe = 'd3dh6w.exe'; Args = '-swr'; Tag = 'W7A H6W FLIP WINDOW'; Ok = 'H6W RESULT PASS' },
+    @{ Exe = 'd3dh6w.exe'; Args = '-swr'; Tag = 'W7C H6W FLIP WINDOW'; Ok = 'H6W RESULT PASS' },
     @{ Exe = 'd3dh6w.exe'; Args = '-swr -blt'; Tag = 'W7B H6W BLT WINDOW'; Ok = 'H6W RESULT PASS' }
   )
   foreach ($h in $h6) {

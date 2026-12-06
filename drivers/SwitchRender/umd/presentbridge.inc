@@ -15,8 +15,8 @@ static const char *ResDesc(DXGI_DDI_HRESOURCE h, char *buf, size_t n)
     if (r->Dim == D3D10DDIRESOURCE_TEXTURE2D) {
         D3D11_TEXTURE2D_DESC td;
         ID3D11Texture2D_GetDesc((ID3D11Texture2D *)r->Res, &td);
-        snprintf(buf, n, "%p tex2d %ux%u fmt %u bind 0x%X misc 0x%X", (void *)r, td.Width, td.Height, (UINT)td.Format,
-                 td.BindFlags, td.MiscFlags);
+        snprintf(buf, n, "%p tex2d %ux%u fmt %u bind 0x%X misc 0x%X kernel alloc 0x%X", (void *)r, td.Width, td.Height,
+                 (UINT)td.Format, td.BindFlags, td.MiscFlags, r->KmAlloc);
     } else {
         snprintf(buf, n, "%p dim %u", (void *)r, r->Dim);
     }
