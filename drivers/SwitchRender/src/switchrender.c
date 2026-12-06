@@ -62,7 +62,7 @@ static const GUID SWR_GPU_INTERFACE = { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81
 #define SWR_SELF_RESET_MS  1500u          /* T2: below the TDR delay (2 s by default) */
 #define SWR_QUEUE          256u
 
-#define SWR_VERSION        0x00000700u      /* 0.7.0 (T2: self-handled hang) */
+#define SWR_VERSION        0x00000720u      /* 0.7.2 (W8b2: empty packets complete without a GPU job) */
 #define SWR_TAG            'RwsS'
 #define SWR_SEQ_FILE       L"\\DosDevices\\C:\\switchrender-seq.bin"
 #define SWR_APERTURE_BASE  0x100000000ull   /* GPU logical base of the aperture segment */
@@ -137,6 +137,8 @@ typedef struct _SWR_JOB {
     ULONG Store;
     ULONG Value;
     ULONG Hang;
+    ULONG NoGpu;                            /* 0.7.1: present packet, nothing for the GPU to do */
+    ULONG Flags;                            /* 0.7.2: DXGK_SUBMITCOMMANDFLAGS.Value */
 } SWR_JOB;
 
 typedef struct _SWR_UMD_INFO {
@@ -168,6 +170,9 @@ typedef struct _SWR_ADAPTER {
     volatile LONG SubmittedFence;           /* last fence handed to SubmitCommand */
     volatile LONG CompletedFence;           /* last fence reported as completed */
     volatile LONG LastSubmitFence;          /* T1: newest SubmissionFenceId seen by SubmitCommand */
+    volatile LONG FastPresents;             /* 0.7.1: presents completed without a GPU job */
+    volatile LONG FlagsOr;                  /* 0.7.2: OR of all submit flags seen */
+    volatile LONG Jobs;                     /* 0.7.2: jobs popped by the worker */
     volatile LONG PreemptFence;             /* pending preemption request, 0 = none */
     volatile LONG PreemptReport;            /* preemption fence being reported */
     volatile LONG NotifyFence;              /* value used by the sync callback */
@@ -638,6 +643,10 @@ static VOID SwrWorker(PVOID Context)
             if (a->Hung && !SwrSelfReset(a)) break;   /* T2: jobs behind a hang wait */
             SwrCheckPreempt(a);
             if (!SwrPopJob(a, &j)) break;
+            if ((InterlockedIncrement(&a->Jobs) % 300) == 1) {
+                RegPutDword(L"Jobs", (ULONG)a->Jobs);
+                RegPutDword(L"SubmitFlagsOr", (ULONG)a->FlagsOr);
+            }
             if (j.Hang) {
                 a->HangFence = j.Fence;
                 a->HangSince = KeQueryInterruptTime();
@@ -646,6 +655,15 @@ static VOID SwrWorker(PVOID Context)
                 continue;
             }
             value = j.Value;
+            if (j.NoGpu) {
+                if ((a->FastPresents % 300) == 1) {
+                    RegPutDword(L"FastPresents", (ULONG)a->FastPresents);
+                    RegPutDword(L"FastFlags", j.Flags);
+                }
+                InterlockedExchange(&a->SubmittedFence, (LONG)j.Fence);
+                KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+                continue;
+            }
             if (a->GpuState == 0) {
                 NTSTATUS st = SwrGpuOpen(a);
                 InterlockedExchange(&a->GpuStatus, st);
@@ -1285,7 +1303,7 @@ static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s
 { SwrTrace(31);
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     BOOLEAN hang = FALSE, store = FALSE;
-    ULONG value = 0;
+    ULONG value = 0, recs = 0;
     KIRQL old;
     Count(C_Submit);
     /* Walk the private data of this submission (one SWR_DMA_PRIV per Render call). */
@@ -1297,6 +1315,7 @@ static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s
         for (; p + sizeof(SWR_DMA_PRIV) <= end; p += sizeof(SWR_DMA_PRIV)) {
             const SWR_DMA_PRIV *v = (const SWR_DMA_PRIV *)p;
             if (v->Magic != SWR_PRIV_MAGIC) break;
+            recs++;
             if (v->Hang) hang = TRUE;
             if (v->Store) { store = TRUE; value = v->Value; }
         }
@@ -1310,6 +1329,19 @@ static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s
         j->Store = store;
         j->Value = value;
         j->Hang = hang;
+        /* 0.7.1 (W8b2): a present packet is empty (Present DDI writes nothing) and
+         * DWM's UMD already waited for its GPU work. Running it as a GPU job cost
+         * an EXEC plus switchgpu's 1 ms-sleep polling, i.e. 15.6 ms steps at the
+         * default timer resolution: pfnPresentCb took 45-60 ms and DWM ran at
+         * ~14 fps until some program raised the timer resolution. Complete it
+         * in order on the worker without touching the GPU. */
+        /* 0.7.2: 0.7.1 never saw Flags.Present set (FastPresents stayed 0). Any
+         * packet without a Render record (our Present DDI writes none) has
+         * nothing for the GPU, whatever its flags. */
+        j->Flags = s->Flags.Value;
+        InterlockedOr(&a->FlagsOr, (LONG)s->Flags.Value);
+        j->NoGpu = (recs == 0 && !hang && !store) ? 1u : 0u;
+        if (j->NoGpu) InterlockedIncrement(&a->FastPresents);
         a->QTail++;
     } else {
         InterlockedIncrement(&a->QueueOverflow);

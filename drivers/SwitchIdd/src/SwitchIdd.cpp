@@ -24,10 +24,14 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-#define SWIDD_VERSION "0.1.6"
+#define SWIDD_VERSION "0.1.8"
 #define SWIDD_WIDTH 1280u
 #define SWIDD_HEIGHT 720u
 #define SWIDD_HZ 60u
+
+/* 0.1.8 (W8b2 fault test): config "save=0" never saves a frame, "save=1" saves at 8 s
+   and then every 15 s; without it, 8 s and then every 120 s (0.1.7). */
+static int g_cfgSave = -1;
 
 /* ---- log --------------------------------------------------------------- */
 
@@ -151,6 +155,26 @@ static void SaveBmp(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D
         (td.Width / 16) * td.Height);
 }
 
+/* 0.1.7 (W8b2): frame statistics, one "stat" line every 5 s (also while no frame comes). */
+struct SWIDD_STAT {
+    ULONGLONG T0, Win, Prev, MaxGap;
+    UINT WinFrames;
+    UINT64 DwmFirst, DwmLast;
+};
+
+static void StatTick(SWIDD_STAT *s, ULONGLONG now, UINT frames, UINT pending)
+{
+    if (now - s->Win < 5000) return;
+    ULONGLONG ms = now - s->Win;
+    ULONGLONG idle = s->Prev ? now - s->Prev : now - s->T0;   /* time since the last frame */
+    if (idle > s->MaxGap) s->MaxGap = idle;
+    Log("stat %llu s: frames %u total, %u in %llu ms = %u.%u fps, max gap %llu ms, dwm frame %llu (+%llu), pending waits %u",
+        (now - s->T0) / 1000, frames, s->WinFrames, ms, (UINT)(s->WinFrames * 1000ull / ms),
+        (UINT)((s->WinFrames * 10000ull / ms) % 10), s->MaxGap, (unsigned long long)s->DwmLast,
+        (unsigned long long)(s->DwmLast - s->DwmFirst), pending);
+    s->Win = now; s->WinFrames = 0; s->MaxGap = 0; s->DwmFirst = s->DwmLast;
+}
+
 static DWORD WINAPI SwapChainThread(LPVOID p)
 {
     SWIDD_SWAPCHAIN *sc = (SWIDD_SWAPCHAIN *)p;
@@ -187,6 +211,10 @@ static DWORD WINAPI SwapChainThread(LPVOID p)
     }
     UINT frames = 0, saved = 0, pending = 0;
     ULONGLONG t0 = GetTickCount64(), tLast = t0;
+    /* 0.1.7 (W8b2): frames per 5 s, the longest gap between two frames, and how far
+     * DWM's own frame number moved (DWM frames we did not get = dwm delta - frames). */
+    SWIDD_STAT st = {};
+    st.T0 = st.Win = t0;
     HANDLE waits[2] = { sc->NewFrame, sc->Stop };
     while (dxgiDev && SUCCEEDED(hr)) {
         IDARG_OUT_RELEASEANDACQUIREBUFFER buf = {};
@@ -195,14 +223,21 @@ static DWORD WINAPI SwapChainThread(LPVOID p)
             pending++;
             DWORD w = WaitForMultipleObjects(2, waits, FALSE, 16);
             if (w == WAIT_OBJECT_0 + 1) break;
+            StatTick(&st, GetTickCount64(), frames, pending);
             hr = S_OK;
             continue;
         }
         if (FAILED(hr)) { Log("ReleaseAndAcquireBuffer: hr=0x%08lX", (unsigned long)hr); break; }
         frames++;
         ULONGLONG now = GetTickCount64();
-        /* save one frame after 8 s (desktop drawn by then), then every 20 s */
-        if (buf.MetaData.pSurface && ((saved == 0 && now - t0 > 8000) || (saved > 0 && now - tLast > 20000))) {
+        if (st.Prev && now - st.Prev > st.MaxGap) st.MaxGap = now - st.Prev;
+        st.Prev = now;
+        st.WinFrames++;
+        if (!st.DwmFirst) st.DwmFirst = buf.MetaData.PresentationFrameNumber;
+        st.DwmLast = buf.MetaData.PresentationFrameNumber;
+        /* save one frame after 8 s (desktop drawn by then), then every 120 s (0.1.7: was 20 s) */
+        ULONGLONG every = g_cfgSave == 1 ? 15000 : 120000;
+        if (g_cfgSave != 0 && buf.MetaData.pSurface && ((saved == 0 && now - t0 > 8000) || (saved > 0 && now - tLast > every))) {
             ID3D11Texture2D *tex = NULL;
             if (SUCCEEDED(buf.MetaData.pSurface->QueryInterface(__uuidof(ID3D11Texture2D), (void **)&tex))) {
                 SaveBmp(dev, ctx, tex, buf.MetaData.PresentationFrameNumber);
@@ -213,9 +248,10 @@ static DWORD WINAPI SwapChainThread(LPVOID p)
         }
         if (buf.MetaData.pSurface) buf.MetaData.pSurface->Release();
         hr = IddCxSwapChainFinishedProcessingFrame(sc->SwapChain);
-        if (frames == 1 || frames % 300 == 0)
+        if (frames == 1)
             Log("frames %u in %llu ms (dirty rects of the last %u), pending waits %u", frames, now - t0,
                 buf.MetaData.DirtyRectCount, pending);
+        StatTick(&st, now, frames, pending);
         if (WaitForSingleObject(sc->Stop, 0) == WAIT_OBJECT_0) break;
     }
     Log("swap chain thread ends: frames %u, saved %u, hr=0x%08lX", frames, saved, (unsigned long)hr);
@@ -277,6 +313,11 @@ static void ReadConfig(void)
     if (r) g_cfgRender = r[7] == '1';
     if (e) g_cfgEdid = e[5] == '1';
     g_cfgIndirect = strstr(buf, "type=indirect") != NULL;
+    {
+        const char *sv = strstr(buf, "save=");
+        g_cfgSave = sv ? (sv[5] == '1' ? 1 : 0) : -1;
+        Log("config: save=%d (-1 = default: 8 s, then every 120 s)", g_cfgSave);
+    }
     const char *l = strstr(buf, "luid=");
     g_cfgHaveLuid = false;
     if (l) {

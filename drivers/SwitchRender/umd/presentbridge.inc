@@ -235,10 +235,42 @@ static void KmContextEnsure(SWR_DEV *d, const char *why)
     else d->KmCtxFailed = TRUE;
 }
 
+/* 0.22.0 (W8b2): where a DWM present spends its time, averaged over 300 presents. */
+static struct { LONGLONG Freq, Last, Wait, WaitMax, Cb, CbMax, Gap, GapMax; UINT N; } g_kmT;
+
+static double KmMs(LONGLONG t) { return g_kmT.Freq ? t * 1000.0 / g_kmT.Freq : 0.0; }
+
+static void KmTimes(LONG n, LONGLONG tStart, LONGLONG tWaited, LONGLONG tDone)
+{
+    LONGLONG w = tWaited - tStart, c = tDone - tWaited;
+    if (!g_kmT.Freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_kmT.Freq = f.QuadPart; }
+    if (g_kmT.Last) {
+        LONGLONG g = tStart - g_kmT.Last;
+        g_kmT.Gap += g; if (g > g_kmT.GapMax) g_kmT.GapMax = g;
+    }
+    g_kmT.Last = tStart;
+    g_kmT.Wait += w; if (w > g_kmT.WaitMax) g_kmT.WaitMax = w;
+    g_kmT.Cb += c; if (c > g_kmT.CbMax) g_kmT.CbMax = c;
+    if (++g_kmT.N < 300) return;
+    {
+        double gap = KmMs(g_kmT.Gap) / (g_kmT.N - 1);
+        Log("dxgi: kernel present #%ld timing of the last %u: GPU wait %.2f ms (max %.2f), PresentCb %.2f ms (max %.2f), "
+            "between presents %.2f ms (max %.2f) = %.1f presents/s",
+            n, g_kmT.N, KmMs(g_kmT.Wait) / g_kmT.N, KmMs(g_kmT.WaitMax), KmMs(g_kmT.Cb) / g_kmT.N, KmMs(g_kmT.CbMax),
+            gap, KmMs(g_kmT.GapMax), gap > 0 ? 1000.0 / gap : 0.0);
+    }
+    g_kmT.Wait = g_kmT.WaitMax = g_kmT.Cb = g_kmT.CbMax = g_kmT.Gap = g_kmT.GapMax = 0;
+    g_kmT.N = 0;
+    g_kmT.Last = 0;   /* the next gap starts a new window */
+}
+
+static LONGLONG KmNow(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+
 static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
 {
     DXGIDDICB_PRESENT p;
     HRESULT hr;
+    LONGLONG tStart = KmNow(), tWaited;
     LONG n = InterlockedIncrement(&g_kmPresents);
     if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) {
         if (n <= 3) Log("dxgi: kernel present: no pfnPresentCb");
@@ -247,12 +279,14 @@ static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
     KmContextEnsure(d, "kernel present");
     if (!d->KmCtx) return S_OK;
     WaitDxvkIdle(d, n);
+    tWaited = KmNow();
     memset(&p, 0, sizeof(p));
     p.hSrcAllocation = r->KmAlloc;
     p.hDstAllocation = 0;
     p.pDXGIContext = dxgiCtx;
     p.hContext = d->KmCtx;
     hr = d->DxgiCb->pfnPresentCb(d->RtDevice, &p);
+    KmTimes(n, tStart, tWaited, KmNow());
     if (n <= 10 || FAILED(hr) || n % 300 == 0)
         Log("dxgi: kernel present #%ld alloc 0x%X ctx %p -> 0x%08lX (composition %u)", n, r->KmAlloc, d->KmCtx,
             (unsigned long)hr, (UINT)p.bOptimizeForComposition);

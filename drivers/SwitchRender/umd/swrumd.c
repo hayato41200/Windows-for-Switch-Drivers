@@ -57,7 +57,7 @@
 #include <stdarg.h>
 #include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.21.3"
+#define SWRUMD_VERSION "0.22.0"
 
 static CRITICAL_SECTION g_logLock;
 static char g_exe[MAX_PATH];
