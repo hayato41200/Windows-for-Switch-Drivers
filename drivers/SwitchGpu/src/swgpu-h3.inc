@@ -55,7 +55,17 @@ typedef struct _H3_OBJ {
     BOOLEAN Cached;        /* W1: cacheable user mapping (SWGPU_H3_MEM_CACHED) */
 } H3_OBJ;
 
-typedef struct _H3_MEM { H3_OBJ Obj; ULONG Handle; } H3_MEM;
+/* W8a (0.23.0): pages shared between handles. Master owns the pages, the IOVA
+ * and the cached kernel alias; each H3_MEM made from it only owns its user
+ * mapping. Freed with the last H3_MEM (Refs). */
+#define H3_MAX_SHARES 1024u
+typedef struct _H3_SHARE {
+    H3_OBJ Master;             /* Uva unused */
+    ULONG Token, Gen, Refs, MetaSize;
+    UCHAR Meta[SWGPU_H3_META_MAX];
+} H3_SHARE;
+
+typedef struct _H3_MEM { H3_OBJ Obj; ULONG Handle; H3_SHARE *Share; } H3_MEM;
 
 typedef struct _H3_CTX {
     H3_OBJ Blk;
@@ -88,7 +98,8 @@ static struct {
     LIST_ENTRY VmList;
     PSWGPU_DEVICE Dev;         /* the one GPU device (generation checks) */
     BOOLEAN Ready, OuterDirty, NotifyRegistered;
-    ULONG Vms, Mems, Ctxs, PagesUsed;
+    ULONG Vms, Mems, Ctxs, PagesUsed, Shares;
+    H3_SHARE Share[H3_MAX_SHARES];     /* W8a */
 } g_H3;
 
 /* DeviceAdd (with H1Init). */
@@ -445,6 +456,135 @@ static NTSTATUS H3MemSync(PSWGPU_H1_FILE F, const struct swgpu_h3_mem_sync *A)
     return status;
 }
 
+/* Lock held. Frees a memory object's pages, or for a shared one its user
+ * mapping and one reference (the pages go with the last one). User mappings
+ * must be removed in the owning process (or already be gone). */
+static VOID H3MemRelease(PSWGPU_DEVICE Dev, H3_MEM *M)
+{
+    H3_SHARE *sh = M->Share;
+    if (sh == NULL) { H3ObjFree(Dev, &M->Obj); return; }
+    if (M->Obj.Uva != NULL) MmUnmapLockedPages(M->Obj.Uva, M->Obj.Mdl);
+    RtlZeroMemory(&M->Obj, sizeof(M->Obj));
+    M->Share = NULL;
+    if (sh->Refs > 0u && --sh->Refs == 0u) {
+        H3ObjFree(Dev, &sh->Master);
+        sh->Token = 0u;
+        sh->MetaSize = 0u;
+        --g_H3.Shares;
+    }
+}
+
+static H3_SHARE *H3ShareFind(ULONG Token)
+{
+    H3_SHARE *sh = &g_H3.Share[Token & (H3_MAX_SHARES - 1u)];
+    return (Token != 0u && sh->Token == Token && sh->Refs > 0u) ? sh : NULL;
+}
+
+/* Caller context. The same pages always give the same token. */
+static NTSTATUS H3MemExport(PSWGPU_H1_FILE F, struct swgpu_h3_mem_export *A)
+{
+    H3_VM *vm;
+    H3_MEM *m;
+    ULONG i;
+    NTSTATUS status = STATUS_INVALID_HANDLE;
+    if (A->version != SWGPU_UAPI_VERSION) return STATUS_INVALID_PARAMETER;
+    A->token = 0u;
+    H1Lock();
+    vm = F->H3Vm;
+    if (vm != NULL && !F->H3Kernel && vm->Process == PsGetCurrentProcess() && A->handle >= 1u &&
+        A->handle < H3_MAX_MEMS && (m = vm->Mem[A->handle]) != NULL) {
+        if (m->Share != NULL) {
+            A->token = m->Share->Token;
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            for (i = 0u; i < H3_MAX_SHARES; ++i) {
+                H3_SHARE *sh = &g_H3.Share[i];
+                if (sh->Refs != 0u) continue;
+                sh->Master = m->Obj;               /* pages, IOVA, cached kernel alias move here */
+                sh->Master.Uva = NULL;
+                m->Obj.Kva = sh->Master.Kva;       /* borrowed (H3MemSync) */
+                sh->Gen = (sh->Gen + 1u) & 0x1FFFFu;
+                sh->Token = 0x80000000u | (sh->Gen << 10) | i;
+                sh->Refs = 1u;
+                sh->MetaSize = 0u;
+                m->Share = sh;
+                ++g_H3.Shares;
+                A->token = sh->Token;
+                status = STATUS_SUCCESS;
+                break;
+            }
+        }
+    }
+    H1Unlock();
+    return status;
+}
+
+/* Caller context: a new memory object of this handle on the shared pages. */
+static NTSTATUS H3MemImport(PSWGPU_H1_FILE F, struct swgpu_h3_mem_import *A)
+{
+    H3_VM *vm;
+    H3_MEM *m;
+    H3_SHARE *sh;
+    NTSTATUS status;
+    ULONG h, token = A->token;
+    if (A->version != SWGPU_UAPI_VERSION) return STATUS_INVALID_PARAMETER;
+    A->handle = 0u; A->flags = 0u; A->size = 0u; A->cpu_ptr = 0u;
+    if (F->H3Kernel) return STATUS_NOT_SUPPORTED;
+    H1Lock();
+    status = H3VmGet(F, TRUE, &vm);
+    if (NT_SUCCESS(status) && vm->Process != PsGetCurrentProcess()) status = STATUS_ACCESS_DENIED;
+    if (NT_SUCCESS(status) && g_H1.Quarantined) status = STATUS_DEVICE_NOT_READY;
+    if (NT_SUCCESS(status) && (sh = H3ShareFind(token)) == NULL) status = STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!NT_SUCCESS(status)) { H1Unlock(); return status; }
+    for (h = 1u; h < H3_MAX_MEMS && vm->Mem[h] != NULL; ++h) { }
+    if (h == H3_MAX_MEMS) { H1Unlock(); return STATUS_INSUFFICIENT_RESOURCES; }
+    m = (H3_MEM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*m), 'h3wS');
+    if (m == NULL) { H1Unlock(); return STATUS_INSUFFICIENT_RESOURCES; }
+    m->Obj = sh->Master;
+    m->Obj.Uva = NULL;
+    __try {
+        m->Obj.Uva = MmMapLockedPagesSpecifyCache(sh->Master.Mdl, UserMode, sh->Master.Cached ? MmCached : MmWriteCombined,
+                                                  NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { m->Obj.Uva = NULL; }
+    if (m->Obj.Uva == NULL) { ExFreePoolWithTag(m, 'h3wS'); H1Unlock(); return STATUS_INSUFFICIENT_RESOURCES; }
+    m->Handle = h;
+    m->Share = sh;
+    ++sh->Refs;
+    vm->Mem[h] = m;
+    ++g_H3.Mems;
+    A->handle = h;
+    A->flags = sh->Master.Cached ? SWGPU_H3_MEM_CACHED : 0u;
+    A->size = (ULONGLONG)sh->Master.Pages * PAGE_SIZE;
+    A->cpu_ptr = (ULONGLONG)(ULONG_PTR)m->Obj.Uva;
+    H1Unlock();
+    return STATUS_SUCCESS;
+}
+
+/* Caller context: the description kept with a token. */
+static NTSTATUS H3ShareMeta(PSWGPU_H1_FILE F, struct swgpu_h3_share_meta *A)
+{
+    H3_SHARE *sh;
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
+    if (A->version != SWGPU_UAPI_VERSION || (A->op != SWGPU_H3_META_SET && A->op != SWGPU_H3_META_GET) ||
+        (A->op == SWGPU_H3_META_SET && A->size > SWGPU_H3_META_MAX)) return STATUS_INVALID_PARAMETER;
+    if (F->H3Kernel) return STATUS_NOT_SUPPORTED;
+    H1Lock();
+    if ((sh = H3ShareFind(A->token)) != NULL) {
+        if (A->op == SWGPU_H3_META_SET) {
+            RtlCopyMemory(sh->Meta, A->data, A->size);
+            sh->MetaSize = A->size;
+        } else {
+            RtlZeroMemory(A->data, sizeof(A->data));
+            RtlCopyMemory(A->data, sh->Meta, sh->MetaSize);
+            A->size = sh->MetaSize;
+        }
+        status = STATUS_SUCCESS;
+    }
+    H1Unlock();
+    return status;
+}
+
 /* Lock held. Clear every PTE of this VM that points into the memory object. */
 static ULONG H3UnbindMemEverywhere(H3_VM *Vm, const H3_MEM *M)
 {
@@ -489,7 +629,7 @@ static NTSTATUS H3MemFree(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, const struct swgp
             if (!flushed) { status = STATUS_DEVICE_BUSY; goto out; }
         }
         vm->Mem[A->handle] = NULL;
-        H3ObjFree(Dev, &m->Obj);
+        H3MemRelease(Dev, m);
         ExFreePoolWithTag(m, 'h3wS');
         --g_H3.Mems;
         status = STATUS_SUCCESS;
@@ -942,7 +1082,7 @@ static VOID H3CleanupFile(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F)
         if (vm->Ctx[i] != NULL) H3CtxDestroyLocked(Dev, vm, vm->Ctx[i], gate);
     /* No context of this VM can run now: its tables and memory can go. */
     for (i = 1u; i < H3_MAX_MEMS; ++i)
-        if (vm->Mem[i] != NULL) { H3ObjFree(Dev, &vm->Mem[i]->Obj); ExFreePoolWithTag(vm->Mem[i], 'h3wS'); --g_H3.Mems; }
+        if (vm->Mem[i] != NULL) { H3MemRelease(Dev, vm->Mem[i]); ExFreePoolWithTag(vm->Mem[i], 'h3wS'); --g_H3.Mems; }
     for (i = 0u; i < H3_PDES; ++i)
         if (vm->Pt[i] != NULL) { H3ObjFree(Dev, vm->Pt[i]); ExFreePoolWithTag(vm->Pt[i], 'h3wS'); }
     H3ObjFree(Dev, &vm->Pgd);
@@ -1001,6 +1141,9 @@ static BOOLEAN H3CallerContext(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, WDFREQUEST R
     case SWGPU_IOCTL_H3_MEM_FREE:   need = sizeof(struct swgpu_h3_mem_free); break;
     case SWGPU_IOCTL_H3_WAIT:       need = sizeof(struct swgpu_h3_wait); break;
     case SWGPU_IOCTL_H3_MEM_SYNC:   need = sizeof(struct swgpu_h3_mem_sync); break;
+    case SWGPU_IOCTL_H3_MEM_EXPORT: need = sizeof(struct swgpu_h3_mem_export); break;
+    case SWGPU_IOCTL_H3_MEM_IMPORT: need = sizeof(struct swgpu_h3_mem_import); break;
+    case SWGPU_IOCTL_H3_SHARE_META: need = sizeof(struct swgpu_h3_share_meta); break;
     default: return FALSE;
     }
     status = Code == SWGPU_IOCTL_H3_INFO ?
@@ -1030,6 +1173,18 @@ static BOOLEAN H3CallerContext(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, WDFREQUEST R
         break;
     case SWGPU_IOCTL_H3_MEM_SYNC:
         WdfRequestComplete(Request, H3MemSync(F, (const struct swgpu_h3_mem_sync *)buf));
+        break;
+    case SWGPU_IOCTL_H3_MEM_EXPORT:
+        status = H3MemExport(F, (struct swgpu_h3_mem_export *)buf);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? need : 0u);
+        break;
+    case SWGPU_IOCTL_H3_MEM_IMPORT:
+        status = H3MemImport(F, (struct swgpu_h3_mem_import *)buf);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? need : 0u);
+        break;
+    case SWGPU_IOCTL_H3_SHARE_META:
+        status = H3ShareMeta(F, (struct swgpu_h3_share_meta *)buf);
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? need : 0u);
         break;
     default:
         (VOID)H3Wait(Dev, F, (struct swgpu_h3_wait *)buf);     /* result in the buffer */
@@ -1126,7 +1281,8 @@ static VOID H1EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
     }
     if (code != IOCTL_SWGPU_H1_ALLOC && code != IOCTL_SWGPU_H1_FREE && code != IOCTL_SWGPU_H1_INFO &&
         code != IOCTL_SWGPU_H2_WAIT && code != SWGPU_IOCTL_H3_INFO && code != SWGPU_IOCTL_H3_MEM_ALLOC &&
-        code != SWGPU_IOCTL_H3_MEM_FREE && code != SWGPU_IOCTL_H3_WAIT && code != SWGPU_IOCTL_H3_MEM_SYNC) {
+        code != SWGPU_IOCTL_H3_MEM_FREE && code != SWGPU_IOCTL_H3_WAIT && code != SWGPU_IOCTL_H3_MEM_SYNC &&
+        code != SWGPU_IOCTL_H3_MEM_EXPORT && code != SWGPU_IOCTL_H3_MEM_IMPORT && code != SWGPU_IOCTL_H3_SHARE_META) {
         status = WdfDeviceEnqueueRequest(Device, Request);
         if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
         return;

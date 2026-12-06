@@ -568,7 +568,7 @@ function Invoke-D3D {
   Log '--- d3dprobe.exe'
   $out = & $exe -work 2>&1
   $code = $LASTEXITCODE
-  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|w6f .*(hr=0x[89A-F]|magenta|query)|w6g .*(hr=0x[89A-F]|wrong|green|mip|parts)|w7g ') { $Summary.Add("d3d: $l") } }
+  foreach ($l in $out) { Log "  $l"; if ("$l" -match 'RESULT|D3D11CreateDevice|w6f .*(hr=0x[89A-F]|magenta|query)|w6g .*(hr=0x[89A-F]|wrong|green|mip|parts)|w7g |w8a ') { $Summary.Add("d3d: $l") } }
   Sum ("d3d: d3dprobe exit code {0}" -f $code)
   $txt = ($out | ForEach-Object { "$_" }) -join "`n"
   if ($txt -match 'D3D WORK RESULT: texture') { Sum 'W6C DEVICE RESULT PASS (the D3D11 device was created and texture, view, clear and flush reached swrumd.dll)' }
@@ -590,6 +590,10 @@ function Invoke-D3D {
   if ($txt -match 'D3D W7G RESULT PASS') { Sum 'W7G CALLS RESULT PASS (ClearView, Discard, SO targets, offer/reclaim, shared texture opened on the same and a second device)' }
   elseif ($txt -match 'D3D W7G RESULT FAIL') { Sum ('W7G CALLS RESULT FAIL (' + ([regex]::Match($txt, 'D3D W7G RESULT FAIL \(([^)]*)\)').Groups[1].Value) + '; see the w7g lines)') }
   else { Sum 'W7G CALLS RESULT FAIL (not run; see the w7g lines and swrumd.log)' }
+  # 0.21.0 (W8a): a shared texture's contents on a second device and in another process (switchgpu 0.23.0 tokens).
+  if ($txt -match 'D3D W8A RESULT PASS') { Sum 'W8A SHARE RESULT PASS (the green shared texture is seen by a second device and by another process)' }
+  elseif ($txt -match 'D3D W8A RESULT FAIL') { Sum ('W8A SHARE RESULT FAIL (' + ([regex]::Match($txt, 'D3D W8A RESULT FAIL \(([^)]*)\)').Groups[1].Value) + '; see the w8a lines; needs switchgpu 0.23.0)') }
+  else { Sum 'W8A SHARE RESULT FAIL (not run; see the w8a lines and swrumd.log)' }
   # 0.13.0 (W7b): d3dh6w -blt = blt-model swap chain, shown by the UMD's CPU present.
   # 0.12.0 (W7a): the H6 tests through the D3D11 runtime + swrumd.dll (-swr = switchrender adapter).
   # d3dh6 draws offscreen and reads back; d3dh6w presents a swap chain in a window and then reads

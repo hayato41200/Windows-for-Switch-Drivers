@@ -6,14 +6,15 @@
  *   *ReadAfterWriteHazard       - hints only, nothing to do on DXVK
  *   DXGI OfferResources / ReclaimResources - memory hints, contents are kept
  *
- * OpenResource: every DXVK device is separate and NVK on Windows has no
- * external memory, so a resource can only be shared for real when the opening
- * device is the creating DXVK device. Each kernel allocation carries a process
- * id + slot in SWR_ALLOC_DATA.Reserved; OpenResource finds the creator's DXVK
- * resource there. From another device (or another process) a resource of the
- * same size and format is made instead: the program keeps running, but what it
- * draws there is not shared (DWM-side composition is W8). Included by
- * dxvkbridge.inc after the RES/RTV/OBJ/DSV helpers. */
+ * OpenResource: each kernel allocation carries an id in
+ * SWR_ALLOC_DATA.Reserved. W8a (swrumd 0.19.0): a 2D texture with a kernel
+ * allocation is made as a DXVK shared texture, and the id is its KMT handle,
+ * a switchgpu share token (bit 31 set): any device in any process opens the
+ * same memory with OpenSharedResource (NVK OPAQUE_WIN32_KMT, switchgpu
+ * 0.23.0). Otherwise the id is process id bits 30..22 + slot (bit 31 clear)
+ * and only the creating device shares it for real; another device gets a
+ * texture of the same size and format whose contents are not shared.
+ * Included by dxvkbridge.inc after the RES/RTV/OBJ/DSV helpers. */
 
 #include <d3d11_1.h>
 
@@ -31,15 +32,18 @@ static volatile LONG g_w7gLogs;
 
 #define W7GLOG(...) do { if (InterlockedIncrement(&g_w7gLogs) <= 400) Log(__VA_ARGS__); } while (0)
 
-/* Id (kept in SWR_ALLOC_DATA.Reserved) = pid bits 31..22, sequence 21..16, slot + 1 in 15..0. */
-static UINT ShareRegister(ID3D11Resource *res)
+#define SWR_SHARE_TOKEN 0x80000000u
+
+/* Id (kept in SWR_ALLOC_DATA.Reserved) = the KMT token when there is one,
+ * else pid bits 30..22, sequence 21..16, slot + 1 in 15..0. */
+static UINT ShareRegister(ID3D11Resource *res, UINT token)
 {
     UINT i, id = 0;
     AcquireSRWLockExclusive(&g_shareLock);
     for (i = 0; i < SWR_SHARE_SLOTS; i++) {
         if (g_share[i].Res == NULL) {
             UINT seq = (UINT)InterlockedIncrement(&g_shareSeq) & 0x3Fu;
-            id = ((GetCurrentProcessId() & 0x3FFu) << 22) | (seq << 16) | (i + 1);
+            id = (token & SWR_SHARE_TOKEN) ? token : ((GetCurrentProcessId() & 0x1FFu) << 22) | (seq << 16) | (i + 1);
             g_share[i].Res = res;
             g_share[i].Id = id;
             break;
@@ -64,9 +68,20 @@ static void ShareForget(ID3D11Resource *res)
 static ID3D11Resource *ShareFind(UINT id)
 {
     ID3D11Resource *res = NULL;
-    UINT slot = id & 0xFFFFu;
+    UINT slot = id & 0xFFFFu, i;
+    if (id & SWR_SHARE_TOKEN) {
+        AcquireSRWLockShared(&g_shareLock);
+        for (i = 0; i < SWR_SHARE_SLOTS && !res; i++) {
+            if (g_share[i].Id == id && g_share[i].Res) {
+                res = g_share[i].Res;
+                ID3D11Resource_AddRef(res);
+            }
+        }
+        ReleaseSRWLockShared(&g_shareLock);
+        return res;
+    }
     if (id == 0 || slot == 0 || slot > SWR_SHARE_SLOTS) return NULL;
-    if ((id >> 22) != (GetCurrentProcessId() & 0x3FFu)) return NULL;
+    if ((id >> 22) != (GetCurrentProcessId() & 0x1FFu)) return NULL;
     AcquireSRWLockShared(&g_shareLock);
     if (g_share[slot - 1].Id == id && g_share[slot - 1].Res) {
         res = g_share[slot - 1].Res;
@@ -121,7 +136,7 @@ static VOID APIENTRY BrOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
             src = NULL;
             hr = S_OK;
             how = "same device (shared for real)";
-        } else {
+        } else if (!(pd->Reserved & SWR_SHARE_TOKEN)) {
             D3D11_RESOURCE_DIMENSION dim;
             ID3D11Resource_GetType(src, &dim);
             if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) ID3D11Texture2D_GetDesc((ID3D11Texture2D *)src, &td);
@@ -129,7 +144,24 @@ static VOID APIENTRY BrOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
         }
         if (srcDev) ID3D11Device_Release(srcDev);
         if (src) ID3D11Resource_Release(src);
-    } else if (pd) {
+    }
+    if (!r->Res && pd && (pd->Reserved & SWR_SHARE_TOKEN)) {
+        /* W8a: the same memory through switchgpu, from any device / process. */
+        hr = ID3D11Device_OpenSharedResource(d->Dev, (HANDLE)(UINT_PTR)pd->Reserved, &IID_ID3D11Resource, (void **)&r->Res);
+        if (SUCCEEDED(hr)) {
+            D3D11_RESOURCE_DIMENSION dim;
+            ID3D11Resource_GetType(r->Res, &dim);
+            if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                ID3D11Texture2D_GetDesc((ID3D11Texture2D *)r->Res, &td);
+                r->Samples = td.SampleDesc.Count;
+            }
+            how = "KMT token (shared for real through switchgpu)";
+        } else {
+            r->Res = NULL;
+            how = "KMT token open failed, contents not shared";
+        }
+    }
+    if (!r->Res && !td.Width && pd) {
         td.Width = pd->Width ? pd->Width : 1;
         td.Height = pd->Height ? pd->Height : 1;
         td.Format = DdiToDxgiFormat(pd->Format);

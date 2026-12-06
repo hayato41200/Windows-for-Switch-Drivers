@@ -147,6 +147,18 @@ static UINT MiscToD3D11(UINT m)
     return m & (0x1 | 0x10 | 0x20 | 0x40 | 0x80);
 }
 
+/* W8a: SWRUMD_SHARE=0 makes kernel-allocated textures unshared again (W7g). */
+static BOOL ShareEnabled(void)
+{
+    static LONG v = -1;
+    if (v < 0) {
+        char e[8];
+        DWORD n = GetEnvironmentVariableA("SWRUMD_SHARE", e, sizeof(e));
+        InterlockedExchange(&v, (n > 0 && n < sizeof(e) && e[0] == '0') ? 0 : 1);
+    }
+    return v != 0;
+}
+
 /* ---- W7c: kernel allocations --------------------------------------------------
  * Swap chain back buffers of a flip-model swap chain are created SHARED (+
  * DISPLAYABLE_SURFACE): the runtime then needs a kernel resource to share. The
@@ -172,8 +184,19 @@ static UINT DxgiToDdiFormat(UINT f)
     }
 }
 
-static UINT ShareRegister(ID3D11Resource *res);   /* W7g: stubbridge.inc */
+static UINT ShareRegister(ID3D11Resource *res, UINT token);   /* W7g: stubbridge.inc */
 static void ShareForget(ID3D11Resource *res);
+
+/* W8a: the KMT handle (switchgpu share token) of a DXVK shared texture, or 0. */
+static UINT SharedToken(ID3D11Resource *res)
+{
+    IDXGIResource *dr = NULL;
+    HANDLE h = NULL;
+    if (!res || FAILED(ID3D11Resource_QueryInterface(res, &IID_IDXGIResource, (void **)&dr))) return 0;
+    if (FAILED(IDXGIResource_GetSharedHandle(dr, &h))) h = NULL;
+    IDXGIResource_Release(dr);
+    return ((UINT)(UINT_PTR)h & 0x80000000u) ? (UINT)(UINT_PTR)h : 0;
+}
 
 static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOURCE *a, HANDLE hRt)
 {
@@ -190,7 +213,7 @@ static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOU
     pd.Pitch = w * 4;
     pd.Format = DxgiToDdiFormat((UINT)a->Format);
     pd.Size = (UINT64)pd.Pitch * pd.Height;
-    pd.Reserved = ShareRegister(r->Res);   /* W7g: OpenResource finds the DXVK resource */
+    pd.Reserved = ShareRegister(r->Res, SharedToken(r->Res));   /* W7g/W8a: how OpenResource finds it */
     memset(&ai, 0, sizeof(ai));
     ai.pPrivateDriverData = &pd;
     ai.PrivateDriverDataSize = sizeof(pd);
@@ -255,7 +278,23 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
             td.MiscFlags |= D3D11_RESOURCE_MISC_TEXTURECUBE;
             if (td.ArraySize % 6) td.ArraySize *= 6;    /* faces, whichever way the runtime counts */
         }
-        hr = ID3D11Device_CreateTexture2D(d->Dev, &td, pInit, (ID3D11Texture2D **)&r->Res);
+        if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && ((a->MiscFlags & SWR_MISC_KERNEL) || a->pPrimaryDesc) &&
+            ShareEnabled()) {
+            /* W8a: a DXVK shared texture, so that other devices / processes
+             * open the same memory (KMT token in the kernel allocation). */
+            D3D11_TEXTURE2D_DESC sd = td;
+            sd.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+            hr = ID3D11Device_CreateTexture2D(d->Dev, &sd, pInit, (ID3D11Texture2D **)&r->Res);
+            if (FAILED(hr)) {
+                Log("bridge: shared tex2d %ux%u fmt %u -> 0x%08lX, making it unshared", sd.Width, sd.Height,
+                    (UINT)sd.Format, (unsigned long)hr);
+                r->Res = NULL;
+            } else {
+                td = sd;
+            }
+        }
+        if (!r->Res)
+            hr = ID3D11Device_CreateTexture2D(d->Dev, &td, pInit, (ID3D11Texture2D **)&r->Res);
         Log("bridge: CreateResource tex2d%s %ux%u x%u mips %u fmt %u usage %u bind 0x%X cpu 0x%X misc 0x%X ms %u -> 0x%08lX",
             a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE ? " cube" : "", td.Width, td.Height, td.ArraySize,
             td.MipLevels, (UINT)td.Format, (UINT)td.Usage, td.BindFlags, td.CPUAccessFlags, td.MiscFlags,
