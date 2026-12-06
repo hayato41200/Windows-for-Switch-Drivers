@@ -145,3 +145,7 @@ Mesa の NVK（Vulkan）を switchgpu の上で動かすための IOCTL です�
 ## ★B x64 アプリ（X64.cmd）
 
 `vulkan-x64` には x64 版の NVK、Vulkan ローダー、DXVK（d3d11.dll / dxgi.dll）と試験アプリ（vkcube、vkh5、d3dh6、d3dh6w）が入っています。x64 のアプリは Windows のエミュレーションで動き、同じフォルダーの x64 の DLL を読み込みます。`X64.cmd` は、各試験を x64 版と ARM64 版の両方で実行し、合否と時間を並べます。x64 版がすべて PASS すれば `B X64 RESULT PASS` が出ます。
+
+## 0.23.1（W8b1: DWM などからも GPU を開けるようにする）
+
+ドライバーは 0.23.0 と同じです。GPU のデバイスを開けるアカウントに、DWM（Window Manager グループ）・LOCAL SERVICE・ユーザーモードのドライバーの 3 つを足しました（これまでは SYSTEM と管理者だけ）。Switch-Render 0.22.0 の `Idd.cmd` の試験に必要です。

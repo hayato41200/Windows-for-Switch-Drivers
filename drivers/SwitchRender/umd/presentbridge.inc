@@ -177,6 +177,88 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     return S_OK;
 }
 
+/* ---- 0.21.0 (W8b1): kernel present ---------------------------------------
+ * dwm.exe presents its composed frame for the indirect display (SwitchIdd)
+ * with no destination and no window of its own: the frame has to go to the
+ * kernel (DXGI pfnPresentCb), which hands it to IddCx. The back buffer is
+ * rendered by DXVK on switchgpu, so the GPU is waited for first (event query),
+ * then the present is made on a switchrender context (created once with
+ * CreateContextCb). */
+static LONG g_kmPresents;
+
+static BOOL KmPresentWanted(SWR_RES *r)
+{
+    return r && r->KmAlloc && lstrcmpiA(g_exe, "dwm.exe") == 0;
+}
+
+static void WaitDxvkIdle(SWR_DEV *d, LONG n)
+{
+    HRESULT hr;
+    BOOL done = FALSE;
+    DWORD t0 = GetTickCount(), spins = 0;
+    if (!d->PresQuery) {
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+        hr = ID3D11Device_CreateQuery(d->Dev, &qd, &d->PresQuery);
+        if (FAILED(hr)) { Log("dxgi: kernel present: CreateQuery -> 0x%08lX", (unsigned long)hr); d->PresQuery = NULL; }
+    }
+    if (!d->PresQuery) { ID3D11DeviceContext_Flush(d->Ctx); return; }
+    ID3D11DeviceContext_End(d->Ctx, (ID3D11Asynchronous *)d->PresQuery);
+    ID3D11DeviceContext_Flush(d->Ctx);
+    for (;;) {
+        hr = ID3D11DeviceContext_GetData(d->Ctx, (ID3D11Asynchronous *)d->PresQuery, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_OK && done) break;
+        if (FAILED(hr) || GetTickCount() - t0 > 2000) {
+            Log("dxgi: kernel present #%ld: GPU wait gave up after %lu ms (0x%08lX)", n, GetTickCount() - t0, (unsigned long)hr);
+            return;
+        }
+        if (++spins > 50) Sleep(1); else YieldProcessor();
+    }
+    if (n <= 5) Log("dxgi: kernel present #%ld: GPU idle after %lu ms", n, GetTickCount() - t0);
+}
+
+/* One switchrender context per device, made once. 0.21.2: also made at
+ * CreateDevice for the IDD host: IddCx's ReleaseAndAcquireBuffer failed with
+ * E_FAIL because dxgkrnl "failed to get context count" for the device given
+ * to IddCxSwapChainSetDevice (it had none). */
+static void KmContextEnsure(SWR_DEV *d, const char *why)
+{
+    D3DDDICB_CREATECONTEXT cc;
+    HRESULT hr;
+    if (d->KmCtx || d->KmCtxFailed) return;
+    memset(&cc, 0, sizeof(cc));
+    cc.NodeOrdinal = 0;
+    cc.EngineAffinity = 0;
+    hr = (d->Kt && d->Kt->pfnCreateContextCb) ? d->Kt->pfnCreateContextCb(d->RtDevice, &cc) : E_NOTIMPL;
+    Log("bridge: CreateContextCb (%s) -> 0x%08lX context %p (dma %u bytes, %u allocs, %u patches)", why,
+        (unsigned long)hr, cc.hContext, cc.CommandBufferSize, cc.AllocationListSize, cc.PatchLocationListSize);
+    if (SUCCEEDED(hr) && cc.hContext) d->KmCtx = cc.hContext;
+    else d->KmCtxFailed = TRUE;
+}
+
+static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
+{
+    DXGIDDICB_PRESENT p;
+    HRESULT hr;
+    LONG n = InterlockedIncrement(&g_kmPresents);
+    if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) {
+        if (n <= 3) Log("dxgi: kernel present: no pfnPresentCb");
+        return S_OK;
+    }
+    KmContextEnsure(d, "kernel present");
+    if (!d->KmCtx) return S_OK;
+    WaitDxvkIdle(d, n);
+    memset(&p, 0, sizeof(p));
+    p.hSrcAllocation = r->KmAlloc;
+    p.hDstAllocation = 0;
+    p.pDXGIContext = dxgiCtx;
+    p.hContext = d->KmCtx;
+    hr = d->DxgiCb->pfnPresentCb(d->RtDevice, &p);
+    if (n <= 10 || FAILED(hr) || n % 300 == 0)
+        Log("dxgi: kernel present #%ld alloc 0x%X ctx %p -> 0x%08lX (composition %u)", n, r->KmAlloc, d->KmCtx,
+            (unsigned long)hr, (UINT)p.bOptimizeForComposition);
+    return hr;
+}
+
 static HRESULT APIENTRY BrDxgiPresent(DXGI_DDI_ARG_PRESENT *a)
 {
     char s[160], t[160];
@@ -184,6 +266,8 @@ static HRESULT APIENTRY BrDxgiPresent(DXGI_DDI_ARG_PRESENT *a)
         Log("dxgi: Present src %s sub %u -> dst %s sub %u flags 0x%X interval %u ctx %p",
             ResDesc(a->hSurfaceToPresent, s, sizeof(s)), a->SrcSubResourceIndex, ResDesc(a->hDstResource, t, sizeof(t)),
             a->DstSubResourceIndex, a->Flags.Value, (UINT)a->FlipInterval, a->pDXGIContext);
+    if (!a->hDstResource && KmPresentWanted((SWR_RES *)a->hSurfaceToPresent))
+        return KmPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->hSurfaceToPresent, a->pDXGIContext);
     if (!a->hDstResource) return CpuPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->hSurfaceToPresent, a->SrcSubResourceIndex);
     return S_OK;
 }
@@ -195,6 +279,8 @@ static HRESULT APIENTRY BrDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *a)
         Log("dxgi: Present1 %u surfaces, first %s -> dst %s flags 0x%X interval %u dirty %u",
             a->SurfacesToPresent, ResDesc(a->SurfacesToPresent ? a->phSurfacesToPresent[0].hSurface : 0, s, sizeof(s)),
             ResDesc(a->hDstResource, t, sizeof(t)), a->Flags.Value, (UINT)a->FlipInterval, a->DirtyRects);
+    if (!a->hDstResource && a->SurfacesToPresent && KmPresentWanted((SWR_RES *)a->phSurfacesToPresent[0].hSurface))
+        return KmPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->phSurfacesToPresent[0].hSurface, a->pDXGIContext);
     if (!a->hDstResource && a->SurfacesToPresent)
         return CpuPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->phSurfacesToPresent[0].hSurface,
                           a->phSurfacesToPresent[0].SubResourceIndex);
@@ -220,9 +306,31 @@ static HRESULT APIENTRY BrDxgiBlt1(DXGI_DDI_ARG_BLT1 *a)
     return S_OK;
 }
 
+/* 0.21.1 (W8b1): flip-model swap chains (DWM's IDD swap chain) rotate after
+ * each present: resource 0 takes the identity (texture + kernel allocation)
+ * of resource 1, ..., the last takes resource 0's. 0.13.0-0.21.0 only logged
+ * it, so DWM presented the same allocation every time. Views follow lazily
+ * (RtvGet). */
 static HRESULT APIENTRY BrDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 {
-    if (InterlockedIncrement(&g_presentLogs) <= 20) Log("dxgi: RotateResourceIdentities %u resources", a->Resources);
+    SWR_RES *first, *cur, *next;
+    ID3D11Resource *res0;
+    D3DKMT_HANDLE km0, kr0;
+    UINT i;
+    LONG n = InterlockedIncrement(&g_presentLogs);
+    if (!a->pResources || a->Resources < 2) return S_OK;
+    first = (SWR_RES *)a->pResources[0];
+    if (!first) return S_OK;
+    res0 = first->Res; km0 = first->KmAlloc; kr0 = first->KmRes;
+    for (i = 0; i + 1 < a->Resources; i++) {
+        cur = (SWR_RES *)a->pResources[i];
+        next = (SWR_RES *)a->pResources[i + 1];
+        if (!cur || !next) return S_OK;
+        cur->Res = next->Res; cur->KmAlloc = next->KmAlloc; cur->KmRes = next->KmRes;
+    }
+    cur = (SWR_RES *)a->pResources[a->Resources - 1];
+    cur->Res = res0; cur->KmAlloc = km0; cur->KmRes = kr0;
+    if (n <= 20) Log("dxgi: RotateResourceIdentities %u resources: back buffer now kernel alloc 0x%X", a->Resources, first->KmAlloc);
     return S_OK;
 }
 

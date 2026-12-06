@@ -1,8 +1,8 @@
 diff --git a/src/util/util_shared_res.cpp b/src/util/util_shared_res.cpp
-index 2a86da7..003c40c 100644
+index 2a86da7..473c21a 100644
 --- a/src/util/util_shared_res.cpp
 +++ b/src/util/util_shared_res.cpp
-@@ -3,14 +3,144 @@
+@@ -3,14 +3,148 @@
  
  #ifdef _WIN32
  #include <winioctl.h>
@@ -99,8 +99,13 @@ index 2a86da7..003c40c 100644
 +        return INVALID_HANDLE_VALUE;
 +      }
 +
-+      /* Handles are closed by the callers without telling us, so a slot is
-+       * free when its handle is gone (or reused by this new open). */
++      /* Handles are closed by the callers without telling us. A handle value
++       * that comes back from a new open replaces its old slot; otherwise the
++       * slots are reused in turn. W8b1: the old handles must never be
++       * touched: 0.20-0.21 asked GetHandleInformation about them, and in
++       * dwm.exe (strict handle checks) using a closed handle raises
++       * STATUS_INVALID_HANDLE, so DWM crashed on its 2nd shared texture. */
++      static uint32_t s_next;
 +      ::AcquireSRWLockExclusive(&g_lock);
 +      uint32_t slot = MaxOpen;
 +      for (uint32_t i = 0; i < MaxOpen && slot == MaxOpen; i++) {
@@ -108,12 +113,11 @@ index 2a86da7..003c40c 100644
 +          slot = i;
 +      }
 +      for (uint32_t i = 0; i < MaxOpen && slot == MaxOpen; i++) {
-+        DWORD flags;
-+        if (!g_open[i].h || !::GetHandleInformation(g_open[i].h, &flags))
++        if (!g_open[i].h)
 +          slot = i;
 +      }
 +      if (slot == MaxOpen)
-+        slot = token % MaxOpen;
++        slot = (s_next++) % MaxOpen;
 +      g_open[slot].h = h;
 +      g_open[slot].token = token;
 +      ::ReleaseSRWLockExclusive(&g_lock);
@@ -147,7 +151,7 @@ index 2a86da7..003c40c 100644
      HANDLE handle = ::CreateFileA("\\\\.\\SharedGpuResource", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
      if (handle == INVALID_HANDLE_VALUE)
        return handle;
-@@ -27,12 +157,16 @@ namespace dxvk {
+@@ -27,12 +161,16 @@ namespace dxvk {
        ::CloseHandle(handle);
        return INVALID_HANDLE_VALUE;
      }
@@ -165,7 +169,7 @@ index 2a86da7..003c40c 100644
      DWORD retSize;
      return ::DeviceIoControl(handle, IOCTL_SHARED_GPU_RESOURCE_SET_METADATA, buf, bufSize, NULL, 0, &retSize, NULL);
    }
-@@ -40,6 +174,15 @@ namespace dxvk {
+@@ -40,6 +178,15 @@ namespace dxvk {
    #define IOCTL_SHARED_GPU_RESOURCE_GET_METADATA           CTL_CODE(FILE_DEVICE_VIDEO, 5, METHOD_BUFFERED, FILE_READ_ACCESS)
  
    bool getSharedMetadata(HANDLE handle, void *buf, uint32_t bufSize, uint32_t *metadataSize) {

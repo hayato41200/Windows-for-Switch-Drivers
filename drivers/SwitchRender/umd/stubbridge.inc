@@ -188,7 +188,7 @@ static ID3D11View *ViewFromHandle(D3D11DDI_HANDLETYPE t, VOID *h)
 {
     if (!h) return NULL;
     switch (t) {
-    case D3D10DDI_HT_RENDERTARGETVIEW: return (ID3D11View *)((SWR_RTV *)h)->Rtv;
+    case D3D10DDI_HT_RENDERTARGETVIEW: return (ID3D11View *)RtvGet((SWR_RTV *)h);
     case D3D10DDI_HT_DEPTHSTENCILVIEW: return (ID3D11View *)((SWR_DSV *)h)->Dsv;
     case D3D10DDI_HT_SHADERRESOURCEVIEW:
     case D3D11DDI_HT_UNORDEREDACCESSVIEW: return (ID3D11View *)((SWR_OBJ *)h)->Obj;

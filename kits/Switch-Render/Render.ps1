@@ -22,12 +22,18 @@
                   the switchrender adapter) and log the calls swrumd.dll recorded in
                   C:\Users\Public\swrumd.log.
 
+  -Mode Idd     : 0.22.0+ (W8b1): add the test indirect display SwitchIdd (Root\SwitchWoaIdd,
+                  IddCx) that asks Windows to compose its desktop on switchrender. For 60 s
+                  dwm.exe (8 opens at most) and the IDD host WUDFHost.exe may use swrumd.dll;
+                  0.22.1: two phases, A asks for switchrender, B lets Windows pick;
+                  then the IDD device is removed again. Frames: C:\Users\Public\swidd.
+
   -Mode SendLogs: copy the log and the ETW trace to <share>\logs (no elevation needed).
                   Every other mode also tries this at the end.
 
   Log: C:\SwitchWOA-Render.txt
 #>
-param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'SendLogs')][string]$Mode)
+param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'Idd', 'SendLogs')][string]$Mode)
 
 $ErrorActionPreference = 'Continue'
 $Sys = Join-Path $env:windir 'Sysnative'
@@ -39,6 +45,9 @@ $Key = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchrender\Parameters'
 $HwId = 'Root\SwitchWoaRender'
 $SeqFile = 'C:\switchrender-seq.bin'
 $UmdLog = 'C:\Users\Public\swrumd.log'
+$IddHwId = 'Root\SwitchWoaIdd'
+$IddDir = 'C:\Users\Public\swidd'
+$DwmFile = 'C:\Users\Public\swrumd-dwm.txt'
 $Summary = New-Object System.Collections.Generic.List[string]
 function Log([string]$s) { Write-Host $s; Add-Content -Path $Log -Value $s -Encoding UTF8 }
 function Sum([string]$s) { $Summary.Add($s); Log $s }
@@ -71,6 +80,7 @@ function Send-Logs {
       Get-ChildItem 'C:\Users\Public' -Filter 'swgpu-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir $_.Name) -Force -ErrorAction SilentlyContinue }
       Get-ChildItem 'C:\Users\Public' -Filter 'swr-app-*.png' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir $_.Name) -Force -ErrorAction SilentlyContinue }
       foreach ($n in 'WindowsTerminal', 'Notepad', 'mspaint') { Get-ChildItem 'C:\Users\Public' -Filter ($n + '_*.log') -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir ('dxvk-' + $_.Name)) -Force -ErrorAction SilentlyContinue } }
+      if (Test-Path $IddDir) { Get-ChildItem $IddDir -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir ('swidd-' + $_.Name)) -Force -ErrorAction SilentlyContinue } }
       if (Test-Path $SeqFile) { Copy-Item $SeqFile (Join-Path $dir 'switchrender-seq.bin') -Force -ErrorAction SilentlyContinue }
       Set-Content -Path (Join-Path $dir 'LAST-Render.txt') -Value ("$Mode  " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding ascii
       Write-Host ('Logs sent to ' + $dir) -ForegroundColor Green
@@ -222,6 +232,42 @@ public static class SwoaRender {
       return r;
     } finally { Marshal.FreeHGlobal(buf); Marshal.FreeHGlobal(e.pAdapters); }
   }
+
+  // ---------------- 0.22.5 (W8b1): display paths (QueryDisplayConfig) and "extend"
+  [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint nPath, out uint nMode);
+  [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint nPath, IntPtr paths, ref uint nMode, IntPtr modes, IntPtr topo);
+  [DllImport("user32.dll")] static extern int SetDisplayConfig(uint nPath, IntPtr paths, uint nMode, IntPtr modes, uint flags);
+
+  // One line per path whose target is available (QDC_ALL_PATHS), active ones first.
+  public static string[] Paths() {
+    uint np, nm;
+    int st = GetDisplayConfigBufferSizes(1, out np, out nm);
+    if (st != 0) return new string[] { "GetDisplayConfigBufferSizes error " + st };
+    IntPtr p = Marshal.AllocHGlobal((int)np * 72), m = Marshal.AllocHGlobal((int)nm * 64);
+    try {
+      st = QueryDisplayConfig(1, ref np, p, ref nm, m, IntPtr.Zero);
+      if (st != 0) return new string[] { "QueryDisplayConfig error " + st };
+      System.Collections.Generic.List<string> act = new System.Collections.Generic.List<string>();
+      System.Collections.Generic.List<string> avail = new System.Collections.Generic.List<string>();
+      System.Collections.Generic.HashSet<string> seen = new System.Collections.Generic.HashSet<string>();
+      for (int i = 0; i < np; i++) {
+        long o = p.ToInt64() + i * 72;
+        Func<int, int> R = k => Marshal.ReadInt32(new IntPtr(o + k));
+        if (R(60) == 0) continue;   // target not available
+        bool active = (R(68) & 1) != 0;
+        string t = String.Format("target luid {0:X8}:{1:X8} id {2} tech {3}", R(24), R(20), R(28), R(36));
+        string line = String.Format("{0} {1} <- source luid {2:X8}:{3:X8} id {4}", active ? "ACTIVE   " : "available", t, R(4), R(0), R(8));
+        if (active) act.Add(line);
+        else if (seen.Add(t)) avail.Add(line);
+      }
+      act.AddRange(avail);
+      act.Insert(0, String.Format("{0} paths, {1} modes (QDC_ALL_PATHS)", np, nm));
+      return act.ToArray();
+    } finally { Marshal.FreeHGlobal(p); Marshal.FreeHGlobal(m); }
+  }
+
+  // SDC_APPLY | SDC_TOPOLOGY_EXTEND
+  public static int Extend() { return SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, 0x80 | 0x04); }
 }
 '@
 
@@ -756,6 +802,188 @@ function Invoke-App {
   }
 }
 
+# ---------------- W8b1: indirect display rendered on switchrender
+function Get-IddDevices {
+  @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -and (@($_.HardwareID) -contains $IddHwId) })
+}
+
+function Remove-Idd {
+  foreach ($d in Get-IddDevices) {
+    Log "pnputil /remove-device $($d.InstanceId)"
+    (& $Pnputil /remove-device $d.InstanceId 2>&1) | ForEach-Object { Log "  $_" }
+  }
+}
+
+function Remove-IddPackages {
+  $oem = & $Pnputil /enum-drivers 2>&1 | Out-String
+  foreach ($x in [regex]::Matches($oem, '(oem\d+\.inf)\s*\r?\n[^\r\n]*:\s*switchidd\.inf')) {
+    $name = $x.Groups[1].Value
+    Log "pnputil /delete-driver $name /uninstall /force"
+    (& $Pnputil /delete-driver $name /uninstall /force 2>&1) | ForEach-Object { Log "  $_" }
+  }
+}
+
+# Everyone may modify: dwm.exe (DWM-n account) and WUDFHost.exe (LOCAL SERVICE) write here.
+function Grant-Everyone([string]$Path, [switch]$Dir) {
+  $perm = if ($Dir) { '(OI)(CI)M' } else { 'M' }
+  (& icacls $Path /grant ('*S-1-1-0:' + $perm) 2>&1) | Out-Null
+}
+
+function Invoke-IddPhase([string]$Tag, [string]$Cfg, [int]$Seconds) {
+  Log ''
+  Log ("=== IDD phase {0}: {1}" -f $Tag, $Cfg)
+  $logFile = Join-Path $IddDir 'swidd.log'
+  Remove-Item $logFile, (Join-Path $IddDir 'frame.bmp') -Force -ErrorAction SilentlyContinue
+  Set-Content -Path (Join-Path $IddDir 'config.txt') -Value $Cfg -Encoding ascii
+  $t0 = Get-Date
+  try {
+    Remove-Idd
+    $r = [SwoaRender]::CreateRootDevice($IddHwId)
+    Log "IDD create device: $r"
+    if ($r -eq 'ok') {
+      $r = [SwoaRender]::InstallDriver($IddHwId, (Join-Path $Here 'switchidd.inf'))
+      Log "IDD install driver: $r"
+    }
+    foreach ($d in Get-IddDevices) { Log ("IDD device {0}: status {1}, problem {2}" -f $d.InstanceId, $d.Status, (Get-Problem $d.InstanceId)) }
+    Log ("waiting {0} s (a second, virtual 1280x720 screen may appear; do not touch it)" -f $Seconds)
+    for ($i = 5; $i -le $Seconds; $i += 5) {
+      Start-Sleep -Seconds 5
+      $n = 0
+      if (Test-Path $logFile) { $n = @(Get-Content $logFile).Count }
+      Log ("  {0,2} s: swidd.log {1} lines" -f $i, $n)
+      if ($i -eq 5) {
+        # 0.22.5: 0.22.4 showed the monitor arrives but Windows never turns it on.
+        Log '  WDDM adapters now (D3DKMTEnumAdapters2):'
+        foreach ($a in [SwoaRender]::Adapters()) { Log "    $a" }
+        Log '  display paths now:'
+        foreach ($l in [SwoaRender]::Paths()) { Log "    $l" }
+        $idd = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { '{0} ({1}x{2})' -f $_.Name, $_.CurrentHorizontalResolution, $_.CurrentVerticalResolution })
+        Log ('  video controllers: ' + ($idd -join '; '))
+        $cm = @(Get-Content $logFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'CommitModes' })
+        if ($cm.Count -eq 0) {
+          $etl = $null
+          if ($Tag -eq 'A') { $etl = Start-DxgEtw }
+          $x = [SwoaRender]::Extend()
+          Sum ("W8B1 $Tag EXTEND: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) -> {0}" -f $x)
+          Start-Sleep -Seconds 3
+          if ($etl) { Stop-DxgEtw $etl }
+          Log '  display paths after extend:'
+          foreach ($l in [SwoaRender]::Paths()) { Log "    $l" }
+        }
+      }
+    }
+    foreach ($d in Get-IddDevices) { Log ("IDD device {0}: status {1}, problem {2}" -f $d.InstanceId, $d.Status, (Get-Problem $d.InstanceId)) }
+  } finally {
+    Remove-Idd
+  }
+  $il = @()
+  if (Test-Path $logFile) { $il = @(Get-Content $logFile) }
+  Copy-Item $logFile (Join-Path $IddDir ("swidd-{0}.log" -f $Tag)) -Force -ErrorAction SilentlyContinue
+  if (Test-Path (Join-Path $IddDir 'frame.bmp')) { Move-Item (Join-Path $IddDir 'frame.bmp') (Join-Path $IddDir ("frame-{0}.bmp" -f $Tag)) -Force }
+  Log ("--- swidd.log phase {0} ({1} lines)" -f $Tag, $il.Count)
+  foreach ($l in @($il | Select-Object -First 200)) { Log "  $l" }
+  $P = "W8B1 $Tag"
+  $arr = @($il | Where-Object { $_ -match 'IddCxMonitorArrival: 0x' })
+  $assign = @($il | Where-Object { $_ -match 'AssignSwapChain: render adapter' })
+  foreach ($l in @($arr | Select-Object -First 1)) { $Summary.Add(("idd {0}: {1}" -f $Tag, $l)) }
+  if ($il.Count -eq 0) { Sum "$P RESULT FAIL (the IDD wrote no log: the driver did not load)" }
+  elseif (@($arr | Where-Object { $_ -match 'Arrival: 0x00000000' }).Count -eq 0) { Sum "$P RESULT FAIL (the monitor did not arrive; see the Arrival line)" }
+  elseif ($assign.Count -eq 0) { Sum "$P RESULT FAIL (monitor arrived, but Windows never gave it a swap chain)" }
+  else {
+    foreach ($a in @($assign | Select-Object -First 3)) { $Summary.Add(("idd {0}: {1}" -f $Tag, $a)) }
+    if (@($assign | Where-Object { $_ -match '\(switchrender\)' }).Count -gt 0) { Sum "$P ADAPTER RESULT PASS (the swap chain is rendered on switchrender)" }
+    else { Sum "$P ADAPTER RESULT INFO (Windows picked another render adapter)" }
+    $fr = @($il | ForEach-Object { if ($_ -match 'frames (\d+)') { [int]$Matches[1] } })
+    $maxf = (@($fr + 0) | Measure-Object -Maximum).Maximum
+    $saved = @($il | Where-Object { $_ -match 'saved to' })
+    if ($maxf -gt 0 -and $saved.Count -gt 0) { Sum ("$P FRAMES RESULT PASS ({0} frames; {1})" -f $maxf, (($saved[-1] -split 'frame.bmp ')[-1])) }
+    elseif ($maxf -gt 0) { Sum ("$P FRAMES RESULT PARTIAL ({0} frames, none saved)" -f $maxf) }
+    else { Sum "$P FRAMES RESULT FAIL (no frame arrived)" }
+  }
+  foreach ($l in @($il | Where-Object { $_ -match 'hr=0x[89A-F]|: 0x[C8]|not found' } | Select-Object -First 6)) { $Summary.Add(("idd {0}: {1}" -f $Tag, $l)) }
+  try {
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $t0 } -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'DriverFrameworks' })
+    if ($ev.Count -gt 0) { Sum ("$P UMDF events: {0} (host crashes {1})" -f $ev.Count, @($ev | Where-Object { $_.Id -eq 10110 }).Count) }
+  } catch { }
+}
+
+function Invoke-Idd {
+  $umd = Join-Path $Sys 'swrumd.dll'
+  if (-not (Test-Path $umd)) { Sum 'swrumd.dll is NOT in System32 (run Install.cmd first)'; return }
+  $inf = Join-Path $Here 'switchidd.inf'
+  if (-not (Test-Path $inf)) { Sum "missing: $inf"; return }
+  $gk = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchgpu\Parameters'
+  $g = Get-ItemProperty -LiteralPath $gk -ErrorAction SilentlyContinue
+  if ($g) { Sum ('switchgpu version 0x{0:X}' -f [uint32]$g.Version) }
+  $sec = (Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.Service -eq 'switchgpu' } | Select-Object -First 1)
+  if ($sec) {
+    $sd = (Get-PnpDeviceProperty -InstanceId $sec.InstanceId -KeyName 'DEVPKEY_Device_SecuritySDS' -ErrorAction SilentlyContinue).Data
+    Log ('switchgpu device access: ' + $sd)
+    if ($sd -notmatch 'S-1-5-90-0') { Sum 'GPU CHECK: switchgpu only lets administrators in; dwm.exe and the IDD host cannot use the GPU. Install the switchgpu 0.23.1 kit first.' }
+  }
+  $dwmBefore = @(Get-Process -Name dwm -ErrorAction SilentlyContinue | ForEach-Object { '{0}@{1:HH:mm:ss}' -f $_.Id, $_.StartTime })
+  Log ('dwm.exe before: ' + ($dwmBefore -join ', '))
+  $t0 = Get-Date
+  if (-not (Test-Path $IddDir)) { New-Item -ItemType Directory -Force $IddDir | Out-Null }
+  Get-ChildItem $IddDir -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  Grant-Everyone $IddDir -Dir
+  Remove-Item $UmdLog -Force -ErrorAction SilentlyContinue
+  Set-Content -Path $UmdLog -Value '' -Encoding ascii
+  Grant-Everyone $UmdLog
+  Set-Content -Path $DwmFile -Value '8' -Encoding ascii
+  Grant-Everyone $DwmFile
+  Set-Content -Path $AllowFile -Value 'WUDFHost.exe' -Encoding ascii
+  try {
+    # 0.22.1: A = what we want (switchrender asked for, with EDID); B = the OS picks the
+    # render adapter. If only B works, Windows refuses switchrender as an IDD render adapter.
+    # 0.22.6: the switchrender LUID from D3DKMT (DXGI in the IDD host shows the IDD adapter under switchrender's name).
+    $swl = ''
+    foreach ($a in [SwoaRender]::Adapters()) { if ($a -match 'luid ([0-9A-F]{8}):([0-9A-F]{8}) .*SWITCHRENDER') { $swl = $Matches[1] + ':' + $Matches[2] } }
+    Sum ('switchrender LUID (D3DKMT): ' + $(if ($swl) { $swl } else { 'not found' }))
+    Invoke-IddPhase 'A' ("render=1 edid=1 type=hdmi luid=" + $swl) 40
+    Invoke-IddPhase 'B' 'render=0 edid=1 type=hdmi' 30
+  } finally {
+    Remove-Idd
+    Remove-Item $AllowFile -Force -ErrorAction SilentlyContinue
+    $left = if (Test-Path $DwmFile) { (Get-Content $DwmFile -TotalCount 1) } else { '?' }
+    Remove-Item $DwmFile -Force -ErrorAction SilentlyContinue
+    Log ("IDD removed; swrumd-allow.txt removed: {0}; swrumd-dwm.txt removed: {1} (dwm opens left: {2})" -f (-not (Test-Path $AllowFile)), (-not (Test-Path $DwmFile)), $left)
+  }
+  Start-Sleep -Seconds 3
+  $dwmAfter = @(Get-Process -Name dwm -ErrorAction SilentlyContinue | ForEach-Object { '{0}@{1:HH:mm:ss}' -f $_.Id, $_.StartTime })
+  Log ('dwm.exe after: ' + ($dwmAfter -join ', '))
+  if (($dwmAfter -join ',') -ne ($dwmBefore -join ',')) { Sum ('DWM RESTARTED during the test (before ' + ($dwmBefore -join ', ') + ', after ' + ($dwmAfter -join ', ') + ')') }
+
+  # swrumd.log: what dwm.exe and the IDD host did.
+  $ul = @()
+  if (Test-Path $UmdLog) { $ul = @(Get-Content $UmdLog | Where-Object { $_ -match ' (dwm|WUDFHost)\.exe: ' }) }
+  foreach ($pn in 'dwm', 'WUDFHost') {
+    $lines = @($ul | Where-Object { $_ -match (' ' + $pn + '\.exe: ') })
+    $open = @($lines | Where-Object { $_ -match 'OpenAdapter' }).Count
+    $dev = @($lines | Where-Object { $_ -match ': CreateDevice ->' }).Count
+    $refused = @($lines | Where-Object { $_ -match 'refused' }).Count
+    Sum ("W8B1 UMD {0}.exe: {1} log lines, OpenAdapter {2}x, CreateDevice {3}x, refused {4}x" -f $pn, $lines.Count, $open, $dev, $refused)
+    $stubs = @($lines | Where-Object { $_ -match ': (dev|dxgi) \w+ #1$' -and $_ -notmatch ': dev Calc' } | ForEach-Object { ($_ -split ': ')[-1] -replace ' #1$', '' })
+    if ($stubs.Count -gt 0) { Sum ("W8B1 UMD {0}.exe STUBS CALLED: {1}" -f $pn, ($stubs -join ', ')) }
+    # 0.23.0: dwm.exe presents the IDD frame through the kernel (pfnPresentCb).
+    $kp = @($lines | Where-Object { $_ -match 'kernel present|CreateContextCb|hang watchdog' })
+    if ($kp.Count -gt 0) {
+      $kok = @($kp | Where-Object { $_ -match 'kernel present #\d+ alloc .* -> 0x00000000' }).Count
+      Sum ("W8B1 UMD {0}.exe KERNEL PRESENT: {1} lines, {2} logged presents OK" -f $pn, $kp.Count, $kok)
+      foreach ($l in @($kp | Select-Object -First 6)) { $Summary.Add(("umd {0}: {1}" -f $pn, $l)) }
+    }
+    foreach ($l in $lines) { if ($l -match 'hr=0x[89A-F]|-> 0x[89A-F]|fail|error|E_') { $Summary.Add(("umd {0}: {1}" -f $pn, $l)) } }
+  }
+  Log ("--- swrumd.log lines from dwm.exe / WUDFHost.exe: {0} (first 400 below)" -f $ul.Count)
+  foreach ($l in @($ul | Select-Object -First 400)) { Log "  $l" }
+  try {
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $t0 } -ErrorAction SilentlyContinue | Where-Object { $_.Id -in 1000, 1001, 1002 -and $_.Message -match 'dwm\.exe|WUDFHost\.exe|switchidd|swrumd' })
+    foreach ($e in $ev) { Sum ('event ' + $e.Id + ' ' + $e.ProviderName + ': ' + (($e.Message -split "`n")[0..3] -join ' | ')) }
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $t0 } -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'DriverFrameworks|Display|dxgkrnl' -or $_.Message -match 'switchidd|WUDF' })
+    foreach ($e in @($ev | Select-Object -First 20)) { Log ('system event ' + $e.Id + ' ' + $e.ProviderName + ': ' + (($e.Message -split "`n")[0])) }
+  } catch { }
+}
+
 function Get-KmtResult([string]$Text) {
   if ($Text -match 'KMTTEST RESULT (\d+)/(\d+) passed') { return @([int]$Matches[1], [int]$Matches[2]) }
   return @(0, -1)
@@ -857,11 +1085,17 @@ switch ($Mode) {
     Show-Status
     Invoke-App
   }
+  'Idd' {
+    Show-Status
+    Invoke-Idd
+  }
   'Probe' {
     Invoke-Probe
     Show-Status
   }
   'Remove' {
+    Remove-Idd
+    Remove-IddPackages
     Remove-Old
     Sum 'switchrender removed. Restart Windows if the device is still listed.'
   }

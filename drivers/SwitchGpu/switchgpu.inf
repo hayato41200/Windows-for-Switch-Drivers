@@ -9,7 +9,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = switchgpu.cat
-DriverVer   = 12/06/2026,0.23.0.0
+DriverVer   = 12/06/2026,0.23.1.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -37,7 +37,7 @@ switchgpu.sys
 AddReg = SwGpu_Security
 
 [SwGpu_Security]
-HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)(A;;GA;;;S-1-5-90-0)(A;;GA;;;S-1-5-84-0-0-0-0-0)"
 
 [SwGpu_Inst.NT.Services]
 AddService = switchgpu, 0x00000002, SwGpu_Service

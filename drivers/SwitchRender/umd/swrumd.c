@@ -43,8 +43,8 @@
  * 0.7.0: 0.6.0 answered quality 1 for 4x MSAA on R32G32B32A32_FLOAT and the
  * runtime destroyed the device at once. No MSAA (and no MSAA format bits).
  *
- * dwm.exe is always refused: a half-done render adapter must not be used by
- * the desktop compositor.
+ * dwm.exe is refused unless a W8b test allows it (DwmAllowed below): a
+ * half-done render adapter must not be used by the desktop compositor.
  *
  * Built with llvm-mingw (like DXVK) against the WDK d3d10umddi.h.
  */
@@ -55,8 +55,9 @@
 #include <d3d10umddi.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.19.0"
+#define SWRUMD_VERSION "0.21.3"
 
 static CRITICAL_SECTION g_logLock;
 static char g_exe[MAX_PATH];
@@ -381,13 +382,41 @@ static HRESULT APIENTRY GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_
  * "draw" through it. Allowed: d3dprobe.exe, plus exe names listed one per line
  * in C:\Users\Public\swrumd-allow.txt (for later tests with real programs).
  * 0.13.0 (W7a): also d3dh6.exe and d3dh6w.exe (H6 tests, run with -swr).
- * dwm.exe is never allowed. */
+ * dwm.exe: see DwmAllowed. */
+
+/* 0.20.0 (W8b1): dwm.exe may open the adapter only while the kit's IDD test
+ * runs: C:\Users\Public\swrumd-dwm.txt holds how many opens are left. Every
+ * open by dwm.exe takes one, so a DWM that keeps failing and restarting runs
+ * out and gets the old refusal (Windows then composes on another adapter).
+ * The kit deletes the file when the test ends. */
+#define SWR_DWM_FILE "C:\\Users\\Public\\swrumd-dwm.txt"
+static BOOL DwmAllowed(void)
+{
+    char buf[32];
+    DWORD got = 0, put = 0;
+    long left;
+    HANDLE h = CreateFileA(SWR_DWM_FILE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    if (!ReadFile(h, buf, sizeof(buf) - 1, &got, NULL)) got = 0;
+    buf[got] = 0;
+    left = strtol(buf, NULL, 10);
+    if (left > 0) {
+        int n = wsprintfA(buf, "%ld\r\n", left - 1);
+        SetFilePointer(h, 0, NULL, FILE_BEGIN);
+        WriteFile(h, buf, (DWORD)n, &put, NULL);
+        SetEndOfFile(h);
+    }
+    CloseHandle(h);
+    Log("dwm.exe open: %ld left before this one (%s)", left, left > 0 ? "allowed" : "refused");
+    return left > 0;
+}
+
 static BOOL Allowed(void)
 {
     char buf[1024];
     DWORD got = 0;
     HANDLE h;
-    if (lstrcmpiA(g_exe, "dwm.exe") == 0) return FALSE;
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0) return DwmAllowed();
     if (lstrcmpiA(g_exe, "d3dprobe.exe") == 0) return TRUE;
     if (lstrcmpiA(g_exe, "d3dh6.exe") == 0 || lstrcmpiA(g_exe, "d3dh6w.exe") == 0) return TRUE;   /* 0.13.0 (W7a) */
     h = CreateFileA("C:\\Users\\Public\\swrumd-allow.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,

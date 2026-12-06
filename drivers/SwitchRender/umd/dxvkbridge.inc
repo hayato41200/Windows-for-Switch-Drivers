@@ -53,11 +53,23 @@ static HRESULT DxInit(void)
     snprintf(icd, sizeof(icd), "%s\\nouveau_icd.json", g_dxDir);
     SetEnvironmentVariableA("VK_DRIVER_FILES", icd);
     SetEnvironmentVariableA("LOADER_USE_UNSAFE_FILE_SEARCH", "1");   /* the loader ignores VK_DRIVER_FILES when elevated otherwise */
-    SetEnvironmentVariableA("DXVK_LOG_PATH", "C:\\Users\\Public");
-    SetEnvironmentVariableA("DXVK_LOG_LEVEL", "info");
+    /* 0.20.1 (W8b1): dwm.exe and the IDD host log into C:\Users\Public\swidd (the kit
+     * makes it writable for them), one NVK trace per process. */
+    {
+        BOOL idd = lstrcmpiA(g_exe, "dwm.exe") == 0 || lstrcmpiA(g_exe, "WUDFHost.exe") == 0;
+        char tr[MAX_PATH];
+        const char *dir = idd ? "C:\\Users\\Public\\swidd" : "C:\\Users\\Public";
+        SetEnvironmentVariableA("DXVK_LOG_PATH", dir);
+        SetEnvironmentVariableA("DXVK_LOG_LEVEL", "info");
+        if (idd) {
+            snprintf(tr, sizeof(tr), "%s\\swgpu-trace-%s-%lu.txt", dir, g_exe, GetCurrentProcessId());
+            _putenv_s("SWGPU_TRACE", tr);
+        }
+    }
     /* NVK reads these with the CRT getenv(), which does not see SetEnvironmentVariable
      * (0.9.2 got no trace): _putenv_s updates the shared UCRT table and the process. */
-    _putenv_s("SWGPU_TRACE", "C:\\Users\\Public\\swgpu-trace-umd.txt");   /* NVK bring-up trace + vk_error messages */
+    if (!getenv("SWGPU_TRACE"))
+        _putenv_s("SWGPU_TRACE", "C:\\Users\\Public\\swgpu-trace-umd.txt");   /* NVK bring-up trace + vk_error messages */
     /* W7e: NVK caches HOST_CACHED (non-coherent) mappings only with this; DXVK
      * never uses that type, only vkreadback.inc does. */
     _putenv_s("SWGPU_CACHED", "all");
@@ -102,6 +114,11 @@ typedef struct SWR_DEV {
     /* W7c: kernel allocations for shared / displayable resources */
     HANDLE RtDevice;
     const D3DDDI_DEVICECALLBACKS *Kt;
+    /* 0.21.0 (W8b1): kernel present (DWM's IDD swap chain) */
+    DXGI_DDI_BASE_CALLBACKS *DxgiCb;
+    HANDLE KmCtx;                     /* switchrender context made with CreateContextCb, 0 = none yet */
+    BOOL KmCtxFailed;
+    ID3D11Query *PresQuery;           /* DXVK event query: GPU done before the kernel present */
 } SWR_DEV;
 _Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
 
@@ -115,7 +132,14 @@ typedef struct SWR_RES {
 
 typedef struct SWR_RTV {
     ID3D11RenderTargetView *Rtv;
+    /* 0.21.1: RotateResourceIdentities swaps the DXVK textures under the DDI
+     * resources; the view is made again when its resource's texture changed. */
+    struct SWR_RES *Res;
+    ID3D11Resource *Made;             /* the texture Rtv was made from (not referenced) */
+    D3D11_RENDER_TARGET_VIEW_DESC Desc;
 } SWR_RTV;
+
+static ID3D11RenderTargetView *RtvGet(SWR_RTV *v);
 
 _Static_assert(sizeof(SWR_RES) <= 64 && sizeof(SWR_RTV) <= 64, "fits the Calc*Size answer");
 
@@ -182,6 +206,70 @@ static UINT DxgiToDdiFormat(UINT f)
     case 88: case 93: return 22;   /* B8G8R8X8 -> D3DDDIFMT_X8R8G8B8 */
     default: return 0;
     }
+}
+
+/* 0.21.3 (W8b1): hang watchdog. dwm.exe stops inside DXVK's shared texture
+ * creation (often the 2nd one). If a watched call is still running after 5 s,
+ * a minidump with every thread's stack is written once per process to
+ * C:\Users\Public\swidd\hang-<exe>-<pid>.dmp (the kit collects it). */
+typedef BOOL (WINAPI *PFN_MDWD)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+                                PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+static volatile LONG g_hangDumped;
+typedef struct HANG_WATCH { HANDLE Ev; char What[96]; } HANG_WATCH;
+
+static DWORD WINAPI HangWatchThread(LPVOID p)
+{
+    HANG_WATCH *w = (HANG_WATCH *)p;
+    if (WaitForSingleObject(w->Ev, 5000) == WAIT_TIMEOUT) {
+        Log("hang watchdog: %s still running after 5 s", w->What);
+        if (!InterlockedExchange(&g_hangDumped, 1)) {
+            char path[MAX_PATH];
+            HMODULE dh = LoadLibraryA("dbghelp.dll");
+            PFN_MDWD mdwd = dh ? (PFN_MDWD)(void *)GetProcAddress(dh, "MiniDumpWriteDump") : NULL;
+            HANDLE f;
+            BOOL ok = FALSE;
+            snprintf(path, sizeof(path), "C:\\Users\\Public\\swidd\\hang-%s-%lu.dmp", g_exe, GetCurrentProcessId());
+            f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (f != INVALID_HANDLE_VALUE && mdwd) {
+                ok = mdwd(GetCurrentProcess(), GetCurrentProcessId(), f,
+                          (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+                                          MiniDumpWithIndirectlyReferencedMemory), NULL, NULL, NULL);
+            }
+            Log("hang watchdog: minidump %s -> %s (error %lu)", path, ok ? "written" : "FAILED", ok ? 0 : GetLastError());
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        }
+        WaitForSingleObject(w->Ev, INFINITE);
+        Log("hang watchdog: %s finished after all", w->What);
+    }
+    CloseHandle(w->Ev);
+    free(w);
+    return 0;
+}
+
+/* Returns the event to signal when the call is done (NULL if no watch). */
+static HANDLE HangWatchStart(const char *what)
+{
+    HANG_WATCH *w = (HANG_WATCH *)calloc(1, sizeof(*w));
+    HANDLE ev, th;
+    if (!w) return NULL;
+    ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ev || !DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &w->Ev, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        if (ev) CloseHandle(ev);
+        free(w);
+        return NULL;
+    }
+    lstrcpynA(w->What, what, sizeof(w->What));
+    th = CreateThread(NULL, 0, HangWatchThread, w, 0, NULL);
+    if (!th) { CloseHandle(w->Ev); free(w); CloseHandle(ev); return NULL; }
+    CloseHandle(th);
+    return ev;
+}
+
+static void HangWatchEnd(HANDLE ev)
+{
+    if (!ev) return;
+    SetEvent(ev);
+    CloseHandle(ev);
 }
 
 static UINT ShareRegister(ID3D11Resource *res, UINT token);   /* W7g: stubbridge.inc */
@@ -284,7 +372,13 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
              * open the same memory (KMT token in the kernel allocation). */
             D3D11_TEXTURE2D_DESC sd = td;
             sd.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
-            hr = ID3D11Device_CreateTexture2D(d->Dev, &sd, pInit, (ID3D11Texture2D **)&r->Res);
+            /* 0.20.1: DXVK flushes and waits for the GPU here; dwm.exe stopped in this call. */
+            Log("bridge: shared tex2d %ux%u fmt %u: DXVK create (flush + GPU wait) ...", sd.Width, sd.Height, (UINT)sd.Format);
+            {
+                HANDLE wd = HangWatchStart("shared tex2d create");
+                hr = ID3D11Device_CreateTexture2D(d->Dev, &sd, pInit, (ID3D11Texture2D **)&r->Res);
+                HangWatchEnd(wd);
+            }
             if (FAILED(hr)) {
                 Log("bridge: shared tex2d %ux%u fmt %u -> 0x%08lX, making it unshared", sd.Width, sd.Height,
                     (UINT)sd.Format, (unsigned long)hr);
@@ -395,6 +489,7 @@ static VOID APIENTRY BrCreateRenderTargetView(D3D10DDI_HDEVICE hDevice, const D3
             vd.Texture2D.MipSlice = a->Tex2D.MipSlice;
         }
         hr = ID3D11Device_CreateRenderTargetView(d->Dev, r->Res, &vd, &v->Rtv);
+        if (SUCCEEDED(hr)) { v->Res = r; v->Made = r->Res; v->Desc = vd; }
     }
     Log("bridge: CreateRenderTargetView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
         (unsigned long)hr);
@@ -407,12 +502,33 @@ static VOID APIENTRY BrDestroyRenderTargetView(D3D10DDI_HDEVICE hDevice, D3D10DD
     (void)hDevice;
     if (v->Rtv) ID3D11RenderTargetView_Release(v->Rtv);
     v->Rtv = NULL;
+    v->Res = NULL;
+    v->Made = NULL;
+}
+
+static ID3D11RenderTargetView *RtvGet(SWR_RTV *v)
+{
+    ID3D11Device *dev = NULL;
+    ID3D11RenderTargetView *nv = NULL;
+    static LONG remakes;
+    if (!v) return NULL;
+    if (!v->Res || !v->Res->Res || v->Res->Res == v->Made) return v->Rtv;
+    ID3D11Resource_GetDevice(v->Res->Res, &dev);
+    if (dev && SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev, v->Res->Res, &v->Desc, &nv))) {
+        if (v->Rtv) ID3D11RenderTargetView_Release(v->Rtv);
+        v->Rtv = nv;
+        v->Made = v->Res->Res;
+        if (InterlockedIncrement(&remakes) <= 5) Log("bridge: render target view made again after a rotation");
+    }
+    if (dev) ID3D11Device_Release(dev);
+    return v->Rtv;
 }
 
 static VOID APIENTRY BrClearRenderTargetView(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hView, FLOAT c[4])
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RTV *v = RTV(hView);
+    RtvGet(v);
     if (v->Rtv) ID3D11DeviceContext_ClearRenderTargetView(d->Ctx, v->Rtv, c);
     Log("bridge: ClearRenderTargetView %.3f %.3f %.3f %.3f%s", c[0], c[1], c[2], c[3], v->Rtv ? "" : " (no view)");
 }
@@ -466,6 +582,14 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     Log("bridge: DestroyDevice");
     VkrbDestroy(d->Vk);
     d->Vk = NULL;
+    if (d->PresQuery) ID3D11Query_Release(d->PresQuery);
+    d->PresQuery = NULL;
+    if (d->KmCtx && d->Kt && d->Kt->pfnDestroyContextCb) {
+        D3DDDICB_DESTROYCONTEXT dc;
+        dc.hContext = d->KmCtx;
+        d->Kt->pfnDestroyContextCb(d->RtDevice, &dc);
+    }
+    d->KmCtx = NULL;
     for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
     free(d->PresBits);
     d->PresBits = NULL;
@@ -499,6 +623,9 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     d->Cb = a->pUMCallbacks;
     d->RtDevice = a->hRTDevice.handle;
     d->Kt = a->pKTCallbacks;
+    d->DxgiCb = a->DXGIBaseDDI.pDXGIBaseCallbacks;
+    /* 0.21.2: the IDD host's device needs a kernel context (see KmContextEnsure) */
+    if (lstrcmpiA(g_exe, "WUDFHost.exe") == 0 || lstrcmpiA(g_exe, "dwm.exe") == 0) KmContextEnsure(d, "CreateDevice");
     f->pfnCreateResource = BrCreateResource;
     f->pfnDestroyResource = BrDestroyResource;
     f->pfnCreateRenderTargetView = BrCreateRenderTargetView;

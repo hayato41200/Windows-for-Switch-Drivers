@@ -52,6 +52,16 @@ foreach ($ext in 'sys', 'inf') { Copy-Item (Join-Path $Build "switchrender.$ext"
 Copy-Item (Join-Path $Build 'swrumd.dll') $kit
 foreach ($f in $map.Values) { Copy-Item (Join-Path $Build $f) $kit }
 Copy-Item (Join-Path $vk 'NOTICE-vulkan.txt') $kit
+# W8b1: the test indirect display SwitchIdd (MSVC, UMDF2 + IddCx; its own catalog).
+$env:SWOA_THUMB = (Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=SwitchWOA Test Driver Signing' -and $_.NotAfter -gt (Get-Date) } | Select-Object -First 1).Thumbprint
+$iddArgs = @('/c', (Join-Path $Root 'drivers\SwitchIdd\build.cmd'))
+if ($NoSign) { $iddArgs += 'nosign' }
+& cmd.exe @iddArgs
+if ($LASTEXITCODE -ne 0) { throw 'switchidd build failed' }
+foreach ($f in 'switchidd.dll', 'switchidd.inf', 'switchidd.cat') {
+    $src = Join-Path $Root "build\SwitchIdd\$f"
+    if (Test-Path $src) { Copy-Item $src $kit -Force }
+}
 if ($NoSign) {
     $inf2cat = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x86\Inf2Cat.exe'
     & $inf2cat "/driver:$kit" '/os:10_VB_ARM64' '/uselocaltime'
