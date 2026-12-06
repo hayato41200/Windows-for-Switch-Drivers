@@ -59,9 +59,10 @@ static const GUID SWR_GPU_INTERFACE = { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81
 #define SWR_GPU_PUSH_OFF   0x1000u
 #define SWR_GPU_IDLE_MS    5000u
 #define SWR_GPU_WAIT_MS    2000u
+#define SWR_SELF_RESET_MS  1500u          /* T2: below the TDR delay (2 s by default) */
 #define SWR_QUEUE          256u
 
-#define SWR_VERSION        0x00000602u      /* 0.6.2 */
+#define SWR_VERSION        0x00000700u      /* 0.7.0 (T2: self-handled hang) */
 #define SWR_TAG            'RwsS'
 #define SWR_SEQ_FILE       L"\\DosDevices\\C:\\switchrender-seq.bin"
 #define SWR_APERTURE_BASE  0x100000000ull   /* GPU logical base of the aperture segment */
@@ -125,7 +126,11 @@ typedef struct _SWR_ESC_STATUS_DATA {
     ULONG GpuExecs;                         /* jobs run on the GPU */
     ULONG GpuErrors;                        /* jobs whose GPU run failed */
     ULONG GpuMirror;                        /* last fence id the GPU wrote */
+    /* 0.7.0 (T2), filled when the caller's buffer is big enough */
+    ULONG SelfResets;                       /* hangs the driver cleaned up itself */
+    ULONG LastHangMs;                       /* how long the last one waited */
 } SWR_ESC_STATUS_DATA;
+#define SWR_ESC_STATUS_V1  (16u * sizeof(ULONG))
 
 typedef struct _SWR_JOB {
     ULONG Fence;
@@ -162,6 +167,7 @@ typedef struct _SWR_ADAPTER {
     KSPIN_LOCK Lock;
     volatile LONG SubmittedFence;           /* last fence handed to SubmitCommand */
     volatile LONG CompletedFence;           /* last fence reported as completed */
+    volatile LONG LastSubmitFence;          /* T1: newest SubmissionFenceId seen by SubmitCommand */
     volatile LONG PreemptFence;             /* pending preemption request, 0 = none */
     volatile LONG PreemptReport;            /* preemption fence being reported */
     volatile LONG NotifyFence;              /* value used by the sync callback */
@@ -188,6 +194,10 @@ typedef struct _SWR_ADAPTER {
     ULONG64 GpuVa;
     ULONG64 GpuIdleSince;
     volatile LONG GpuState, GpuStatus, GpuExecs, GpuErrors, GpuMirror;
+    /* T2: self-handled hang (worker thread) */
+    ULONG HangFence;
+    ULONG64 HangSince;
+    volatile LONG SelfResets, LastHangMs;
 } SWR_ADAPTER, *PSWR_ADAPTER;
 
 /* ------------------------------------------------------------ debug counters */
@@ -581,14 +591,38 @@ static VOID SwrCheckPreempt(PSWR_ADAPTER a)
     KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
 }
 
+/* T2: the driver handles a hang itself, before Windows' TDR fires (whose reset
+ * path blue-screens inside dxgmms1). After SWR_SELF_RESET_MS the GPU link is
+ * closed (switchgpu frees the context and recovers the channel), the hung
+ * packet is reported complete, and the jobs queued behind it run normally.
+ * Returns TRUE when the hang is over. */
+static BOOLEAN SwrSelfReset(PSWR_ADAPTER a)
+{
+    ULONG64 waited = KeQueryInterruptTime() - a->HangSince;
+    if (!a->Hung) return TRUE;              /* Windows reset it first */
+    if (waited < SWR_SELF_RESET_MS * 10000ull) return FALSE;
+    if (a->GpuFile != NULL) SwrGpuClose(a);
+    InterlockedExchange(&a->GpuState, 0);   /* reopened by the next job */
+    InterlockedExchange(&a->LastHangMs, (LONG)(waited / 10000ull));
+    InterlockedIncrement(&a->SelfResets);
+    InterlockedExchange(&a->SubmittedFence, (LONG)a->HangFence);
+    InterlockedExchange(&a->Hung, 0);
+    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+    RegPutDword(L"SelfResets", (ULONG)a->SelfResets);
+    RegPutDword(L"SelfResetFence", a->HangFence);
+    RegPutDword(L"SelfResetMs", (ULONG)a->LastHangMs);
+    return TRUE;
+}
+
 static VOID SwrWorker(PVOID Context)
 {
     PSWR_ADAPTER a = (PSWR_ADAPTER)Context;
     LARGE_INTEGER timeout;
     SWR_JOB j;
 
-    timeout.QuadPart = -10ll * 1000 * 1000;   /* 1 s */
     for (;;) {
+        /* 100 ms while a hang is pending (T2), else 1 s */
+        timeout.QuadPart = a->Hung ? -10ll * 1000 * 100 : -10ll * 1000 * 1000;
         (VOID)KeWaitForSingleObject(&a->WorkEvent, Executive, KernelMode, FALSE, &timeout);
         if (a->StopWorker) break;
         /* 0.6.2: wake the GPU when an app creates a device, before its first job:
@@ -601,10 +635,16 @@ static VOID SwrWorker(PVOID Context)
         }
         for (;;) {
             ULONG value;
+            if (a->Hung && !SwrSelfReset(a)) break;   /* T2: jobs behind a hang wait */
             SwrCheckPreempt(a);
             if (!SwrPopJob(a, &j)) break;
-            if (j.Hang) { InterlockedExchange(&a->Hung, 1); Count(C_HangSubmit); continue; }
-            if (a->Hung) continue;          /* never completes until the TDR reset */
+            if (j.Hang) {
+                a->HangFence = j.Fence;
+                a->HangSince = KeQueryInterruptTime();
+                InterlockedExchange(&a->Hung, 1);
+                Count(C_HangSubmit);
+                continue;
+            }
             value = j.Value;
             if (a->GpuState == 0) {
                 NTSTATUS st = SwrGpuOpen(a);
@@ -687,6 +727,7 @@ static NTSTATUS SwrStartDevice(PVOID MiniportDeviceContext, PDXGK_START_INFO Dxg
     a->CompletedFence = 0;
     a->PreemptFence = 0;
     a->Hung = 0;
+    a->SelfResets = 0;
     a->PendingValueFence = 0;
     a->QHead = a->QTail = 0;
     a->StopWorker = 0;
@@ -1265,6 +1306,7 @@ static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s
     if (a->QTail - a->QHead < SWR_QUEUE) {
         SWR_JOB *j = &a->Queue[a->QTail % SWR_QUEUE];
         j->Fence = s->SubmissionFenceId;
+        InterlockedExchange(&a->LastSubmitFence, (LONG)s->SubmissionFenceId);
         j->Store = store;
         j->Value = value;
         j->Hang = hang;
@@ -1300,6 +1342,12 @@ static NTSTATUS SwrResetFromTimeout(HANDLE hAdapter)
 { SwrTrace(34);
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Reset);
+    /* T1: what the driver knew when Windows reset it (read back after a blue screen). */
+    RegPutDword(L"ResetSubmitted", (ULONG)a->SubmittedFence);
+    RegPutDword(L"ResetCompleted", (ULONG)a->CompletedFence);
+    RegPutDword(L"ResetLastSubmit", (ULONG)a->LastSubmitFence);
+    RegPutDword(L"ResetHung", (ULONG)a->Hung);
+    RegPutDword(L"ResetQueued", a->QTail - a->QHead);
     KeRemoveQueueDpc(&a->CompleteDpc);
     InterlockedExchange(&a->PreemptFence, 0);
     InterlockedExchange(&a->Hung, 0);       /* the "engine" is reset */
@@ -1310,6 +1358,7 @@ static NTSTATUS SwrResetFromTimeout(HANDLE hAdapter)
         a->QHead = a->QTail;                /* drop jobs that did not run */
         KeReleaseSpinLock(&a->QLock, old);
     }
+    Flush();
     return STATUS_SUCCESS;
 }
 
@@ -1318,8 +1367,10 @@ static NTSTATUS SwrRestartFromTimeout(HANDLE hAdapter)
 { SwrTrace(35);
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Restart);
-    InterlockedExchange(&a->SubmittedFence, 0);
-    InterlockedExchange(&a->CompletedFence, 0);
+    /* T1: fence ids keep growing across a reset (W5a set them back to 0 here).
+     * Packets dropped by the reset are not reported; the next job reports its
+     * own (higher) fence. */
+    RegPutDword(L"RestartCompleted", (ULONG)a->CompletedFence);
     Flush();
     return STATUS_SUCCESS;
 }
@@ -1383,10 +1434,11 @@ static NTSTATUS SwrEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *e)
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Escape);
     /* Escape 'SWRS' returns the W5a submission state (test tools). */
-    if (e->pPrivateDriverData && e->PrivateDriverDataSize >= sizeof(SWR_ESC_STATUS_DATA) &&
+    if (e->pPrivateDriverData && e->PrivateDriverDataSize >= SWR_ESC_STATUS_V1 &&
         ((ULONG *)e->pPrivateDriverData)[0] == SWR_ESC_STATUS) {
         SWR_ESC_STATUS_DATA *d = (SWR_ESC_STATUS_DATA *)e->pPrivateDriverData;
-        RtlZeroMemory(d, sizeof(*d));
+        BOOLEAN v2 = e->PrivateDriverDataSize >= sizeof(SWR_ESC_STATUS_DATA);
+        RtlZeroMemory(d, v2 ? sizeof(*d) : SWR_ESC_STATUS_V1);
         d->Magic = SWR_ESC_STATUS;
         d->Version = SWR_VERSION;
         d->Submitted = (ULONG)a->SubmittedFence;
@@ -1403,6 +1455,10 @@ static NTSTATUS SwrEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *e)
         d->GpuExecs = (ULONG)a->GpuExecs;
         d->GpuErrors = (ULONG)a->GpuErrors;
         d->GpuMirror = (ULONG)a->GpuMirror;
+        if (v2) {
+            d->SelfResets = (ULONG)a->SelfResets;
+            d->LastHangMs = (ULONG)a->LastHangMs;
+        }
         return STATUS_SUCCESS;
     }
     /* Escape 'SWRV' returns the driver version (test tools). */

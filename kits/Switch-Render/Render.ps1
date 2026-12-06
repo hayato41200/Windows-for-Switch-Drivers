@@ -12,8 +12,9 @@
                   DxgKrnl ETW trace of the first restart (C:\SwitchWOA-Render-dxg.etl).
   -Mode Kmt     : run kmttest.exe -v (D3DKMT calls against the adapter) and log it.
                   0.5.0+: also three submissions through D3DKMTRender (W5a).
-  -Mode Tdr     : kmttest.exe -v -tdr (a submission that never completes, so Windows
-                  resets the adapter = TDR), then kmttest.exe -v again to show recovery.
+  -Mode Tdr     : kmttest.exe -v -tdr (a submission that never completes), then
+                  kmttest.exe -v again to show recovery. 0.18.0 (T2): the driver cleans
+                  the hang up itself after 1.5 s, before Windows' TDR fires.
   -Mode D3D     : 0.7.0+ (W6a): run d3dprobe.exe (DXGI adapter list + D3D11CreateDevice on
                   the switchrender adapter) and log the calls swrumd.dll recorded in
                   C:\Users\Public\swrumd.log.
@@ -495,7 +496,7 @@ function Invoke-Kmt([string[]]$KmtArgs = @('-v'), [string]$Label = 'kmt') {
   $out = & $exe @KmtArgs 2>&1
   $code = $LASTEXITCODE
   $text = @()
-  foreach ($l in $out) { Log "  $l"; $text += "$l"; if ("$l" -match 'RESULT|FAIL|TDR reset seen') { $Summary.Add("${Label}: $l") } }
+  foreach ($l in $out) { Log "  $l"; $text += "$l"; if ("$l" -match 'RESULT|FAIL|TDR reset seen|self reset seen|Windows reset the adapter') { $Summary.Add("${Label}: $l") } }
   Sum ("{0}: kmttest exit code {1}" -f $Label, $code)
   return ($text -join "`n")
 }
@@ -702,17 +703,32 @@ switch ($Mode) {
     elseif ($t -match 'STEP render_on_gpu: FAIL') { Sum 'W5B GPU RESULT FAIL (see gpu_state / gpu_status above; switchgpu 0.22.0 or newer is needed)' }
   }
   'Tdr' {
+    # T1 (user approved 2026-12-06): show the 4 stop code parameters on the blue screen.
+    $cck = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
+    $old = (Get-ItemProperty $cck -ErrorAction SilentlyContinue).DisplayParameters
+    Set-ItemProperty -Path $cck -Name DisplayParameters -Value 1 -Type DWord
+    Log ("CrashControl DisplayParameters: {0} -> 1 (the blue screen shows the stop code parameters)" -f $(if ($null -eq $old) { 'not set' } else { $old }))
     Show-Status
     $t1 = Invoke-Kmt @('-v', '-tdr') 'tdr'
     Start-Sleep -Seconds 3
     $t2 = Invoke-Kmt @('-v') 'after'
     Show-TdrEvents
     $r2 = Get-KmtResult $t2
-    $reset = $t1 -match 'STEP tdr_reset: PASS'
     $again = ($r2[1] -gt 0) -and ($r2[0] -eq $r2[1]) -and ($t2 -match 'STEP render_fence_complete: PASS')
-    if ($reset -and $again) { Sum 'W5A TDR RESULT PASS (the hang was reset by Windows and new work runs again)' }
-    elseif ($reset) { Sum 'W5A TDR RESULT PARTIAL (reset seen, but the run after it did not fully pass)' }
-    else { Sum 'W5A TDR RESULT FAIL (no TDR reset seen)' }
+    if ($t1 -match 'STEP self_reset:') {
+      # 0.18.0 (T2): the driver handles the hang itself.
+      $self = $t1 -match 'STEP self_reset: PASS'
+      $next = ($t1 -match 'STEP after_hang_fence_complete: PASS') -and ($t1 -match 'STEP after_hang_on_gpu: PASS')
+      if ($self -and $next -and $again) { Sum 'T2 HANG RESULT PASS (the driver cleaned up the hang itself, the same context and new work run again on the GPU)' }
+      elseif ($self) { Sum 'T2 HANG RESULT PARTIAL (self reset seen, but the work after it did not fully pass)' }
+      elseif ($t1 -match 'Windows reset the adapter') { Sum 'T2 HANG RESULT FAIL (Windows reset the adapter before the driver did)' }
+      else { Sum 'T2 HANG RESULT FAIL (no self reset seen)' }
+    } else {
+      $reset = $t1 -match 'STEP tdr_reset: PASS'
+      if ($reset -and $again) { Sum 'W5A TDR RESULT PASS (the hang was reset by Windows and new work runs again)' }
+      elseif ($reset) { Sum 'W5A TDR RESULT PARTIAL (reset seen, but the run after it did not fully pass)' }
+      else { Sum 'W5A TDR RESULT FAIL (no TDR reset seen)' }
+    }
     Show-Status
   }
   'D3D' {
