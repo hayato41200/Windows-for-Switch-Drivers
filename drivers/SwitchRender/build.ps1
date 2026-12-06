@@ -44,6 +44,10 @@ if (Test-Path $kmt) { Copy-Item $kmt $kit -Force } else { Write-Warning 'build\k
 & bash (Join-Path $PSScriptRoot 'd3dprobe/build-d3dprobe.sh')
 if ($LASTEXITCODE -ne 0) { throw 'd3dprobe build failed' }
 Copy-Item (Join-Path $Root 'build\d3dprobe\d3dprobe.exe') $kit -Force
+# W7a: d3dh6.exe / d3dh6w.exe (H6 tests from SwitchGpu\vktest), run with -swr.
+& bash (Join-Path $PSScriptRoot 'd3dprobe/build-h6.sh')
+if ($LASTEXITCODE -ne 0) { throw 'd3dh6 build failed' }
+foreach ($e in 'd3dh6.exe', 'd3dh6w.exe') { Copy-Item (Join-Path $Root "build\d3dh6\$e") $kit -Force }
 foreach ($ext in 'sys', 'inf') { Copy-Item (Join-Path $Build "switchrender.$ext") $kit }
 Copy-Item (Join-Path $Build 'swrumd.dll') $kit
 foreach ($f in $map.Values) { Copy-Item (Join-Path $Build $f) $kit }

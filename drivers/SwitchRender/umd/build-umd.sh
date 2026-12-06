@@ -7,5 +7,5 @@ WDK=${WDK:-"/c/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0"}
 OUT=${OUT:-../../../build/swrumd}
 mkdir -p "$OUT"
 "$LM/bin/aarch64-w64-mingw32-clang" -O2 -Wall -shared -static -o "$OUT/swrumd.dll" swrumd.c \
-  -idirafter "$WDK/um" -idirafter "$WDK/shared" -Wl,--kill-at -ldxguid
+  -idirafter "$WDK/um" -idirafter "$WDK/shared" -Wl,--kill-at -ldxguid -lgdi32 -luser32
 echo "built $OUT/swrumd.dll"

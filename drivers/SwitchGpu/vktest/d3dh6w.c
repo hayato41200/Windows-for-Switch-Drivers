@@ -4,6 +4,9 @@
  * updated every frame) in an 800x480 window for 600 frames, then it closes
  * itself and prints the frame rate. Prints "H6W RESULT PASS" when all
  * frames were presented without an error.
+ * -swr (W7a): the switchrender adapter through the D3D11 runtime + swrumd.dll;
+ * at the end the window is read back from the screen (GDI) to see whether the
+ * presented triangle is really visible ("H6W SCREEN ...").
  * SPDX-License-Identifier: MIT
  */
 #define COBJMACROS
@@ -15,6 +18,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 #define WIDTH 800
 #define HEIGHT 480
@@ -45,7 +49,51 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 #define FAIL(...) do { printf("H6W: " __VA_ARGS__); printf("\nH6W RESULT FAIL\n"); return 1; } while (0)
 
-int main(void)
+/* -swr (W7a): use the switchrender adapter ("Nintendo Switch GPU") through the
+ * Windows D3D11 runtime and swrumd.dll instead of the default adapter.
+ * *wanted is set when -swr was given; NULL then means "not found". */
+static IDXGIAdapter *swr_adapter(int argc, char **argv, int *wanted)
+{
+   IDXGIFactory1 *f = NULL;
+   IDXGIAdapter1 *a = NULL;
+   *wanted = 0;
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], "-swr"))
+         *wanted = 1;
+   if (!*wanted || FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f)))
+      return NULL;
+   for (UINT i = 0; IDXGIFactory1_EnumAdapters1(f, i, &a) == S_OK; i++) {
+      DXGI_ADAPTER_DESC1 d;
+      if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d)) && wcsstr(d.Description, L"Nintendo Switch GPU")) {
+         IDXGIFactory1_Release(f);
+         return (IDXGIAdapter *)a;
+      }
+      IDXGIAdapter1_Release(a);
+   }
+   IDXGIFactory1_Release(f);
+   return NULL;
+}
+
+/* Reads the centre and a corner of the window's client area from the screen. */
+static int screen_check(HWND hwnd)
+{
+   POINT c = { WIDTH / 2, HEIGHT / 2 + 40 }, k = { 8, 8 };
+   ClientToScreen(hwnd, &c);
+   ClientToScreen(hwnd, &k);
+   HDC dc = GetDC(NULL);
+   COLORREF cc = GetPixel(dc, c.x, c.y), kc = GetPixel(dc, k.x, k.y);
+   ReleaseDC(NULL, dc);
+   int cr = GetRValue(cc), cg = GetGValue(cc), cb = GetBValue(cc);
+   int kr = GetRValue(kc), kg = GetGValue(kc), kb = GetBValue(kc);
+   /* background clear = 13 13 51; the triangle at angle 0 covers the centre */
+   int bg = kr < 30 && kg < 30 && kb > 35 && kb < 70;
+   int tri = (cr + cg + cb) > 120 && !(cr < 30 && cg < 30 && cb > 35 && cb < 70);
+   printf("H6W SCREEN centre %d %d %d, corner %d %d %d: %s\n", cr, cg, cb, kr, kg, kb,
+          bg && tri ? "VISIBLE (triangle on the background)" : "NOT VISIBLE");
+   return bg && tri;
+}
+
+int main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
    HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
@@ -76,13 +124,25 @@ int main(void)
    sd.OutputWindow = hwnd;
    sd.Windowed = TRUE;
    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+   int blt = 0;   /* -blt (W7b): the older blt model (DISCARD, one buffer, not shared) */
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], "-blt"))
+         blt = 1;
+   if (blt) {
+      sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+      sd.BufferCount = 1;
+   }
    ID3D11Device *dev;
    ID3D11DeviceContext *ctx;
    IDXGISwapChain *sc;
    D3D_FEATURE_LEVEL fl;
    const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_0 };
-   HRESULT hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, want, 1, D3D11_SDK_VERSION,
-                                              &sd, &sc, &dev, &fl, &ctx);
+   int swr = 0;
+   IDXGIAdapter *adapter = swr_adapter(argc, argv, &swr);
+   if (swr && !adapter)
+      FAIL("-swr: switchrender adapter not found");
+   HRESULT hr = D3D11CreateDeviceAndSwapChain(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+                                              want, 1, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
    if (FAILED(hr))
       FAIL("D3D11CreateDeviceAndSwapChain failed: 0x%08lX", (unsigned long)hr);
 
@@ -137,7 +197,7 @@ int main(void)
       }
       if (frame >= FRAMES)
          break;
-      float a = frame * 0.03f;
+      float a = (frame >= FRAMES - 30) ? 0.0f : frame * 0.03f;   /* still at the end for the screen check */
       D3D11_MAPPED_SUBRESOURCE m;
       if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
          float *v = m.pData;
@@ -164,10 +224,19 @@ int main(void)
    }
    QueryPerformanceCounter(&t1);
    double sec = (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart;
-   printf("H6W: %d frames in %.1f s = %.1f fps (%dx%d, FLIP_DISCARD, sync interval 1)\n", frame, sec,
-          sec > 0 ? frame / sec : 0.0, WIDTH, HEIGHT);
+   printf("H6W: %d frames in %.1f s = %.1f fps (%dx%d, %s, sync interval 1)\n", frame, sec,
+          sec > 0 ? frame / sec : 0.0, WIDTH, HEIGHT, blt ? "DISCARD (blt)" : "FLIP_DISCARD");
+   int seen = -1;
+   int screen = swr;
+   for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-screen")) screen = 1;   /* -screen: the check alone */
+   if (screen) {
+      Sleep(300);
+      seen = screen_check(hwnd);
+   }
    DestroyWindow(hwnd);
    ok = ok && frame == FRAMES;
+   if (seen == 0)
+      printf("H6W: every Present returned OK but the triangle is not on the screen\n");
    printf("H6W RESULT %s\n", ok ? "PASS" : "FAIL");
    return ok ? 0 : 1;
 }

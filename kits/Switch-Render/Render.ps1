@@ -580,6 +580,35 @@ function Invoke-D3D {
   if ($txt -match 'D3D COMPUTE RESULT PASS') { Sum 'W6G COMPUTE RESULT PASS (compute, UAVs, tessellation, indirect draw and GenMips through swrumd.dll)' }
   elseif ($txt -match 'D3D COMPUTE RESULT FAIL [(]wrong') { Sum 'W6G COMPUTE RESULT FAIL (ran, wrong results; see the w6g parts line)' }
   else { Sum 'W6G COMPUTE RESULT FAIL (not run; see the w6g lines and swrumd.log)' }
+  # 0.13.0 (W7b): d3dh6w -blt = blt-model swap chain, shown by the UMD's CPU present.
+  # 0.12.0 (W7a): the H6 tests through the D3D11 runtime + swrumd.dll (-swr = switchrender adapter).
+  # d3dh6 draws offscreen and reads back; d3dh6w presents a swap chain in a window and then reads
+  # its window back from the screen ("H6W SCREEN ... VISIBLE" = the frames really reached the screen).
+  $h6 = @(
+    @{ Exe = 'd3dh6.exe'; Args = '-swr'; Tag = 'W7A H6 OFFSCREEN'; Ok = 'H6 RESULT PASS' },
+    @{ Exe = 'd3dh6w.exe'; Args = '-swr'; Tag = 'W7A H6W FLIP WINDOW'; Ok = 'H6W RESULT PASS' },
+    @{ Exe = 'd3dh6w.exe'; Args = '-swr -blt'; Tag = 'W7B H6W BLT WINDOW'; Ok = 'H6W RESULT PASS' }
+  )
+  foreach ($h in $h6) {
+    $p = Join-Path $Here $h.Exe
+    Log ''
+    Log ('--- ' + $h.Exe + ' ' + $h.Args)
+    if (-not (Test-Path $p)) { Sum ($h.Tag + ' RESULT FAIL (' + $h.Exe + ' missing from the kit)'); continue }
+    $o = Join-Path $env:TEMP ($h.Exe + '.out.txt')
+    Remove-Item $o, ($o + '.err') -Force -ErrorAction SilentlyContinue
+    $pr = Start-Process -FilePath $p -ArgumentList $h.Args -WorkingDirectory $Here -RedirectStandardOutput $o -RedirectStandardError ($o + '.err') -PassThru
+    $killed = $false
+    if (-not $pr.WaitForExit(90000)) { try { $pr.Kill() } catch { }; $killed = $true }
+    $lines = @(Get-Content $o -ErrorAction SilentlyContinue) + @(Get-Content ($o + '.err') -ErrorAction SilentlyContinue)
+    foreach ($l in $lines) { Log "  $l"; if ("$l" -match 'RESULT|SCREEN|failed|adapter|fps|not on the screen') { $Summary.Add(('{0} {1}: {2}' -f $h.Exe, $h.Args, $l)) } }
+    $t = ($lines | ForEach-Object { "$_" }) -join "`n"
+    if ($killed) { Sum ($h.Tag + ' RESULT FAIL (no exit after 90 s, stopped)') }
+    elseif ($t -match [regex]::Escape($h.Ok)) {
+      if ($h.Exe -eq 'd3dh6w.exe' -and $t -notmatch 'SCREEN .*: VISIBLE') { Sum ($h.Tag + ' RESULT PARTIAL (every Present returned OK, nothing on the screen yet)') }
+      else { Sum ($h.Tag + ' RESULT PASS') }
+    }
+    else { Sum ($h.Tag + ' RESULT FAIL (see the lines above and the dxgi lines in swrumd.log)') }
+  }
   foreach ($dl in @(Get-ChildItem 'C:\Users\Public' -Filter 'd3dprobe_*.log' -ErrorAction SilentlyContinue)) {
     Log ''
     Log ('--- DXVK log ' + $dl.FullName)
@@ -601,7 +630,7 @@ function Invoke-D3D {
     $calc = @($lines | Where-Object { $_ -match 'CalcPrivateDeviceSize' }).Count
     $created = @($lines | Where-Object { $_ -match ': CreateDevice' }).Count
     Sum ("W6A UMD RESULT: swrumd.dll was loaded ({0} log lines, OpenAdapter {1}x, CreateDevice {2}x)" -f $lines.Count, $opened, $created)
-    foreach ($l in $lines) { if ($l -match 'kmt .* -> 0x(?!00000000)' -or $l -match 'CalcPrivateDeviceSize|: CreateDevice|dxvk|bridge' -or ($l -match ': (dev|dxgi) \w+ #1$' -and $l -notmatch ': dev Calc')) { $Summary.Add("umd: $l") } }
+    foreach ($l in $lines) { if ($l -match 'kmt .* -> 0x(?!00000000)' -or $l -match 'CalcPrivateDeviceSize|: CreateDevice|dxvk|bridge|: dxgi: |refused' -or ($l -match ': (dev|dxgi) \w+ #1$' -and $l -notmatch ': dev Calc')) { $Summary.Add("umd: $l") } }
     if ($calc -gt 0) { Sum ("W6B DEVICE RESULT PASS (the runtime went on to CalcPrivateDeviceSize {0}x / CreateDevice {1}x)" -f $calc, $created) }
     else { Sum 'W6B DEVICE RESULT FAIL (the runtime closed the adapter before CalcPrivateDeviceSize with every version list)' }
   } else {

@@ -56,7 +56,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-#define SWRUMD_VERSION "0.12.0"
+#define SWRUMD_VERSION "0.14.1"
 
 static CRITICAL_SECTION g_logLock;
 static char g_exe[MAX_PATH];
@@ -380,6 +380,7 @@ static HRESULT APIENTRY GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_
  * (stub) devices and Explorer, LogonUI, SearchHost, Terminal, ... started to
  * "draw" through it. Allowed: d3dprobe.exe, plus exe names listed one per line
  * in C:\Users\Public\swrumd-allow.txt (for later tests with real programs).
+ * 0.13.0 (W7a): also d3dh6.exe and d3dh6w.exe (H6 tests, run with -swr).
  * dwm.exe is never allowed. */
 static BOOL Allowed(void)
 {
@@ -388,6 +389,7 @@ static BOOL Allowed(void)
     HANDLE h;
     if (lstrcmpiA(g_exe, "dwm.exe") == 0) return FALSE;
     if (lstrcmpiA(g_exe, "d3dprobe.exe") == 0) return TRUE;
+    if (lstrcmpiA(g_exe, "d3dh6.exe") == 0 || lstrcmpiA(g_exe, "d3dh6w.exe") == 0) return TRUE;   /* 0.13.0 (W7a) */
     h = CreateFileA("C:\\Users\\Public\\swrumd-allow.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;

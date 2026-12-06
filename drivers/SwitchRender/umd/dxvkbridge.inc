@@ -86,7 +86,14 @@ typedef struct SWR_DEV {
     ID3D11DeviceContext *Ctx;
     D3D10DDI_HRTCORELAYER RtCore;
     const D3D10DDI_CORELAYER_DEVICECALLBACKS *Cb;
+    /* W7b: CPU present (presentbridge.inc) */
+    ID3D11Texture2D *PresStage;
+    UINT PresW, PresH, PresFmt;
+    HWND PresWnd;
+    void *PresBits;
+    UINT PresBitsSize;
 } SWR_DEV;
+_Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
 
 typedef struct SWR_RES {
     ID3D11Resource *Res;
@@ -141,6 +148,10 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
     (void)hRt;
     memset(r, 0, sizeof(*r));
     r->Dim = (UINT)a->ResourceDimension;
+    if (a->pPrimaryDesc || (a->MiscFlags & ~(0x1u | 0x10u | 0x20u | 0x40u | 0x80u)))   /* W7a: swap chain / shared */
+        Log("bridge: CreateResource dim %u misc 0x%X bind 0x%X primary %s (source %u, %ux%u)", (UINT)a->ResourceDimension,
+            a->MiscFlags, a->BindFlags, a->pPrimaryDesc ? "yes" : "no", a->pPrimaryDesc ? (UINT)a->pPrimaryDesc->VidPnSourceId : 0,
+            a->pPrimaryDesc ? a->pPrimaryDesc->ModeDesc.Width : 0, a->pPrimaryDesc ? a->pPrimaryDesc->ModeDesc.Height : 0);
     if (a->pInitialDataUP && n <= 64) {
         for (i = 0; i < n; i++) {
             init[i].pSysMem = a->pInitialDataUP[i].pSysMem;
@@ -319,6 +330,10 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     SWR_DEV *d = DEV(hDevice);
     Log("bridge: DestroyDevice");
+    if (d->PresStage) ID3D11Texture2D_Release(d->PresStage);
+    free(d->PresBits);
+    d->PresStage = NULL;
+    d->PresBits = NULL;
     if (d->Ctx) ID3D11DeviceContext_Release(d->Ctx);
     if (d->Dev) ID3D11Device_Release(d->Dev);
     d->Ctx = NULL;
@@ -327,6 +342,7 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
 
 #include "drawbridge.inc"   /* W6e: shaders, input layout, states, draws */
 #include "computebridge.inc"   /* W6g: compute, UAVs, tessellation, indirect */
+#include "presentbridge.inc"   /* W7a: DXGI present / blt (logging) */
 
 /* Called by CreateDevice after the stub tables are filled. */
 static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
@@ -355,6 +371,7 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     f->pfnDestroyDevice = BrDestroyDevice;
     DrawBridgeInstall(f);
     ComputeBridgeInstall(f);
+    PresentBridgeInstall(a->DXGIBaseDDI.pDXGIDDIBaseFunctions4);
     /* every Map slot (staging, dynamic, ...) and every Unmap slot */
     for (i = 0; i < SWR_NDEV; i++) {
         const char *n = g_devNames[i];
