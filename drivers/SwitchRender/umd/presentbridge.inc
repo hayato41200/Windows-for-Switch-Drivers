@@ -1,4 +1,4 @@
-/* presentbridge.inc - W7a (swrumd 0.13.0), W7b CPU present (0.14.0): what the runtime asks of the DXGI
+/* presentbridge.inc - W7a (swrumd 0.13.0), W7b CPU present (0.14.0), W7d ring + timing (0.16.0), W7e vulkan readback (0.17.0): what the runtime asks of the DXGI
  * functions when a program presents a swap chain on the render-only adapter.
  * Present, Present1, Blt, Blt1 and RotateResourceIdentities log their
  * arguments (source / destination resources, flags, interval) and return
@@ -52,6 +52,16 @@ static BOOL CALLBACK PickWnd(HWND h, LPARAM lp)
 
 static LONG g_cpuPresents;
 
+/* W7d: two staging textures. Each present copies the back buffer into one and
+ * flushes, then reads the other (copied by the previous present, normally done
+ * on the GPU by now): the CPU does not wait for the GPU, one frame of latency.
+ * The first present after (re)creating the ring reads its own copy. Times are
+ * summed per stage and logged as averages every 100 presents. */
+static double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
+{
+    return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+}
+
 static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
 {
     D3D11_TEXTURE2D_DESC td;
@@ -60,23 +70,15 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     RECT rc;
     HDC dc;
     HRESULT hr;
-    LARGE_INTEGER f, t0, t1;
-    UINT y, x;
+    LARGE_INTEGER f, t0, t1, t2, t3, t4;
+    UINT y, x, cur = 0, rd = 0, i, pitch = 0;
+    const BYTE *pix = NULL;
+    BOOL same = FALSE, prev = FALSE, vk = FALSE;
     LONG n = InterlockedIncrement(&g_cpuPresents);
     if (!r || !r->Res || r->Dim != D3D10DDIRESOURCE_TEXTURE2D) return S_OK;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
     ID3D11Texture2D_GetDesc((ID3D11Texture2D *)r->Res, &td);
-    if (!d->PresStage || d->PresW != td.Width || d->PresH != td.Height || d->PresFmt != (UINT)td.Format) {
-        if (d->PresStage) ID3D11Texture2D_Release(d->PresStage);
-        d->PresStage = NULL;
-        td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1; td.SampleDesc.Quality = 0;
-        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
-        hr = ID3D11Device_CreateTexture2D(d->Dev, &td, NULL, &d->PresStage);
-        Log("dxgi: CPU present staging %ux%u fmt %u -> 0x%08lX", td.Width, td.Height, (UINT)td.Format, (unsigned long)hr);
-        if (FAILED(hr)) return S_OK;
-        d->PresW = td.Width; d->PresH = td.Height; d->PresFmt = (UINT)td.Format;
-    }
     if (!d->PresWnd || !IsWindow(d->PresWnd)) {
         WND_PICK p = { NULL, 0 };
         EnumWindows(PickWnd, (LPARAM)&p);
@@ -84,9 +86,39 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
         { char cls[64] = ""; if (p.Best) GetClassNameA(p.Best, cls, sizeof(cls)); Log("dxgi: CPU present window %p class %s (client area %ld)", (void *)p.Best, cls, p.Area); }
     }
     if (!d->PresWnd) return S_OK;
-    ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)d->PresStage, 0, 0, 0, 0, r->Res, sub, NULL);
-    hr = ID3D11DeviceContext_Map(d->Ctx, (ID3D11Resource *)d->PresStage, 0, D3D11_MAP_READ, 0, &m);
+    /* W7e: Vulkan copy into cached memory first */
+    vk = VkrbRead(d, r, sub, &pix, &pitch, &prev);
+    if (vk) {
+        /* the staging ring below no longer matches: drop it */
+        for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
+        d->PresW = td.Width; d->PresH = td.Height; d->PresFmt = (UINT)td.Format;
+        QueryPerformanceCounter(&t1);
+        t2 = t1;
+    } else {
+    if (!d->PresStage[0] || !d->PresStage[1] || d->PresW != td.Width || d->PresH != td.Height || d->PresFmt != (UINT)td.Format) {
+        for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
+        d->PresCopies = 0;
+        td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1; td.SampleDesc.Quality = 0;
+        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
+        hr = S_OK;
+        for (i = 0; i < 2 && SUCCEEDED(hr); i++) hr = ID3D11Device_CreateTexture2D(d->Dev, &td, NULL, &d->PresStage[i]);
+        Log("dxgi: CPU present staging 2x %ux%u fmt %u -> 0x%08lX", td.Width, td.Height, (UINT)td.Format, (unsigned long)hr);
+        if (FAILED(hr)) return S_OK;
+        d->PresW = td.Width; d->PresH = td.Height; d->PresFmt = (UINT)td.Format;
+    }
+    cur = d->PresCopies & 1;
+    rd = d->PresCopies ? cur ^ 1 : cur;
+    ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)d->PresStage[cur], 0, 0, 0, 0, r->Res, sub, NULL);
+    ID3D11DeviceContext_Flush(d->Ctx);
+    d->PresCopies++;
+    QueryPerformanceCounter(&t1);
+    hr = ID3D11DeviceContext_Map(d->Ctx, (ID3D11Resource *)d->PresStage[rd], 0, D3D11_MAP_READ, 0, &m);
+    QueryPerformanceCounter(&t2);
     if (FAILED(hr) || !m.pData) { Log("dxgi: CPU present Map -> 0x%08lX", (unsigned long)hr); return S_OK; }
+    pix = (const BYTE *)m.pData;
+    pitch = m.RowPitch;
+    prev = rd != cur;
+    }
     if (d->PresBitsSize < d->PresW * d->PresH * 4) {
         free(d->PresBits);
         d->PresBitsSize = d->PresW * d->PresH * 4;
@@ -95,13 +127,14 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     if (d->PresBits) {
         BOOL swap = d->PresFmt == DXGI_FORMAT_R8G8B8A8_UNORM || d->PresFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         for (y = 0; y < d->PresH; y++) {
-            const UINT *src = (const UINT *)((const BYTE *)m.pData + (SIZE_T)y * m.RowPitch);
+            const UINT *src = (const UINT *)(pix + (SIZE_T)y * pitch);
             UINT *dst = (UINT *)d->PresBits + (SIZE_T)y * d->PresW;
             if (!swap) memcpy(dst, src, d->PresW * 4);
             else for (x = 0; x < d->PresW; x++) { UINT v = src[x]; dst[x] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16); }
         }
     }
-    ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)d->PresStage, 0);
+    if (!vk) ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)d->PresStage[rd], 0);
+    QueryPerformanceCounter(&t3);
     if (!d->PresBits) return S_OK;
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -111,17 +144,36 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
     GetClientRect(d->PresWnd, &rc);
+    same = (UINT)(rc.right - rc.left) == d->PresW && (UINT)(rc.bottom - rc.top) == d->PresH;
     dc = GetDC(d->PresWnd);
     if (dc) {
-        SetStretchBltMode(dc, COLORONCOLOR);
-        StretchDIBits(dc, 0, 0, rc.right - rc.left, rc.bottom - rc.top, 0, 0, (int)d->PresW, (int)d->PresH, d->PresBits, &bi,
-                      DIB_RGB_COLORS, SRCCOPY);
+        if (same) {
+            SetDIBitsToDevice(dc, 0, 0, d->PresW, d->PresH, 0, 0, 0, d->PresH, d->PresBits, &bi, DIB_RGB_COLORS);
+        } else {
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchDIBits(dc, 0, 0, rc.right - rc.left, rc.bottom - rc.top, 0, 0, (int)d->PresW, (int)d->PresH, d->PresBits, &bi,
+                          DIB_RGB_COLORS, SRCCOPY);
+        }
         ReleaseDC(d->PresWnd, dc);
     }
-    QueryPerformanceCounter(&t1);
-    if (n <= 5 || n % 100 == 0)
-        Log("dxgi: CPU present #%ld %ux%u fmt %u -> window %ldx%ld in %.2f ms", n, d->PresW, d->PresH, d->PresFmt,
-            rc.right - rc.left, rc.bottom - rc.top, (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart);
+    QueryPerformanceCounter(&t4);
+    d->PresT[0] += QpcMs(t0, t1, f);
+    d->PresT[1] += QpcMs(t1, t2, f);
+    d->PresT[2] += QpcMs(t2, t3, f);
+    d->PresT[3] += QpcMs(t3, t4, f);
+    d->PresT[4] += QpcMs(t0, t4, f);
+    d->PresTN++;
+    if (n <= 5)
+        Log("dxgi: CPU present #%ld %ux%u fmt %u -> window %ldx%ld (%s, %s, read %s) in %.2f ms: copy %.2f, map wait %.2f, swizzle %.2f, gdi %.2f",
+            n, d->PresW, d->PresH, d->PresFmt, rc.right - rc.left, rc.bottom - rc.top, vk ? "vulkan readback" : "staging",
+            same ? "SetDIBitsToDevice" : "StretchDIBits", prev ? "previous frame" : "this frame", QpcMs(t0, t4, f), QpcMs(t0, t1, f), QpcMs(t1, t2, f), QpcMs(t2, t3, f),
+            QpcMs(t3, t4, f));
+    if (n % 100 == 0 && d->PresTN) {
+        Log("dxgi: CPU present #%ld (%s) average of %u: total %.2f ms = copy %.2f + map wait %.2f + swizzle %.2f + gdi %.2f", n, vk ? "vulkan readback" : "staging", d->PresTN,
+            d->PresT[4] / d->PresTN, d->PresT[0] / d->PresTN, d->PresT[1] / d->PresTN, d->PresT[2] / d->PresTN, d->PresT[3] / d->PresTN);
+        memset(d->PresT, 0, sizeof(d->PresT));
+        d->PresTN = 0;
+    }
     return S_OK;
 }
 

@@ -58,6 +58,9 @@ static HRESULT DxInit(void)
     /* NVK reads these with the CRT getenv(), which does not see SetEnvironmentVariable
      * (0.9.2 got no trace): _putenv_s updates the shared UCRT table and the process. */
     _putenv_s("SWGPU_TRACE", "C:\\Users\\Public\\swgpu-trace-umd.txt");   /* NVK bring-up trace + vk_error messages */
+    /* W7e: NVK caches HOST_CACHED (non-coherent) mappings only with this; DXVK
+     * never uses that type, only vkreadback.inc does. */
+    _putenv_s("SWGPU_CACHED", "all");
     _putenv_s("MESA_LOG", "file");
     _putenv_s("MESA_LOG_FILE", "C:\\Users\\Public\\swgpu-mesa-umd.txt");
     if (!DxLoad("vulkan-1.dll")) return g_dxInitHr;                  /* DXVK's LoadLibrary("vulkan-1.dll") gets this one */
@@ -87,8 +90,12 @@ typedef struct SWR_DEV {
     D3D10DDI_HRTCORELAYER RtCore;
     const D3D10DDI_CORELAYER_DEVICECALLBACKS *Cb;
     /* W7b: CPU present (presentbridge.inc) */
-    ID3D11Texture2D *PresStage;
+    ID3D11Texture2D *PresStage[2];   /* W7d: ring of 2, the previous frame is read */
     UINT PresW, PresH, PresFmt;
+    UINT PresCopies;                  /* frames copied into the ring */
+    double PresT[5];                  /* W7d: summed ms: copy, map wait, swizzle, gdi, total */
+    UINT PresTN;
+    struct SWR_VKRB *Vk;              /* W7e: Vulkan readback into cached memory (vkreadback.inc) */
     HWND PresWnd;
     void *PresBits;
     UINT PresBitsSize;
@@ -406,13 +413,17 @@ static BOOL APIENTRY BrFlush(D3D10DDI_HDEVICE hDevice, UINT flags)
     return TRUE;
 }
 
+#include "vkreadback.inc"   /* W7e: present readback through cached memory */
+
 static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     SWR_DEV *d = DEV(hDevice);
+    int i;
     Log("bridge: DestroyDevice");
-    if (d->PresStage) ID3D11Texture2D_Release(d->PresStage);
+    VkrbDestroy(d->Vk);
+    d->Vk = NULL;
+    for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
     free(d->PresBits);
-    d->PresStage = NULL;
     d->PresBits = NULL;
     if (d->Ctx) ID3D11DeviceContext_Release(d->Ctx);
     if (d->Dev) ID3D11Device_Release(d->Dev);
