@@ -1013,10 +1013,10 @@ index 06f602f..6a4514a 100644
        dev_t primary_dev;
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
 new file mode 100644
-index 0000000..d6c3c3a
+index 0000000..3fdea01
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
-@@ -0,0 +1,1402 @@
+@@ -0,0 +1,1641 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -1141,6 +1141,208 @@ index 0000000..d6c3c3a
 +   ReleaseSRWLockExclusive(&swgpu_trace_lock);
 +}
 +
++/* ---- W8b3 fault diag ------------------------------------------------------
++ * On when C:\Users\Public\swidd\swgpu-diag.txt exists (checked once per process).
++ * Keeps a copy of the last pushbuffers this process sent, the last VM_BIND
++ * operations and the EXEC -> fence list. The first time the driver reports
++ * the context lost / faulted, everything is written, pushes decoded, to
++ * C:\Users\Public\swidd\fault-<exe>-<pid>.txt (the Render kit sends that folder). */
++
++#include "nv_push.h"
++
++#define SWGPU_DIAG_PUSHES   64
++#define SWGPU_DIAG_PUSH_MAX (128u * 1024u)
++#define SWGPU_DIAG_BINDS    256
++#define SWGPU_DIAG_EXECS    64
++
++struct swgpu_diag_push {
++   uint64_t seq, t_ns, va;
++   uint32_t chid, size_B, copied_B;
++   uint32_t *data;
++};
++struct swgpu_diag_bind {
++   uint64_t t_ns, va, size, off;
++   uint32_t op, mem, kind, result;
++};
++struct swgpu_diag_exec {
++   uint64_t t_ns, fence, seq_first, seq_last;
++   uint32_t chid, count, result;
++};
++
++static int swgpu_diag_state;   /* 0 unknown, 1 on, 2 off */
++static SRWLOCK swgpu_diag_lock = SRWLOCK_INIT;
++static struct swgpu_diag_push swgpu_diag_push[SWGPU_DIAG_PUSHES];
++static struct swgpu_diag_bind swgpu_diag_bind[SWGPU_DIAG_BINDS];
++static struct swgpu_diag_exec swgpu_diag_exec[SWGPU_DIAG_EXECS];
++static uint64_t swgpu_diag_push_seq, swgpu_diag_bind_n, swgpu_diag_exec_n;
++static struct nvkmd_swgpu_dev *swgpu_diag_dev;
++static volatile LONG swgpu_diag_dumped, swgpu_diag_files;
++
++static bool
++swgpu_diag_on(void)
++{
++   if (swgpu_diag_state == 0)
++      swgpu_diag_state = GetFileAttributesA("C:\\Users\\Public\\swidd\\swgpu-diag.txt") != INVALID_FILE_ATTRIBUTES ? 1 : 2;
++   return swgpu_diag_state == 1;
++}
++
++static void
++swgpu_diag_dmem_add(struct nvkmd_swgpu_dev *dev, struct nvkmd_swgpu_mem *mem)
++{
++   if (!swgpu_diag_on() || mem->base.va == NULL)
++      return;
++   simple_mtx_lock(&dev->dmem_mutex);
++   list_addtail(&mem->dlink, &dev->dmems);
++   mem->in_dlist = true;
++   simple_mtx_unlock(&dev->dmem_mutex);
++}
++
++static void
++swgpu_diag_dmem_del(struct nvkmd_swgpu_dev *dev, struct nvkmd_swgpu_mem *mem)
++{
++   if (!mem->in_dlist)
++      return;
++   simple_mtx_lock(&dev->dmem_mutex);
++   list_del(&mem->dlink);
++   mem->in_dlist = false;
++   simple_mtx_unlock(&dev->dmem_mutex);
++}
++
++/* Copy one pushbuffer before it goes to the GPU. */
++static void
++swgpu_diag_push_add(struct nvkmd_swgpu_dev *dev, uint32_t chid, uint64_t va, uint32_t size_B)
++{
++   if (!swgpu_diag_on())
++      return;
++   const uint8_t *src = NULL;
++   simple_mtx_lock(&dev->dmem_mutex);
++   list_for_each_entry(struct nvkmd_swgpu_mem, m, &dev->dmems, dlink) {
++      if (m->cpu != NULL && va >= m->base.va->addr && va - m->base.va->addr < m->base.size_B) {
++         uint64_t off = va - m->base.va->addr;
++         if (size_B > m->base.size_B - off)
++            size_B = (uint32_t)(m->base.size_B - off);
++         src = (const uint8_t *)m->cpu + off;
++         break;
++      }
++   }
++   AcquireSRWLockExclusive(&swgpu_diag_lock);
++   struct swgpu_diag_push *p = &swgpu_diag_push[swgpu_diag_push_seq % SWGPU_DIAG_PUSHES];
++   if (p->data == NULL)
++      p->data = malloc(SWGPU_DIAG_PUSH_MAX);
++   p->seq = swgpu_diag_push_seq++;
++   p->t_ns = os_time_get_nano();
++   p->va = va;
++   p->chid = chid;
++   p->size_B = size_B;
++   p->copied_B = 0;
++   if (src != NULL && p->data != NULL) {
++      p->copied_B = MIN2(size_B, SWGPU_DIAG_PUSH_MAX);
++      memcpy(p->data, src, p->copied_B);
++   }
++   ReleaseSRWLockExclusive(&swgpu_diag_lock);
++   simple_mtx_unlock(&dev->dmem_mutex);
++}
++
++static void
++swgpu_diag_bind_add(uint32_t op, uint32_t mem, uint64_t va, uint64_t size, uint64_t off, uint32_t kind,
++                    uint32_t result)
++{
++   if (!swgpu_diag_on())
++      return;
++   AcquireSRWLockExclusive(&swgpu_diag_lock);
++   swgpu_diag_bind[swgpu_diag_bind_n++ % SWGPU_DIAG_BINDS] = (struct swgpu_diag_bind) {
++      .t_ns = os_time_get_nano(), .va = va, .size = size, .off = off,
++      .op = op, .mem = mem, .kind = kind, .result = result,
++   };
++   ReleaseSRWLockExclusive(&swgpu_diag_lock);
++}
++
++static void
++swgpu_diag_exec_add(uint32_t chid, uint32_t count, uint64_t fence, uint32_t result)
++{
++   if (!swgpu_diag_on())
++      return;
++   AcquireSRWLockExclusive(&swgpu_diag_lock);
++   uint64_t last = swgpu_diag_push_seq;
++   swgpu_diag_exec[swgpu_diag_exec_n++ % SWGPU_DIAG_EXECS] = (struct swgpu_diag_exec) {
++      .t_ns = os_time_get_nano(), .fence = fence, .chid = chid, .count = count, .result = result,
++      .seq_first = last >= count ? last - count : 0, .seq_last = last,
++   };
++   ReleaseSRWLockExclusive(&swgpu_diag_lock);
++}
++
++static void
++swgpu_diag_dump(const char *why, uint32_t chid, uint64_t fence, uint32_t result)
++{
++   if (!swgpu_diag_on() || InterlockedExchange(&swgpu_diag_dumped, 1) != 0)
++      return;
++   char path[MAX_PATH], exe[MAX_PATH] = "?";
++   GetModuleFileNameA(NULL, exe, sizeof(exe));
++   const char *base = strrchr(exe, 92);
++   base = base ? base + 1 : exe;
++   snprintf(path, sizeof(path), "C:\\Users\\Public\\swidd\\fault-%.40s-%lu-%ld.txt", base, GetCurrentProcessId(),
++            InterlockedIncrement(&swgpu_diag_files));
++   FILE *fp = fopen(path, "w");
++   swgpu_trace("DIAG dump (%s ch%u fence %llu result 0x%08x) -> %s", why, chid, (unsigned long long)fence, result,
++               fp ? path : "(open failed)");
++   if (fp == NULL)
++      return;
++   const uint64_t now = os_time_get_nano();
++   /* same lock order as swgpu_diag_push_add: memory list, then the rings */
++   if (swgpu_diag_dev != NULL)
++      simple_mtx_lock(&swgpu_diag_dev->dmem_mutex);
++   AcquireSRWLockExclusive(&swgpu_diag_lock);
++   fprintf(fp, "swgpu fault diag: %s, pid %lu (%s)\n", why, GetCurrentProcessId(), exe);
++   fprintf(fp, "context ch%u fence %llu result 0x%08x; times below are ms before this dump\n\n", chid,
++           (unsigned long long)fence, result);
++
++   fprintf(fp, "=== last EXECs (oldest first)\n");
++   for (uint64_t i = swgpu_diag_exec_n > SWGPU_DIAG_EXECS ? swgpu_diag_exec_n - SWGPU_DIAG_EXECS : 0;
++        i < swgpu_diag_exec_n; i++) {
++      const struct swgpu_diag_exec *e = &swgpu_diag_exec[i % SWGPU_DIAG_EXECS];
++      fprintf(fp, "  -%9.3f ms  EXEC ch%u n%u -> fence %llu result 0x%08x (pushes #%llu..#%llu)\n",
++              (now - e->t_ns) / 1e6, e->chid, e->count, (unsigned long long)e->fence, e->result,
++              (unsigned long long)e->seq_first, (unsigned long long)(e->seq_last ? e->seq_last - 1 : 0));
++   }
++
++   fprintf(fp, "\n=== last VM_BINDs (oldest first; op 1 = map, 2 = unmap)\n");
++   for (uint64_t i = swgpu_diag_bind_n > SWGPU_DIAG_BINDS ? swgpu_diag_bind_n - SWGPU_DIAG_BINDS : 0;
++        i < swgpu_diag_bind_n; i++) {
++      const struct swgpu_diag_bind *b = &swgpu_diag_bind[i % SWGPU_DIAG_BINDS];
++      fprintf(fp, "  -%9.3f ms  op %u mem %u va 0x%llx..0x%llx off 0x%llx kind %u -> 0x%08x\n",
++              (now - b->t_ns) / 1e6, b->op, b->mem, (unsigned long long)b->va,
++              (unsigned long long)(b->va + b->size), (unsigned long long)b->off, b->kind, b->result);
++   }
++
++   if (swgpu_diag_dev != NULL) {
++      fprintf(fp, "\n=== live memory objects (handle, va range, size)\n");
++      list_for_each_entry(struct nvkmd_swgpu_mem, m, &swgpu_diag_dev->dmems, dlink)
++         fprintf(fp, "  mem %u va 0x%llx..0x%llx size 0x%llx\n", m->handle,
++                 (unsigned long long)m->base.va->addr, (unsigned long long)(m->base.va->addr + m->base.size_B),
++                 (unsigned long long)m->base.size_B);
++   }
++
++   fprintf(fp, "\n=== last pushbuffers (oldest first), decoded\n");
++   for (uint64_t i = swgpu_diag_push_seq > SWGPU_DIAG_PUSHES ? swgpu_diag_push_seq - SWGPU_DIAG_PUSHES : 0;
++        i < swgpu_diag_push_seq; i++) {
++      const struct swgpu_diag_push *p = &swgpu_diag_push[i % SWGPU_DIAG_PUSHES];
++      fprintf(fp, "\n--- push #%llu ch%u va 0x%llx %u bytes (copied %u), -%.3f ms\n", (unsigned long long)p->seq,
++              p->chid, (unsigned long long)p->va, p->size_B, p->copied_B, (now - p->t_ns) / 1e6);
++      if (p->copied_B != 0 && swgpu_diag_dev != NULL) {
++         struct nv_push push = {
++            .start = p->data,
++            .end = p->data + p->copied_B / 4,
++            .limit = p->data + p->copied_B / 4,
++         };
++         vk_push_print(fp, &push, &swgpu_diag_dev->base.pdev->dev_info);
++      }
++   }
++   ReleaseSRWLockExclusive(&swgpu_diag_lock);
++   if (swgpu_diag_dev != NULL)
++      simple_mtx_unlock(&swgpu_diag_dev->dmem_mutex);
++   fclose(fp);
++}
++
 +/* ---- ioctl helpers ------------------------------------------------------ */
 +
 +bool
@@ -1173,11 +1375,14 @@ index 0000000..d6c3c3a
 +   *done = false;
 +   if (!nvkmd_swgpu_ioctl(h, SWGPU_IOCTL_H3_WAIT, &w, sizeof(w), sizeof(w))) {
 +      swgpu_trace("WAIT ch%u fence %llu %ums: ioctl failed %lu", chid, (unsigned long long)fence, timeout_ms, GetLastError());
++      swgpu_diag_dump("WAIT ioctl failed", chid, fence, GetLastError());
 +      return VK_ERROR_DEVICE_LOST;
 +   }
 +   if (timeout_ms > 0 || (w.result != 0 && w.result != SWGPU_H3_STATUS_TIMEOUT))
 +      swgpu_trace("WAIT ch%u fence %llu %ums -> 0x%08x", chid, (unsigned long long)fence, timeout_ms, w.result);
 +   if (w.result == 0) { *done = true; return VK_SUCCESS; }
++   if (w.result != SWGPU_H3_STATUS_TIMEOUT)
++      swgpu_diag_dump("WAIT reported the context lost", chid, fence, w.result);
 +   return swgpu_status_to_vk(w.result);
 +}
 +
@@ -1692,6 +1897,8 @@ index 0000000..d6c3c3a
 +nvkmd_swgpu_dev_destroy(struct nvkmd_dev *_dev)
 +{
 +   struct nvkmd_swgpu_dev *dev = nvkmd_swgpu_dev(_dev);
++   if (swgpu_diag_dev == dev)
++      swgpu_diag_dev = NULL;
 +   util_vma_heap_finish(&dev->heap);
 +   util_vma_heap_finish(&dev->replay_heap);
 +   CloseHandle(dev->h);   /* the driver frees what is left of this VM */
@@ -1757,6 +1964,14 @@ index 0000000..d6c3c3a
 +   list_inithead(&dev->base.mems);
 +   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
 +
++   simple_mtx_init(&dev->dmem_mutex, mtx_plain);
++   list_inithead(&dev->dmems);
++   /* re-read the switch for every device (DWM keeps this DLL loaded between tests) */
++   swgpu_diag_state = 0;
++   if (swgpu_diag_on()) {
++      swgpu_diag_dev = dev;
++      InterlockedExchange(&swgpu_diag_dumped, 0);
++   }
 +   simple_mtx_init(&dev->heap_mutex, mtx_plain);
 +   util_vma_heap_init(&dev->heap, info.va_start, NVKMD_SWGPU_HEAP_END - info.va_start);
 +   util_vma_heap_init(&dev->replay_heap, NVKMD_SWGPU_HEAP_END,
@@ -1798,6 +2013,7 @@ index 0000000..d6c3c3a
 +   }
 +   uint32_t result = ok ? b->result : 0xFFFFFFFFu;
 +   free(b);
++   swgpu_diag_bind_add(op, mem_handle, va, size, mem_offset, kind, result);
 +   if (result != 0 || op != SWGPU_H3_BIND_MAP)
 +      swgpu_trace("VM_BIND op %u mem %u va 0x%llx size 0x%llx off 0x%llx kind %u -> 0x%08x (err %lu)", op, mem_handle,
 +                  (unsigned long long)va, (unsigned long long)size, (unsigned long long)mem_offset, kind, result, err);
@@ -1910,6 +2126,7 @@ index 0000000..d6c3c3a
 +{
 +   struct nvkmd_swgpu_dev *dev = nvkmd_swgpu_dev(_mem->dev);
 +   struct nvkmd_swgpu_mem *mem = nvkmd_swgpu_mem(_mem);
++   swgpu_diag_dmem_del(dev, mem);
 +   if (mem->base.va != NULL)
 +      nvkmd_va_free(mem->base.va);
 +   struct swgpu_h3_mem_free f = { .version = SWGPU_UAPI_VERSION, .handle = mem->handle };
@@ -2061,6 +2278,7 @@ index 0000000..d6c3c3a
 +   result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0, &mem->base, 0, a.size);
 +   if (result != VK_SUCCESS)
 +      goto fail;
++   swgpu_diag_dmem_add(dev, mem);
 +
 +   *mem_out = &mem->base;
 +   return VK_SUCCESS;
@@ -2117,6 +2335,7 @@ index 0000000..d6c3c3a
 +   result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0, &mem->base, 0, im.size);
 +   if (result != VK_SUCCESS)
 +      goto fail;
++   swgpu_diag_dmem_add(dev, mem);
 +
 +   *mem_out = &mem->base;
 +   return VK_SUCCESS;
@@ -2133,6 +2352,22 @@ index 0000000..d6c3c3a
 +{
 +   if (ctx->req.count == 0 && !force)
 +      return VK_SUCCESS;
++   /* W8b3 (0.26.6): the GPU reads write-combined memory that other threads of
++    * this process (DXVK's CS thread, NVK's upload paths) may have written on
++    * other cores. A DSB in the kernel before the doorbell only drains the
++    * submitting core's write buffer. DWM's channel faulted reading GPU VA 0
++    * at the end of a draw (stale zeros?) in 3 of 3 runs without the 0.26.4
++    * diag and 0 of 2 with it (the diag's push copy delays every submit).
++    * FlushProcessWriteBuffers drains the write buffers of every core running
++    * a thread of this process. SWGPU_FPWB=0 turns it off. */
++   static int fpwb = -1;
++   if (fpwb < 0) {
++      const char *e = getenv("SWGPU_FPWB");
++      fpwb = !(e != NULL && e[0] == '0');
++   }
++   MemoryBarrier();
++   if (fpwb)
++      FlushProcessWriteBuffers();
 +   for (int tries = 0; ; tries++) {
 +      ctx->req.version = SWGPU_UAPI_VERSION;
 +      ctx->req.ctx = ctx->chid;
@@ -2165,6 +2400,8 @@ index 0000000..d6c3c3a
 +      if (ctx->req.result != 0) {
 +         uint32_t res = ctx->req.result;
 +         swgpu_trace("EXEC ch%u n%u result 0x%08x", ctx->chid, ctx->req.count, res);
++         swgpu_diag_exec_add(ctx->chid, ctx->req.count, 0, res);
++         swgpu_diag_dump("EXEC refused (context lost)", ctx->chid, ctx->last_fence, res);
 +         ctx->req.count = 0;
 +         return vk_errorf(log_obj, res == 0x80000011u ? VK_ERROR_DEVICE_LOST : swgpu_status_to_vk(res),
 +                          "switchgpu EXEC result 0x%08x", res);
@@ -2172,6 +2409,7 @@ index 0000000..d6c3c3a
 +      break;
 +   }
 +   ctx->last_fence = ctx->req.fence;
++   swgpu_diag_exec_add(ctx->chid, ctx->req.count, ctx->req.fence, 0);
 +   swgpu_trace("EXEC ch%u n%u -> fence %llu", ctx->chid, ctx->req.count, (unsigned long long)ctx->req.fence);
 +   if (fence_out != NULL)
 +      *fence_out = ctx->req.fence;
@@ -2259,6 +2497,7 @@ index 0000000..d6c3c3a
 +         assert((execs[i].addr % 4) == 0 && (execs[i].size_B % 4) == 0);
 +         if (execs[i].size_B == 0)
 +            continue;   /* the driver rejects empty GPFIFO entries */
++         swgpu_diag_push_add(nvkmd_swgpu_dev(_ctx->dev), ctx->chid, execs[i].addr, execs[i].size_B);
 +         ctx->req.entries[ctx->req.count++] = (struct swgpu_h3_exec_entry) {
 +            .va = execs[i].addr,
 +            .size_dw = execs[i].size_B / 4,
@@ -2421,10 +2660,10 @@ index 0000000..d6c3c3a
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.h b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.h
 new file mode 100644
-index 0000000..f5e5091
+index 0000000..13082ce
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.h
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,124 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -2467,6 +2706,9 @@ index 0000000..f5e5091
 +   simple_mtx_t heap_mutex;
 +   struct util_vma_heap heap;
 +   struct util_vma_heap replay_heap;
++   /* W8b3 fault diag: live memory objects by VA (only filled when diag is on) */
++   simple_mtx_t dmem_mutex;
++   struct list_head dmems;
 +};
 +NVKMD_DECL_SUBCLASS(dev, swgpu);
 +
@@ -2478,6 +2720,8 @@ index 0000000..f5e5091
 +   struct nvkmd_mem base;
 +   uint32_t handle;
 +   void *cpu;
++   struct list_head dlink;   /* nvkmd_swgpu_dev::dmems (diag) */
++   bool in_dlist;
 +};
 +NVKMD_DECL_SUBCLASS(mem, swgpu);
 +

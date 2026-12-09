@@ -612,3 +612,52 @@ GM20B で合成した仮の画面のデスクトップを、Switch 本体の画�
 - ログの `panel N s:` 行に、時間の内訳（GPU コピー + Map、memcpy、エスケープ）が出ます。
 
 手順: 再起動 → `Install.cmd` → `Panel.cmd`（switchdisplay は 1.11.2 のまま）。
+
+### 0.26.3（速さの改善 1）
+
+- SwitchIdd 0.1.11: 本体の画面に出す処理（switchdisplay への受け渡し、約 30 ms）を別のスレッドに移しました。仮の画面は、絵を写し終えたらすぐ DWM に返して次のフレームを受け取ります。間に合わない古いフレームは捨てて、いちばん新しいものを出します。
+- ログの `panel N s:` 行: given（渡した数）、shown（出た数）、dropped（捨てた数）、ループ側の時間、エスケープの時間。
+- switchdisplay 1.11.3 が必要です（エスケープの中の時間の内訳 lock / rotate / flip を記録します）。
+
+手順: 先に Switch-Display 1.11.3 の `Install.cmd` → 再起動 → このキットの `Install.cmd` → `Panel.cmd`。
+
+### 0.26.4（GPU が落ちる原因の調査 1）
+
+- 0.26.3 のテストは約 20 秒で GPU が落ちました（DWM のチャンネルが描画の END 命令の途中でアドレス 0 を読んで MMU 障害）。原因を調べるための診断を足しました。表示や速さの動きは 0.26.3 と同じです。
+- NVK（vulkan_nouveau.dll）: テスト中だけ（`C:\Users\Public\swidd\swgpu-diag.txt` があるときだけ）、dwm.exe と仮の画面のプロセスが、直前に GPU に送った命令列（64 個）、メモリーの割り当て・解除（256 回）、投入とフェンスの対応を覚えておきます。GPU がそのプロセスの処理を失ったと伝えたら、すぐに `C:\Users\Public\swidd\fault-<プログラム名>-<pid>-<n>.txt` に書き出します（命令列は読める形に直して書きます）。ログを送ると `swidd-fault-...txt` として届きます。
+- 落ちなかったときは `W8B3 NVK FAULT DIAG: no fault file` と出ます。そのときはもう一度試してください。
+
+手順: 再起動 → `Install.cmd` → `Panel.cmd` → `SendLogs.cmd`（switchdisplay は 1.11.3 のまま。DWM が古い NVK を読み込んだままにならないよう、先に再起動します）。
+
+### 0.26.5（描画の速さの調査 1: タイマー）
+
+- 0.26.4 では 2 回とも GPU は落ちませんでした。パネルは 11.3 / 9.4 fps でした。DWM の GPU 待ちは 1 コマ約 4 ms ですが、カーネルに表示を渡す呼び出し（pfnPresentCb）で 1 回 60 ms 以上待たされていて、これが遅さの中心です。60 ms は Windows の標準のタイマー間隔 15.6 ms の約 4 倍で、W8b2 では数分後に急に 0.3 ms まで速くなったこともありました。
+- Panel.cmd は、動くテスト画面を 120 秒に延ばしました。最初の 60 秒は標準のタイマー、残り 60 秒はタイマーを 1 ms にして（timeBeginPeriod(1)）、速さを比べます。結果は W8B3 TIMER default と W8B3 TIMER 1 ms の行に、DWM の待ち時間は W8B3 dwm present ... の行に出ます。
+- 0.26.4 の診断は、ふだんは切りました（入れると落ちにくくなる疑いがあるため）。診断ありで試すときは PanelDiag.cmd を使います。
+
+手順: Install.cmd → Panel.cmd → SendLogs.cmd（再起動は不要です。switchdisplay は 1.11.3 のまま）。
+### 0.26.6（GPU が落ちる原因の調査 2: 書き込みの吐き出し）
+
+- 0.26.5 のテストは、始まって約 5 秒で GPU が落ちました（前と同じ: DWM のチャンネルが描画の終わりでアドレス 0 を読む）。診断なしでは 3 回中 3 回落ち、診断ありでは 2 回中 0 回でした。診断は GPU に送る前に命令列を写すので、そのぶん送るのが少し遅れます。
+- 仮説: DXVK は別のスレッド（別の CPU コア）で GPU 用のデータを書きます。送る側のコアで区切り（DSB）をしても、ほかのコアの書き込みバッファーに残ったデータは GPU に届いていないことがあり、GPU は古いデータ（0）を読んでしまいます。
+- NVK（vulkan_nouveau.dll）: GPU に送る直前に、FlushProcessWriteBuffers で、そのプロセスのスレッドが動くすべてのコアの書き込みバッファーを吐き出すようにしました（SWGPU_FPWB=0 で切れます）。
+- Panel.cmd の中身（タイマー比較、診断なし）は 0.26.5 と同じです。
+
+手順: 再起動 → Install.cmd → Panel.cmd → SendLogs.cmd（DWM が新しい NVK を読み込むよう、先に再起動します。switchdisplay は 1.11.3 のまま）。
+### 0.26.9（速さの調査: Present の待ち時間を記録）
+
+- switchrender 0.7.3 が、Present などの処理 300 回ごとに、かかった時間をレジストリーに書きます（Pkt で始まる値）。
+- Panel は 30 秒ごとに「W8B3 P xx s: KMD packets ...」という行で、その値をログに出します。
+- DWM の速さが 10 fps 前後から 28 fps 前後に変わったとき、ドライバーの中でどこが待っていたかを比べるためのものです。
+
+### 0.26.7（GPU が落ちる原因の調査 3: GPU の電源オフ）
+
+- 0.26.6 でも落ちました。落ちたのは、テスト画面が閉じた後の時計の 3 回目の描画です（その前の 2 回は、同じように約 60 秒あいていても大丈夫でした）。書き込みの吐き出し（0.26.6）は原因ではありませんでした。
+- switchgpu は、GPU をしばらく使わないと電源を切ります（10 秒）。ただし、作りの上では、DWM がチャンネルを開いている間は切りません。それが本当かを確かめます。
+- Panel.cmd の前と後で、GPU の電源を切った回数・入れた回数を記録します。結果は `W8B3 ... GPU IDLE POWER-OFF (G1)` の行に出ます。回数が変わったら `the GPU WAS powered off during this run` と出ます。
+- NoIdleOff.cmd: GPU の電源を切る機能を止めます（再起動のあとに有効）。IdleOffBack.cmd: 元に戻します。
+
+手順:
+1. 再起動 → Install.cmd → Panel.cmd → SendLogs.cmd（いつもどおり。電源オフが起きているかを見ます）
+2. 続けて NoIdleOff.cmd → 再起動 → Install.cmd → Panel.cmd → SendLogs.cmd（電源オフを止めても落ちるかを見ます）
+3. 終わったら IdleOffBack.cmd → 再起動

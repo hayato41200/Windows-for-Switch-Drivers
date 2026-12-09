@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001700u   /* 0.23.0 */
+#define SWGPU_VERSION      0x00001704u   /* 0.23.4: zero page behind GPU VA 0 in user VMs (H3NullPage) */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u

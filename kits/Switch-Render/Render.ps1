@@ -41,7 +41,7 @@
 
   Log: C:\SwitchWOA-Render.txt
 #>
-param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'Idd', 'Perf', 'Fault', 'Panel', 'SendLogs')][string]$Mode)
+param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'Idd', 'Perf', 'Fault', 'Panel', 'SendLogs')][string]$Mode, [switch]$Diag)
 
 $ErrorActionPreference = 'Continue'
 $Sys = Join-Path $env:windir 'Sysnative'
@@ -861,7 +861,8 @@ function Get-GpuRecovery {
   $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchgpu\Parameters'
   $g = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
   $h = [ordered]@{}
-  if ($g) { foreach ($p in $g.PSObject.Properties) { if ($p.Name -like 'H2*') { $h[$p.Name] = $p.Value } } }
+  # 0.26.7: G1* too (idle power-off counters), to see if the GPU was powered off during a run.
+  if ($g) { foreach ($p in $g.PSObject.Properties) { if ($p.Name -like 'H2*' -or $p.Name -like 'G1*' -or $p.Name -eq 'IdlePowerOffMs') { $h[$p.Name] = $p.Value } } }
   return $h
 }
 
@@ -870,10 +871,29 @@ function Show-GpuRecovery([string]$Label, $Before) {
   $n0 = if ($Before -and $Before.Contains('H2Recoveries')) { [uint32]$Before['H2Recoveries'] } else { 0 }
   $n1 = if ($now.Contains('H2Recoveries')) { [uint32]$now['H2Recoveries'] } else { 0 }
   Sum ("W8B2 {0} GPU RECOVERIES (switchgpu H2c): {1} -> {2}" -f $Label, $n0, $n1)
-  if ($n1 -ne $n0) {
+  # 0.26.8: the count restarts at 0 after a reboot, so the first recovery after a reboot can
+  # write the same number that was already stored. Any change of an H2Last* value counts too.
+  $diff = $false
+  if ($Before) { foreach ($n in $now.Keys) { if ($n -like 'H2Last*' -and (-not $Before.Contains($n) -or [uint32]$Before[$n] -ne [uint32]$now[$n])) { $diff = $true } } }
+  if ($Before -and ($n1 -ne $n0 -or $diff)) { Sum ("W8B3 {0} GPU FAULTED: yes (switchgpu recovered the GPU during this phase)" -f $Label) }
+  elseif ($Before) { Sum ("W8B3 {0} GPU FAULTED: no" -f $Label) }
+  if ($n1 -ne $n0 -or $diff) {
     foreach ($n in $now.Keys) { if ($n -like 'H2Last*') { $Summary.Add(("gpu {0}: {1} = 0x{2:X8}" -f $Label, $n, [uint32]$now[$n])) } }
   }
   foreach ($n in $now.Keys) { Log ("  switchgpu {0} = 0x{1:X8}" -f $n, [uint32]$now[$n]) }
+  # 0.26.7: idle power-off (G1) before -> after. G1 keeps the GPU on while any user channel
+  # (DWM) is open, so the counters should not move during Panel.
+  $iv = if ($now.Contains('IdlePowerOffMs')) { [string][uint32]$now['IdlePowerOffMs'] } else { 'default 10000' }
+  $parts = @()
+  foreach ($n in 'G1PowerOffs', 'G1PowerOns', 'G1Policy', 'G1Disabled') {
+    $a = if ($Before -and $Before.Contains($n)) { [string][uint32]$Before[$n] } else { '-' }
+    $b = if ($now.Contains($n)) { [string][uint32]$now[$n] } else { '-' }
+    $parts += ('{0} {1} -> {2}' -f $n, $a, $b)
+  }
+  Sum ('W8B3 {0} GPU IDLE POWER-OFF (G1): IdlePowerOffMs {1}; {2}' -f $Label, $iv, ($parts -join '; '))
+  if ($Before -and $Before.Contains('G1PowerOffs') -and $now.Contains('G1PowerOffs') -and [uint32]$now['G1PowerOffs'] -ne [uint32]$Before['G1PowerOffs']) {
+    Sum ('W8B3 {0}: the GPU WAS powered off during this run' -f $Label)
+  }
   return $now
 }
 
@@ -1010,6 +1030,48 @@ function Restart-Dwm {
   Sum 'W8B3 GUARD: dwm.exe did not come back in 20 s'
 }
 
+# 0.26.5 (W8b3 speed): Windows timer resolution. W8b2 saw DWM's kernel present (pfnPresentCb)
+# take 45-65 ms (about 4 x 15.6 ms) and then, minutes later, suddenly 0.3 ms. The Panel test
+# raises the timer to 1 ms half way through the load window to see if that is the cause.
+# Windows 11 ignores the request of a process with no visible window unless the process opts out
+# (PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION), so this does that first.
+$script:TimerAt = 0
+$script:TimerOn = $false
+function Initialize-TimerApi {
+  if ('SwoaTimer.Native' -as [type]) { return }
+  Add-Type -Namespace SwoaTimer -Name Native -MemberDefinition @'
+[DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint p);
+[DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint p);
+[DllImport("ntdll.dll")] public static extern int NtQueryTimerResolution(out uint min, out uint max, out uint cur);
+[DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetProcessInformation(IntPtr h, int cls, uint[] info, uint size);
+'@
+}
+function Get-TimerMs {
+  try {
+    Initialize-TimerApi
+    $mn = 0; $mx = 0; $cur = 0
+    [void][SwoaTimer.Native]::NtQueryTimerResolution([ref]$mn, [ref]$mx, [ref]$cur)
+    return ('{0:N2}' -f ($cur / 10000.0))
+  } catch { return '?' }
+}
+function Set-Timer1ms {
+  try {
+    Initialize-TimerApi
+    # ProcessPowerThrottling = 4; {Version 1, ControlMask IGNORE_TIMER_RESOLUTION (4), StateMask 0}
+    $ok = [SwoaTimer.Native]::SetProcessInformation([SwoaTimer.Native]::GetCurrentProcess(), 4, [uint32[]]@(1, 4, 0), 12)
+    $r = [SwoaTimer.Native]::timeBeginPeriod(1)
+    $script:TimerOn = ($r -eq 0)
+    Sum ("W8B3 TIMER: timeBeginPeriod(1) -> {0}, keep-resolution opt-out {1}; timer now {2} ms" -f $r, $ok, (Get-TimerMs))
+  } catch { Sum ('W8B3 TIMER: could not raise the timer: ' + $_.Exception.Message) }
+}
+function Clear-Timer1ms {
+  if (-not $script:TimerOn) { return }
+  try { [void][SwoaTimer.Native]::timeEndPeriod(1) } catch { }
+  $script:TimerOn = $false
+  Log ("W8B3 TIMER: timeEndPeriod(1); timer now {0} ms" -f (Get-TimerMs))
+}
+
 function Invoke-PerfRun([string]$Tag, [int]$Seconds, [string]$Target, [string]$IddLog, [string]$Exclude = '', [string]$Snap = '') {
   $animOut = Join-Path $IddDir ("anim-{0}.txt" -f $Tag)
   Remove-Item $animOut -Force -ErrorAction SilentlyContinue
@@ -1043,9 +1105,15 @@ function Invoke-PerfRun([string]$Tag, [int]$Seconds, [string]$Target, [string]$I
     $mb = if ($d1) { [int]($d1.Ws / 1MB) } else { -1 }
     $rc = Get-GpuRecovery
     $rcn = if ($rc.Contains('H2Recoveries')) { [uint32]$rc['H2Recoveries'] } else { 0 }
-    $line = "W8B2 {0} {1,3} s: idd {2,5:N1} fps (max gap {3} ms), load window {4,5:N1} fps, DWM CPU {5,5:N1} %, all CPU {6,5:N1} %, DWM {7} MB, GPU recoveries {8}" -f $Tag, $e, $iddFps, $iddGap, $animFps, $dwm, $busy, $mb, $rcn
+    $line = "W8B2 {0} {1,3} s: idd {2,5:N1} fps (max gap {3} ms), load window {4,5:N1} fps, DWM CPU {5,5:N1} %, all CPU {6,5:N1} %, DWM {7} MB, GPU recoveries {8}, timer {9} ms" -f $Tag, $e, $iddFps, $iddGap, $animFps, $dwm, $busy, $mb, $rcn, (Get-TimerMs)
     Log $line
-    $rows.Add(@{ Idd = $iddFps; Gap = $iddGap; Anim = $animFps; Dwm = $dwm; All = $busy; Mb = $mb })
+    # 0.26.9: switchrender 0.7.3 packet timing (last window of 300 packets, microseconds)
+    $pk = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
+    if ($pk -and $null -ne $pk.PktWindows) {
+      Log ("W8B3 {0} {1,3} s: KMD packets window {2}: gap avg {3} max {4} us, queue avg {5} max {6} us, run avg {7} max {8} us, DPC avg {9} max {10} us, no-GPU {11}/300, flags 0x{12:X}" -f $Tag, $e, $pk.PktWindows, $pk.PktGapAvgUs, $pk.PktGapMaxUs, $pk.PktQueueAvgUs, $pk.PktQueueMaxUs, $pk.PktRunAvgUs, $pk.PktRunMaxUs, $pk.PktDpcAvgUs, $pk.PktDpcMaxUs, $pk.PktNoGpu, [uint32]$pk.PktFlagsOr)
+    }
+    $rows.Add(@{ Idd = $iddFps; Gap = $iddGap; Anim = $animFps; Dwm = $dwm; All = $busy; Mb = $mb; T1 = $script:TimerOn })
+    if ($script:TimerAt -gt 0 -and $e -eq $script:TimerAt -and -not $script:TimerOn) { Set-Timer1ms }
     $sA = $s1; $dA = $d1; $tA = $t1
     if ($Snap -and $e -eq 60) { Save-DxgSnap $Snap; $sA = Get-SysTimes; $dA = Get-DwmCpu; $tA = Get-Date }
   }
@@ -1056,6 +1124,13 @@ function Invoke-PerfRun([string]$Tag, [int]$Seconds, [string]$Target, [string]$I
   $avg = { param($k) $v = @($rows | ForEach-Object { $_[$k] } | Where-Object { $_ -ge 0 }); if ($v.Count) { ($v | Measure-Object -Average).Average } else { -1 } }
   $mx = { param($k) $v = @($rows | ForEach-Object { $_[$k] } | Where-Object { $_ -ge 0 }); if ($v.Count) { ($v | Measure-Object -Maximum).Maximum } else { -1 } }
   $mn = { param($k) $v = @($rows | ForEach-Object { $_[$k] } | Where-Object { $_ -ge 0 }); if ($v.Count) { ($v | Measure-Object -Minimum).Minimum } else { -1 } }
+  if ($script:TimerAt -gt 0) {
+    foreach ($half in @($false, $true)) {
+      $v = @($rows | Where-Object { [bool]$_.T1 -eq $half } | ForEach-Object { $_.Idd } | Where-Object { $_ -ge 0 })
+      $a = if ($v.Count) { ($v | Measure-Object -Average).Average } else { -1 }
+      Sum ("W8B3 TIMER {0}: idd {1:N1} fps over {2} s" -f $(if ($half) { '1 ms   ' } else { 'default' }), $a, ($v.Count * 30))
+    }
+  }
   Sum ("W8B2 {0} AVERAGE over {1} s: idd {2:N1} fps (lowest 30 s {3:N1}, max gap {4} ms), load window {5:N1} fps, DWM CPU {6:N1} %, all CPU {7:N1} %, DWM memory {8}..{9} MB, DWM restarts {10}" -f $Tag, ($rows.Count * 30), (& $avg 'Idd'), (& $mn 'Idd'), (& $mx 'Gap'), (& $avg 'Anim'), (& $avg 'Dwm'), (& $avg 'All'), (& $mn 'Mb'), (& $mx 'Mb'), $restarts)
 }
 
@@ -1163,8 +1238,8 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
     # 0.26.0 (W8b3a): switchdisplay 1.11.0 takes the IDD frames (escape 'SWDF').
     $dv = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\switchdisplay\Parameters' -ErrorAction SilentlyContinue).Version
     Sum ('switchdisplay version 0x{0:X}' -f [uint32]$dv)
-    if ($null -eq $dv -or [uint32]$dv -lt 0x10B01) {
-      Sum 'W8B3 STOPPED: switchdisplay is older than 1.11.1. Install the Switch-Display 1.11.1 kit (Install.cmd there), restart, then Install.cmd and Panel.cmd here.'
+    if ($null -eq $dv -or [uint32]$dv -lt 0x10B03) {
+      Sum 'W8B3 STOPPED: switchdisplay is older than 1.11.3. Install the Switch-Display 1.11.3 kit (Install.cmd there), restart, then Install.cmd and Panel.cmd here.'
       return
     }
   }
@@ -1198,6 +1273,11 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
   Grant-Everyone $UmdLog
   Set-Content -Path $DwmFile -Value '8' -Encoding ascii
   Grant-Everyone $DwmFile
+  # 0.26.4: NVK fault diag (Mesa nvkmd/swgpu): with this file, dwm.exe and the IDD host keep
+  # their last pushbuffers and VM_BINDs and write fault-<exe>-<pid>-<n>.txt here when the GPU
+  # reports their context lost. Must exist before dwm.exe opens the GPU.
+  # 0.26.5: only with -Diag (PanelDiag.cmd): two 0.26.4 runs with it never faulted.
+  if ($Diag) { Set-Content -Path (Join-Path $IddDir 'swgpu-diag.txt') -Value 'on' -Encoding ascii; Sum 'W8B3 NVK FAULT DIAG: on' }
   Set-Content -Path $AllowFile -Value 'WUDFHost.exe' -Encoding ascii
   try {
     # 0.22.1: A = what we want (switchrender asked for, with EDID); B = the OS picks the
@@ -1217,11 +1297,15 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
       $scr = (Get-ScreenNames) -join ','
       Log ('screens before the IDD: ' + $scr)
       Log ''
-      Log '=== W8B3 phase P: the desktop composed on GM20B goes to the Switch screen (60 s load window, then 240 s to try it)'
-      Invoke-IddPhase 'P' ("render=1 edid=1 type=hdmi save=0 panel=1 luid=" + $swl) 320 60 $scr -Plain -HoldSeconds 240
+      Log '=== W8B3 phase P: the desktop composed on GM20B goes to the Switch screen (120 s load window, timer 1 ms from 60 s; then 240 s to try it)'
+      $script:TimerAt = 60
+      Invoke-IddPhase 'P' ("render=1 edid=1 type=hdmi save=0 panel=1 luid=" + $swl) 380 120 $scr -Plain -HoldSeconds 240
+      Clear-Timer1ms
+      $script:TimerAt = 0
+      foreach ($l in @(Get-Content $UmdLog -ErrorAction SilentlyContinue | Where-Object { $_ -match 'dwm.exe: dxgi: kernel present #\d+ timing' })) { Sum ('W8B3 dwm ' + ($l -replace '^.*kernel present ', 'present ')) }
       [void](Show-GpuRecovery 'P' $rc0)
       $dk = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\switchdisplay\Parameters' -ErrorAction SilentlyContinue
-      Sum ('W8B3 switchdisplay: IDD frames shown {0}, skipped {1}, errors {2} (last 0x{3:X8}), copy avg {4} us' -f $dk.IddFrames, $dk.IddSkipped, $dk.IddErrors, [uint32]$dk.IddLastStatus, $dk.IddCopyUsAvg)
+      Sum ('W8B3 switchdisplay: IDD frames shown {0}, skipped {1}, errors {2} (last 0x{3:X8}), copy avg {4} us (lock {5}, rotate {6}, flip {7} us avg)' -f $dk.IddFrames, $dk.IddSkipped, $dk.IddErrors, [uint32]$dk.IddLastStatus, $dk.IddCopyUsAvg, $dk.IddLockUsAvg, $dk.IddRotUsAvg, $dk.IddFlipUsAvg)
       $pl = @(Get-Content (Join-Path $IddDir 'swidd-P.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'panel' })
       foreach ($l in @($pl | Select-Object -First 6)) { Sum ('W8B3 idd ' + $l) }
       foreach ($l in @($pl | Select-Object -Last 2)) { Sum ('W8B3 idd ' + $l) }
@@ -1255,7 +1339,15 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
       Invoke-IddPhase 'B' 'render=0 edid=1 type=hdmi' 30
     }
   } finally {
+    Clear-Timer1ms
     Remove-Idd
+    Remove-Item (Join-Path $IddDir 'swgpu-diag.txt') -Force -ErrorAction SilentlyContinue
+    $ff = @(Get-ChildItem $IddDir -Filter 'fault-*.txt' -ErrorAction SilentlyContinue)
+    if ($Diag -and $ff.Count -eq 0) { Sum 'W8B3 NVK FAULT DIAG: no fault file (no context was lost, or the diag did not run)' }
+    foreach ($f in $ff) {
+      Sum ('W8B3 NVK FAULT DIAG: {0} ({1} KB), sent as swidd-{0}' -f $f.Name, [int]($f.Length / 1024))
+      foreach ($l in @(Get-Content $f.FullName -TotalCount 2)) { Sum ('  ' + $l) }
+    }
     Remove-Item $AllowFile -Force -ErrorAction SilentlyContinue
     $left = if (Test-Path $DwmFile) { (Get-Content $DwmFile -TotalCount 1) } else { '?' }
     Remove-Item $DwmFile -Force -ErrorAction SilentlyContinue

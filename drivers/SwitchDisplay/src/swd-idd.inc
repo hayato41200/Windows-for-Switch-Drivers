@@ -36,7 +36,8 @@ typedef struct _SWD_IDD_ESCAPE {
 static volatile LONG gIddFrames, gIddSkipped, gIddErrors, gIddLastStatus;
 static volatile LONG64 gIddLastTick;    /* KeQueryInterruptTime of the last frame shown */
 static volatile LONG64 gIddCopyUs;
-static volatile LONG gIddStale;         /* 1.11.2: the back buffer is a frame behind */
+static volatile LONG gIddStale;
+static volatile LONG64 gIddLockUs, gIddRotUs, gIddFlipUs;   /* 1.11.3: where the escape time goes */         /* 1.11.2: the back buffer is a frame behind */
 
 static BOOLEAN SwdIddOwnsPanel(VOID)
 {
@@ -51,6 +52,9 @@ static VOID SwdIddFlushCounters(VOID)
     RegPutDword(L"IddErrors", (ULONG)gIddErrors);
     RegPutDword(L"IddLastStatus", (ULONG)gIddLastStatus);
     RegPutDword(L"IddCopyUsAvg", gIddFrames ? (ULONG)(gIddCopyUs / gIddFrames) : 0u);
+    RegPutDword(L"IddLockUsAvg", gIddFrames ? (ULONG)(gIddLockUs / gIddFrames) : 0u);
+    RegPutDword(L"IddRotUsAvg", gIddFrames ? (ULONG)(gIddRotUs / gIddFrames) : 0u);
+    RegPutDword(L"IddFlipUsAvg", gIddFrames ? (ULONG)(gIddFlipUs / gIddFrames) : 0u);
 }
 
 /* Whole-frame rotated copy, tile by tile: each tile writes 16 short destination rows
@@ -88,7 +92,7 @@ static NTSTATUS SwdIddFrame(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E)
     PUCHAR src;
     RECT rc;
     NTSTATUS st = STATUS_SUCCESS;
-    LARGE_INTEGER f, t0;
+    LARGE_INTEGER f, t0, tl, tr;
 
     if (ws <= 0 || hs <= 0 || ws > 4096 || hs > 4096 || E->Pitch < (ULONG)ws * 4u || E->Pitch > 65536u ||
         E->Pixels == 0 || E->Top >= E->Bottom || E->Bottom > E->Height)
@@ -103,6 +107,7 @@ static NTSTATUS SwdIddFrame(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E)
     if ((ULONG)ws == Ctx->FbWidth && (ULONG)hs == Ctx->FbHeight) rot = D3DKMDT_VPPR_IDENTITY;
     else rot = IsRotated(Ctx->Rotation) ? Ctx->Rotation : D3DKMDT_VPPR_ROTATE90;
 
+    tl = KeQueryPerformanceCounter(&f);
     len = (SIZE_T)E->Height * E->Pitch;
     mdl = IoAllocateMdl((PVOID)(ULONG_PTR)E->Pixels, (ULONG)len, FALSE, FALSE, NULL);
     if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
@@ -126,9 +131,12 @@ static NTSTATUS SwdIddFrame(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E)
             BOOLEAN whole = E->Top == 0 && E->Bottom == E->Height &&
                 (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270);
             t0 = KeQueryPerformanceCounter(&f);
+            InterlockedAdd64(&gIddLockUs, SwdGpuUs(tl, f));
             rc.left = 0; rc.right = ws; rc.top = (LONG)E->Top; rc.bottom = (LONG)E->Bottom;
             if (whole) SwdIddRotate(Ctx, SwdFlipVa(Ctx, FALSE, index), src, (LONG)E->Pitch, ws, hs, rot);
             else BltRect(Ctx, SwdFlipVa(Ctx, FALSE, index), NULL, src, 0, (LONG)E->Pitch, rc, ws, hs, rot);
+            tr = KeQueryPerformanceCounter(NULL);
+            InterlockedAdd64(&gIddRotUs, SwdGpuUs(t0, f));
             if (whole && Ctx->FbFlip.Second && !Ctx->DcStopped) {
                 /* The whole picture is new: flip, no forward copy. Without flipping
                  * (Enabled off) it was drawn into the front buffer already. */
@@ -147,6 +155,7 @@ static NTSTATUS SwdIddFrame(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E)
                 SwdPresentForward(Ctx, &one, FALSE, index, ws, hs, rot, FALSE, FALSE);
             }
             KeMemoryBarrier();
+            InterlockedAdd64(&gIddFlipUs, SwdGpuUs(tr, f));
             InterlockedAdd64(&gIddCopyUs, SwdGpuUs(t0, f));
             InterlockedExchange64(&gIddLastTick, (LONG64)KeQueryInterruptTime());
             InterlockedIncrement(&gIddFrames);

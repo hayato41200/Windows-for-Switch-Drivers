@@ -87,6 +87,7 @@ typedef struct _H3_VM {
     BOOLEAN FlushPending;      /* PTEs were cleared but the L2/TLB flush is still owed */
     BOOLEAN ProcessExited;     /* user mappings already removed at process exit */
     ULONG Aper;                /* 0.19.5: PTE aperture for user memory (registry H3PteAperture) */
+    H3_OBJ NullPg;             /* 0.23.4: zero page behind GPU VA 0..128 MiB (registry H3NullPage) */
 } H3_VM;
 
 static struct {
@@ -338,6 +339,22 @@ static NTSTATUS H3VmGet(PSWGPU_H1_FILE F, BOOLEAN Create, H3_VM **Out)
      * EXEC does not drop stale lines of memory the CPU rewrote); 3 = sysmem
      * non-coherent like nvgpu. Read per VM so a test can switch it. */
     vm->Aper = ReadParam(L"H3PteAperture", 0u) & 3u;
+    /* 0.23.4 (W8b3): DWM's channel faulted now and then on a T1 (texture /
+     * global load) read of GPU VA 0: a shader got 0 as a descriptor or set
+     * address. PDE 0 (below H3_VA_START, never given to user memory) points
+     * at one zeroed page, read-only, so such reads return 0 (NVK's null
+     * descriptor is index 0) instead of killing the channel. Writes still
+     * fault. H3NullPage=0 turns it off. */
+    if (ReadParam(L"H3NullPage", 1u) != 0u &&
+        NT_SUCCESS(H3ObjAlloc(&vm->NullPg, 1u, FALSE, FALSE))) {
+        volatile ULONGLONG *pt0 = H3PtFor(vm, 0u, TRUE);
+        if (pt0 != NULL) {
+            ULONGLONG pte = H3Pte(vm->NullPg.Iova, 0u, FALSE) | 4ull /* read-only */ | ((ULONGLONG)vm->Aper << 33);
+            ULONG i;
+            for (i = 0u; i < 0x40000u / sizeof(ULONGLONG); ++i) pt0[i] = pte;
+            KeMemoryBarrier();
+        }
+    }
     InsertTailList(&g_H3.VmList, &vm->Link);
     vm->Ready = TRUE;
     F->H3Vm = vm;
@@ -1085,6 +1102,7 @@ static VOID H3CleanupFile(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F)
         if (vm->Mem[i] != NULL) { H3MemRelease(Dev, vm->Mem[i]); ExFreePoolWithTag(vm->Mem[i], 'h3wS'); --g_H3.Mems; }
     for (i = 0u; i < H3_PDES; ++i)
         if (vm->Pt[i] != NULL) { H3ObjFree(Dev, vm->Pt[i]); ExFreePoolWithTag(vm->Pt[i], 'h3wS'); }
+    if (vm->NullPg.Pages != 0u) H3ObjFree(Dev, &vm->NullPg);
     H3ObjFree(Dev, &vm->Pgd);
     RemoveEntryList(&vm->Link);
     ObDereferenceObject(vm->Process);

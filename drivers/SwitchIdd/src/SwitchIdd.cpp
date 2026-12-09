@@ -25,7 +25,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-#define SWIDD_VERSION "0.1.10"
+#define SWIDD_VERSION "0.1.11"
 #define SWIDD_WIDTH 1280u
 #define SWIDD_HEIGHT 720u
 #define SWIDD_HZ 60u
@@ -170,19 +170,31 @@ struct SWD_IDD_ESCAPE {          /* same layout as switchdisplay swd-idd.inc */
 #define SWD_IDD_MAGIC_KEEP  0x4B445753u   /* 'SWDK' */
 #define SWD_IDD_MAGIC_REL   0x52445753u   /* 'SWDR' */
 
+/* 0.1.11: the escape (switchdisplay rotates the frame into the panel buffer and flips,
+   ~30 ms) runs on its own thread, so the swap chain loop gives the frame back to DWM
+   right after the copy. Three cached buffers: the loop fills one that is neither being
+   shown nor waiting; the newest waiting frame wins (older ones are dropped). */
+#define PANEL_BUFS 3
+struct SWIDD_PANEL_BUF {
+    UCHAR *Mem;
+    SIZE_T Bytes;
+    UINT W, H, Pitch;
+};
 struct SWIDD_PANEL {
     D3DKMT_HANDLE Adapter;
     ULONG Version;
     ID3D11Texture2D *Staging;
     UINT W, H;
-    UINT Shown, Skipped, Errors;
-    ULONGLONG Us, MaxUs;
-    ULONGLONG MapUs, CopyUs, EscUs;   /* 0.1.10: copy + Map wait, memcpy to Cpu, escape */
-    UCHAR *Cpu;                       /* 0.1.10: cached copy of the frame */
-    SIZE_T CpuBytes;
-    NTSTATUS Last;
-    ULONG LastResult;
-    ULONGLONG LastEscape;     /* GetTickCount64 of the last escape */
+    SWIDD_PANEL_BUF Buf[PANEL_BUFS];
+    CRITICAL_SECTION Lock;
+    HANDLE Thread, Wake;
+    volatile LONG Stop;
+    int Ready, Busy;                       /* buffer index or -1 (under Lock) */
+    volatile UINT Given, Shown, Skipped, Errors, Dropped;
+    volatile ULONGLONG MainUs, MapUs, CopyUs, EscUs, MaxEscUs;
+    volatile NTSTATUS Last;
+    volatile ULONG LastResult;
+    volatile ULONGLONG LastEscape;         /* GetTickCount64 of the last escape */
 };
 static SWIDD_PANEL g_panel;
 
@@ -196,9 +208,64 @@ static NTSTATUS PanelEscape(D3DKMT_HANDLE a, SWD_IDD_ESCAPE *e)
     return D3DKMTEscape(&x);
 }
 
+static ULONGLONG PanelUs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
+{
+    return (ULONGLONG)((b.QuadPart - a.QuadPart) * 1000000ll / f.QuadPart);
+}
+
+static DWORD WINAPI PanelThread(LPVOID)
+{
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    for (;;) {
+        WaitForSingleObject(g_panel.Wake, INFINITE);
+        if (g_panel.Stop) break;
+        EnterCriticalSection(&g_panel.Lock);
+        int r = g_panel.Ready;
+        g_panel.Ready = -1;
+        g_panel.Busy = r;
+        LeaveCriticalSection(&g_panel.Lock);
+        if (r < 0) continue;
+        SWIDD_PANEL_BUF *b = &g_panel.Buf[r];
+        SWD_IDD_ESCAPE e = {};
+        e.Magic = SWD_IDD_MAGIC_FRAME;
+        e.Width = b->W;
+        e.Height = b->H;
+        e.Pitch = b->Pitch;
+        e.Top = 0;
+        e.Bottom = b->H;
+        e.Pixels = (ULONG64)(ULONG_PTR)b->Mem;
+        QueryPerformanceCounter(&t0);
+        NTSTATUS st = PanelEscape(g_panel.Adapter, &e);
+        QueryPerformanceCounter(&t1);
+        g_panel.LastEscape = GetTickCount64();
+        EnterCriticalSection(&g_panel.Lock);
+        g_panel.Busy = -1;
+        LeaveCriticalSection(&g_panel.Lock);
+        ULONGLONG us = PanelUs(t0, t1, f);
+        if (st != 0) {
+            g_panel.Last = st;
+            if (g_panel.Errors++ < 5) Log("panel: escape status 0x%08lX", (unsigned long)st);
+            continue;
+        }
+        if (e.Result != 0) {
+            if (g_panel.Skipped++ == 0 || e.Result != g_panel.LastResult)
+                Log("panel: frame not shown, switchdisplay result %lu (1 = panel asleep/not ready, 2 = panel buffer busy)", e.Result);
+            g_panel.LastResult = e.Result;
+            continue;
+        }
+        if (g_panel.Shown++ == 0) Log("panel: first frame shown (escape %llu us)", us);
+        g_panel.LastResult = 0;
+        g_panel.EscUs += us;
+        if (us > g_panel.MaxEscUs) g_panel.MaxEscUs = us;
+    }
+    return 0;
+}
+
 /* The switchdisplay adapter is the one that answers the 'SWDV' escape. */
 static void PanelOpen(void)
 {
+    g_panel.Ready = g_panel.Busy = -1;
     D3DKMT_ENUMADAPTERS2 e = {};
     NTSTATUS st = D3DKMTEnumAdapters2(&e);
     if (st != 0 || e.NumAdapters == 0) { Log("panel: D3DKMTEnumAdapters2 0x%08lX", (unsigned long)st); return; }
@@ -222,7 +289,18 @@ static void PanelOpen(void)
         D3DKMTCloseAdapter(&c);
     }
     free(e.pAdapters);
-    if (!g_panel.Adapter) Log("panel: no switchdisplay 1.11.0 or newer answered (frames stay off the panel)");
+    if (!g_panel.Adapter) { Log("panel: no switchdisplay 1.11.0 or newer answered (frames stay off the panel)"); return; }
+    InitializeCriticalSection(&g_panel.Lock);
+    g_panel.Wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_panel.Thread = g_panel.Wake ? CreateThread(NULL, 0, PanelThread, NULL, 0, NULL) : NULL;
+    if (g_panel.Thread) SetThreadPriority(g_panel.Thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    Log("panel: escape thread %s", g_panel.Thread ? "started" : "FAILED (frames stay off the panel)");
+    if (!g_panel.Thread) {
+        D3DKMT_CLOSEADAPTER c = {};
+        c.hAdapter = g_panel.Adapter;
+        D3DKMTCloseAdapter(&c);
+        g_panel.Adapter = 0;
+    }
 }
 
 /* While no new frame comes (still desktop), tell switchdisplay every 500 ms that we
@@ -238,8 +316,16 @@ static void PanelKeepAlive(ULONGLONG now)
 
 static void PanelClose(void)
 {
+    if (g_panel.Thread) {
+        g_panel.Stop = 1;
+        SetEvent(g_panel.Wake);
+        WaitForSingleObject(g_panel.Thread, 5000);
+        CloseHandle(g_panel.Thread);
+    }
+    if (g_panel.Wake) { CloseHandle(g_panel.Wake); DeleteCriticalSection(&g_panel.Lock); }
     if (g_panel.Staging) g_panel.Staging->Release();
-    if (g_panel.Cpu) VirtualFree(g_panel.Cpu, 0, MEM_RELEASE);
+    for (int i = 0; i < PANEL_BUFS; i++)
+        if (g_panel.Buf[i].Mem) VirtualFree(g_panel.Buf[i].Mem, 0, MEM_RELEASE);
     if (g_panel.Adapter) {
         SWD_IDD_ESCAPE r = {};
         r.Magic = SWD_IDD_MAGIC_REL;
@@ -248,17 +334,18 @@ static void PanelClose(void)
         c.hAdapter = g_panel.Adapter;
         D3DKMTCloseAdapter(&c);
     }
-    Log("panel: closed: shown %u, skipped %u, errors %u (last 0x%08lX)", g_panel.Shown, g_panel.Skipped, g_panel.Errors,
-        (unsigned long)g_panel.Last);
+    Log("panel: closed: given %u, shown %u, dropped %u, skipped %u, errors %u (last 0x%08lX)", g_panel.Given,
+        g_panel.Shown, g_panel.Dropped, g_panel.Skipped, g_panel.Errors, (unsigned long)g_panel.Last);
     g_panel = SWIDD_PANEL();
 }
 
-/* Copy the frame to a CPU-readable texture and hand it to switchdisplay. */
+/* Copy the frame to a CPU-readable texture, then to a cached buffer, and hand that
+   buffer to the escape thread. */
 static void PanelFrame(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex)
 {
     D3D11_TEXTURE2D_DESC td;
     D3D11_MAPPED_SUBRESOURCE m;
-    LARGE_INTEGER f, t0, t1;
+    LARGE_INTEGER f, t0, tm, tc;
     tex->GetDesc(&td);
     if (!g_panel.Staging || td.Width != g_panel.W || td.Height != g_panel.H) {
         if (g_panel.Staging) { g_panel.Staging->Release(); g_panel.Staging = NULL; }
@@ -283,51 +370,35 @@ static void PanelFrame(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Textur
         if (g_panel.Errors++ < 5) Log("panel: Map hr=0x%08lX", (unsigned long)hr);
         return;
     }
-    /* 0.1.10: the staging memory may be write-combined (CPU reads ~80 MB/s, and the
-       kernel's rotated copy reads it pixel by pixel): copy it once, in order, into
-       cached memory and give switchdisplay that copy. */
-    LARGE_INTEGER tm, tc;
     QueryPerformanceCounter(&tm);
+    /* a buffer that is neither on its way to the panel nor waiting */
+    EnterCriticalSection(&g_panel.Lock);
+    int w = 0;
+    while (w == g_panel.Ready || w == g_panel.Busy) w++;
+    LeaveCriticalSection(&g_panel.Lock);
+    SWIDD_PANEL_BUF *b = &g_panel.Buf[w];
     SIZE_T bytes = (SIZE_T)m.RowPitch * td.Height;
-    if (g_panel.CpuBytes < bytes) {
-        if (g_panel.Cpu) VirtualFree(g_panel.Cpu, 0, MEM_RELEASE);
-        g_panel.Cpu = (UCHAR *)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        g_panel.CpuBytes = g_panel.Cpu ? bytes : 0;
+    if (b->Bytes < bytes) {
+        if (b->Mem) VirtualFree(b->Mem, 0, MEM_RELEASE);
+        b->Mem = (UCHAR *)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        b->Bytes = b->Mem ? bytes : 0;
     }
-    if (!g_panel.Cpu) { ctx->Unmap(g_panel.Staging, 0); g_panel.Errors++; return; }
-    memcpy(g_panel.Cpu, m.pData, bytes);
+    if (!b->Mem) { ctx->Unmap(g_panel.Staging, 0); g_panel.Errors++; return; }
+    memcpy(b->Mem, m.pData, bytes);
     ctx->Unmap(g_panel.Staging, 0);
+    b->W = td.Width;
+    b->H = td.Height;
+    b->Pitch = m.RowPitch;
     QueryPerformanceCounter(&tc);
-    SWD_IDD_ESCAPE e = {};
-    e.Magic = SWD_IDD_MAGIC_FRAME;
-    e.Width = td.Width;
-    e.Height = td.Height;
-    e.Pitch = m.RowPitch;
-    e.Top = 0;
-    e.Bottom = td.Height;
-    e.Pixels = (ULONG64)(ULONG_PTR)g_panel.Cpu;
-    NTSTATUS st = PanelEscape(g_panel.Adapter, &e);
-    g_panel.LastEscape = GetTickCount64();
-    QueryPerformanceCounter(&t1);
-    g_panel.MapUs += (ULONGLONG)((tm.QuadPart - t0.QuadPart) * 1000000ll / f.QuadPart);
-    g_panel.CopyUs += (ULONGLONG)((tc.QuadPart - tm.QuadPart) * 1000000ll / f.QuadPart);
-    g_panel.EscUs += (ULONGLONG)((t1.QuadPart - tc.QuadPart) * 1000000ll / f.QuadPart);
-    ULONGLONG us = (ULONGLONG)((t1.QuadPart - t0.QuadPart) * 1000000ll / f.QuadPart);
-    if (st != 0) {
-        g_panel.Last = st;
-        if (g_panel.Errors++ < 5) Log("panel: escape status 0x%08lX", (unsigned long)st);
-        return;
-    }
-    if (e.Result != 0) {
-        if (g_panel.Skipped++ == 0 || e.Result != g_panel.LastResult)
-            Log("panel: frame not shown, switchdisplay result %lu (1 = panel asleep/not ready, 2 = double buffering on)", e.Result);
-        g_panel.LastResult = e.Result;
-        return;
-    }
-    if (g_panel.Shown++ == 0) Log("panel: first frame shown (%llu us copy + escape)", us);
-    g_panel.LastResult = 0;
-    g_panel.Us += us;
-    if (us > g_panel.MaxUs) g_panel.MaxUs = us;
+    EnterCriticalSection(&g_panel.Lock);
+    if (g_panel.Ready >= 0) g_panel.Dropped++;
+    g_panel.Ready = w;
+    LeaveCriticalSection(&g_panel.Lock);
+    SetEvent(g_panel.Wake);
+    g_panel.Given++;
+    g_panel.MapUs += PanelUs(t0, tm, f);
+    g_panel.CopyUs += PanelUs(tm, tc, f);
+    g_panel.MainUs += PanelUs(t0, tc, f);
 }
 
 /* 0.1.7 (W8b2): frame statistics, one "stat" line every 5 s (also while no frame comes). */
@@ -347,13 +418,14 @@ static void StatTick(SWIDD_STAT *s, ULONGLONG now, UINT frames, UINT pending)
         (now - s->T0) / 1000, frames, s->WinFrames, ms, (UINT)(s->WinFrames * 1000ull / ms),
         (UINT)((s->WinFrames * 10000ull / ms) % 10), s->MaxGap, (unsigned long long)s->DwmLast,
         (unsigned long long)(s->DwmLast - s->DwmFirst), pending);
-    if (g_cfgPanel && g_panel.Adapter)
-        Log("panel %llu s: shown %u, skipped %u, errors %u, copy + escape avg %llu us, max %llu us"
-            " (GPU copy + Map %llu, memcpy %llu, escape %llu us avg)", (now - s->T0) / 1000,
-            g_panel.Shown, g_panel.Skipped, g_panel.Errors, g_panel.Shown ? g_panel.Us / g_panel.Shown : 0ull, g_panel.MaxUs,
-            g_panel.Shown ? g_panel.MapUs / g_panel.Shown : 0ull, g_panel.Shown ? g_panel.CopyUs / g_panel.Shown : 0ull,
-            g_panel.Shown ? g_panel.EscUs / g_panel.Shown : 0ull);
-    g_panel.MaxUs = 0;
+    if (g_cfgPanel && g_panel.Adapter) {
+        UINT g = g_panel.Given, sh = g_panel.Shown;
+        Log("panel %llu s: given %u, shown %u, dropped %u, skipped %u, errors %u; loop avg %llu us (GPU copy + Map %llu,"
+            " memcpy %llu), escape avg %llu us, max %llu us", (now - s->T0) / 1000, g, sh, g_panel.Dropped,
+            g_panel.Skipped, g_panel.Errors, g ? g_panel.MainUs / g : 0ull, g ? g_panel.MapUs / g : 0ull,
+            g ? g_panel.CopyUs / g : 0ull, sh ? g_panel.EscUs / sh : 0ull, g_panel.MaxEscUs);
+        g_panel.MaxEscUs = 0;
+    }
     s->Win = now; s->WinFrames = 0; s->MaxGap = 0; s->DwmFirst = s->DwmLast;
 }
 

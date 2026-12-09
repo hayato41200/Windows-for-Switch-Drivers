@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010B02u   /* 1.11.2 (W8b3a: IDD frames to the panel, tiled rotate) */
+#define SWD_VERSION        0x00010B03u   /* 1.11.3 (W8b3a: IDD frames to the panel, timing split) */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 
