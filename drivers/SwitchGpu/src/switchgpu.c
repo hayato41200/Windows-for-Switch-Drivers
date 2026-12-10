@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001704u   /* 0.23.4: zero page behind GPU VA 0 in user VMs (H3NullPage) */
+#define SWGPU_VERSION      0x00001705u   /* 0.23.5: device ACL also lets interactive users open it (apps on GM20B) */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u

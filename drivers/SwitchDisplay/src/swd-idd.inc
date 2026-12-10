@@ -37,6 +37,7 @@ static volatile LONG gIddFrames, gIddSkipped, gIddErrors, gIddLastStatus;
 static volatile LONG64 gIddLastTick;    /* KeQueryInterruptTime of the last frame shown */
 static volatile LONG64 gIddCopyUs;
 static volatile LONG gIddStale;
+static volatile LONG gIddGpuFrames, gIddGpuFails, gIddGpuLast;   /* 1.11.5 */
 static volatile LONG64 gIddLockUs, gIddRotUs, gIddFlipUs;   /* 1.11.3: where the escape time goes */         /* 1.11.2: the back buffer is a frame behind */
 
 static BOOLEAN SwdIddOwnsPanel(VOID)
@@ -55,6 +56,9 @@ static VOID SwdIddFlushCounters(VOID)
     RegPutDword(L"IddLockUsAvg", gIddFrames ? (ULONG)(gIddLockUs / gIddFrames) : 0u);
     RegPutDword(L"IddRotUsAvg", gIddFrames ? (ULONG)(gIddRotUs / gIddFrames) : 0u);
     RegPutDword(L"IddFlipUsAvg", gIddFrames ? (ULONG)(gIddFlipUs / gIddFrames) : 0u);
+    RegPutDword(L"IddGpuFrames", (ULONG)gIddGpuFrames);
+    RegPutDword(L"IddGpuFails", (ULONG)gIddGpuFails);
+    RegPutDword(L"IddGpuLastStatus", (ULONG)gIddGpuLast);
 }
 
 /* Whole-frame rotated copy, tile by tile: each tile writes 16 short destination rows
@@ -83,8 +87,45 @@ static VOID SwdIddRotate(PSWD_CONTEXT Ctx, PUCHAR Dest, const UCHAR *Src, LONG P
 #undef IDDPX
 }
 
+/* 1.11.5: an unrotated whole frame goes to the panel buffer through switchgpu's copy
+ * engine (IOCTL_SWGPU_PRESENT_BLIT, ~5 GB/s) instead of the CPU (~5 ms into
+ * write-combined memory). Returns TRUE when the GPU wrote it; *KeepMdl when the copy
+ * may still be running (the source pages must stay locked for good). */
+static BOOLEAN SwdIddGpu(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E, PMDL Src, LONG Index, PBOOLEAN KeepMdl)
+{
+    DXGKARG_PRESENT_DISPLAYONLY one;
+    RECT rc;
+    PMDL dst;
+    NTSTATUS st;
+    if (!Ctx->IddGpu || gGpuDisabled || Ctx->GpuTarget == NULL) return FALSE;
+    if ((LONGLONG)KeQueryInterruptTime() < InterlockedCompareExchange64(&gGpuRetryAfter, 0, 0)) return FALSE;
+    dst = Index ? Ctx->FbFlip.Mdl : SwdFlipMdl0(Ctx, FALSE);
+    if (dst == NULL) { InterlockedIncrement(&gGpuNoDst); return FALSE; }
+    RtlZeroMemory(&one, sizeof(one));
+    rc.left = 0; rc.top = 0; rc.right = (LONG)E->Width; rc.bottom = (LONG)E->Height;
+    one.Pitch = (LONG)E->Pitch;
+    one.NumDirtyRects = 1;
+    one.pDirtyRect = &rc;
+    st = SwdGpuRects(Ctx, &one, Src, dst, 0, (LONG)E->Height, (LONG)E->Width, Ctx->FbPitch);
+    InterlockedExchange(&gIddGpuLast, (LONG)st);
+    if (NT_SUCCESS(st)) { InterlockedIncrement(&gIddGpuFrames); return TRUE; }
+    InterlockedIncrement(&gIddGpuFails);
+    if (st == STATUS_DEVICE_NOT_READY || st == STATUS_DEVICE_BUSY) {
+        InterlockedExchange64(&gGpuRetryAfter, (LONGLONG)KeQueryInterruptTime() + 10000000LL);
+        return FALSE;
+    }
+    if (st == SWGPU_BLIT_DMA_UNSAFE) {
+        Ctx->FbDmaUnsafe = TRUE;
+        *KeepMdl = TRUE;
+        InterlockedExchange(&gGpuDisabled, 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static NTSTATUS SwdIddFrame(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E)
 {
+    BOOLEAN keepMdl = FALSE;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot;
     LONG ws = (LONG)E->Width, hs = (LONG)E->Height;
     SIZE_T len;
@@ -128,12 +169,17 @@ static NTSTATUS SwdIddFrame(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E)
             InterlockedIncrement(&gIddSkipped);
         } else {
             LONG index = Ctx->FbFlip.Second ? SwdFlipDrawIndex(Ctx, FALSE) : 0;
+            /* 1.11.4: an unrotated whole frame (SwitchIdd portrait=1: Windows already
+             * rotated it) is copied and flipped the same way, without the forward copy. */
             BOOLEAN whole = E->Top == 0 && E->Bottom == E->Height &&
-                (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270);
+                (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270 || rot == D3DKMDT_VPPR_IDENTITY);
             t0 = KeQueryPerformanceCounter(&f);
             InterlockedAdd64(&gIddLockUs, SwdGpuUs(tl, f));
             rc.left = 0; rc.right = ws; rc.top = (LONG)E->Top; rc.bottom = (LONG)E->Bottom;
-            if (whole) SwdIddRotate(Ctx, SwdFlipVa(Ctx, FALSE, index), src, (LONG)E->Pitch, ws, hs, rot);
+            if (whole && rot == D3DKMDT_VPPR_IDENTITY && (LONG)E->Width <= (LONG)Ctx->FbWidth &&
+                SwdIddGpu(Ctx, E, mdl, index, &keepMdl)) {
+                /* GPU copy done (or quarantined) */
+            } else if (whole && rot != D3DKMDT_VPPR_IDENTITY) SwdIddRotate(Ctx, SwdFlipVa(Ctx, FALSE, index), src, (LONG)E->Pitch, ws, hs, rot);
             else BltRect(Ctx, SwdFlipVa(Ctx, FALSE, index), NULL, src, 0, (LONG)E->Pitch, rc, ws, hs, rot);
             tr = KeQueryPerformanceCounter(NULL);
             InterlockedAdd64(&gIddRotUs, SwdGpuUs(t0, f));
@@ -165,8 +211,10 @@ static NTSTATUS SwdIddFrame(PSWD_CONTEXT Ctx, SWD_IDD_ESCAPE *E)
     } else {
         st = STATUS_INSUFFICIENT_RESOURCES;
     }
-    MmUnlockPages(mdl);
-    IoFreeMdl(mdl);
+    if (!keepMdl) {
+        MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+    }
     return st;
 }
 

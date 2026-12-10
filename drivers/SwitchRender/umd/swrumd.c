@@ -57,10 +57,13 @@
 #include <stdarg.h>
 #include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.22.0"
+#define SWRUMD_VERSION "0.27.0"
 
 static CRITICAL_SECTION g_logLock;
 static char g_exe[MAX_PATH];
+
+static HANDLE g_logFile;
+static ULONGLONG g_logOpened;
 
 static void Log(const char *fmt, ...)
 {
@@ -79,15 +82,32 @@ static void Log(const char *fmt, ...)
     if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
     line[n++] = '\r';
     line[n++] = '\n';
+    /* 0.25.0 (W8b3 speed): the file stays open (0.24.1 profile: opening and closing it for
+     * every line was ~20 % of DWM's present thread), and OutputDebugString only under a
+     * debugger. */
     EnterCriticalSection(&g_logLock);
-    h = CreateFileA("C:\\Users\\Public\\swrumd.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        WriteFile(h, line, (DWORD)n, &w, NULL);
-        CloseHandle(h);
+    /* closed again 500 ms after it was opened, so the kit can delete or clear the log */
+    if (g_logFile && g_logFile != INVALID_HANDLE_VALUE && GetTickCount64() - g_logOpened > 500) { CloseHandle(g_logFile); g_logFile = NULL; }
+    h = g_logFile;
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        g_logOpened = GetTickCount64();
+        g_logFile = h = CreateFileA("C:\\Users\\Public\\swrumd.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (h != INVALID_HANDLE_VALUE && !WriteFile(h, line, (DWORD)n, &w, NULL)) {
+        CloseHandle(h);   /* the kit deleted or moved it: open it again next time */
+        g_logFile = NULL;
     }
     LeaveCriticalSection(&g_logLock);
-    OutputDebugStringA(line);
+    if (IsDebuggerPresent()) OutputDebugStringA(line);
+}
+
+/* 0.25.0: per-call lines (Map, Flush, view creation, kmt calls) are logged the first
+ * First times, then every 1000th. */
+static BOOL LogQuota(volatile LONG *c, LONG first)
+{
+    LONG v = InterlockedIncrement(c);
+    return v <= first || v % 1000 == 0;
 }
 
 #include "kmthook.inc"
@@ -200,7 +220,7 @@ static VOID APIENTRY SwrCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT
     (void)hDevice;
     InterlockedIncrement(&g_hits[0][SWR_DEV_CHECKFORMATSUPPORT]);
     if (pFormatSupport) *pFormatSupport = b;
-    Log("dev CheckFormatSupport format %u -> 0x%08X", (UINT)Format, b);
+    { static volatile LONG q; if (LogQuota(&q, 200)) Log("dev CheckFormatSupport format %u -> 0x%08X", (UINT)Format, b); }
 }
 
 static VOID APIENTRY SwrCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount,
@@ -411,7 +431,45 @@ static BOOL DwmAllowed(void)
     return left > 0;
 }
 
+/* 0.27.0 (W8b3 apps): can this process open switchgpu (the device ACL)? NVK needs it; an app
+ * that cannot gets E_NOTIMPL at OpenAdapter and falls back to WARP instead of failing
+ * CreateDevice (apps-0283: explorer.exe crash-looped on that). */
+#include <cfgmgr32.h>
+static BOOL GpuOpenable(void)
+{
+    static const GUID g = { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81, 0x5d, 0x78, 0x1e, 0x09, 0x4b, 0x63 } };
+    GUID gg = g;
+    ULONG len = 0;
+    WCHAR *list;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    if (CM_Get_Device_Interface_List_SizeW(&len, &gg, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || len < 2) {
+        Log("switchgpu: no device interface");
+        return FALSE;
+    }
+    list = (WCHAR *)calloc(len, sizeof(WCHAR));
+    if (!list) return FALSE;
+    if (CM_Get_Device_Interface_ListW(&gg, NULL, list, len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS && list[0]) {
+        h = CreateFileW(list, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) err = GetLastError();
+    }
+    free(list);
+    if (h == INVALID_HANDLE_VALUE) {
+        Log("switchgpu: this process cannot open it (error %lu): refused, the app stays on WARP", err);
+        return FALSE;
+    }
+    CloseHandle(h);
+    return TRUE;
+}
+
+static BOOL AllowedList(void);
 static BOOL Allowed(void)
+{
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0) return AllowedList();
+    return AllowedList() && GpuOpenable();
+}
+
+static BOOL AllowedList(void)
 {
     char buf[1024];
     DWORD got = 0;

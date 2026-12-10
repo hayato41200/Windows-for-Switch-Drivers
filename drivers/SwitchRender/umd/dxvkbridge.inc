@@ -1,3 +1,4 @@
+static void ProfNote(void);   /* presentbridge.inc (0.26.0 sampler) */
 /* dxvkbridge.inc - W6d (swrumd 0.9.0): the D3D11 DDI calls go to DXVK.
  *
  * DXVK (d3d11 + dxgi, renamed swr_d3d11.dll / swr_dxgi.dll so they never clash
@@ -119,6 +120,7 @@ typedef struct SWR_DEV {
     HANDLE KmCtx;                     /* switchrender context made with CreateContextCb, 0 = none yet */
     BOOL KmCtxFailed;
     ID3D11Query *PresQuery;           /* DXVK event query: GPU done before the kernel present */
+    struct SWR_KMA *Kma;              /* 0.23.0: present thread (presentbridge.inc) */
 } SWR_DEV;
 _Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
 
@@ -491,7 +493,8 @@ static VOID APIENTRY BrCreateRenderTargetView(D3D10DDI_HDEVICE hDevice, const D3
         hr = ID3D11Device_CreateRenderTargetView(d->Dev, r->Res, &vd, &v->Rtv);
         if (SUCCEEDED(hr)) { v->Res = r; v->Made = r->Res; v->Desc = vd; }
     }
-    Log("bridge: CreateRenderTargetView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
+    static volatile LONG q;
+    if (LogQuota(&q, 300)) Log("bridge: CreateRenderTargetView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
         (unsigned long)hr);
     if (FAILED(hr)) DevError(d, hr, "CreateRenderTargetView");
 }
@@ -549,11 +552,13 @@ static VOID APIENTRY BrMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResourc
     D3D11_MAPPED_SUBRESOURCE m;
     HRESULT hr = E_INVALIDARG;
     memset(&m, 0, sizeof(m));
+    ProfNote();
     if (r->Res) hr = ID3D11DeviceContext_Map(d->Ctx, r->Res, sub, (D3D11_MAP)type, flags, &m);
     out->pData = m.pData;
     out->RowPitch = m.RowPitch;
     out->DepthPitch = m.DepthPitch;
-    Log("bridge: Map sub %u type %u flags 0x%X -> 0x%08lX pitch %u", sub, (UINT)type, flags, (unsigned long)hr, m.RowPitch);
+    static volatile LONG q;
+    if (LogQuota(&q, 300)) Log("bridge: Map sub %u type %u flags 0x%X -> 0x%08lX pitch %u", sub, (UINT)type, flags, (unsigned long)hr, m.RowPitch);
     if (FAILED(hr)) DevError(d, hr == DXGI_ERROR_WAS_STILL_DRAWING ? DXGI_DDI_ERR_WASSTILLDRAWING : hr, "Map");
 }
 
@@ -568,13 +573,15 @@ static BOOL APIENTRY BrFlush(D3D10DDI_HDEVICE hDevice, UINT flags)
 {
     SWR_DEV *d = DEV(hDevice);
     (void)flags;
+    ProfNote();
     ID3D11DeviceContext_Flush(d->Ctx);
-    Log("bridge: Flush");
+    { static volatile LONG q; if (LogQuota(&q, 300)) Log("bridge: Flush"); }
     return TRUE;
 }
 
 #include "vkreadback.inc"   /* W7e: present readback through cached memory */
 
+static void KmaDestroy(SWR_DEV *d);   /* presentbridge.inc */
 static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     SWR_DEV *d = DEV(hDevice);
@@ -582,6 +589,7 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     Log("bridge: DestroyDevice");
     VkrbDestroy(d->Vk);
     d->Vk = NULL;
+    KmaDestroy(d);
     if (d->PresQuery) ID3D11Query_Release(d->PresQuery);
     d->PresQuery = NULL;
     if (d->KmCtx && d->Kt && d->Kt->pfnDestroyContextCb) {

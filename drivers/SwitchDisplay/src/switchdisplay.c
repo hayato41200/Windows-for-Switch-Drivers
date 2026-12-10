@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010B03u   /* 1.11.3 (W8b3a: IDD frames to the panel, timing split) */
+#define SWD_VERSION        0x00010B05u   /* 1.11.5 (W8b3 speed: unrotated whole IDD frames copied by the GPU copy engine) */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 
@@ -199,6 +199,7 @@ typedef struct _SWD_CONTEXT {
     SIZE_T               FbMapSize;
     PUCHAR               FbVa;
     BOOLEAN              GpuPresent, FbDmaUnsafe, TvDmaUnsafe;
+    BOOLEAN              IddGpu;        /* 1.11.5: IDD frames copied by the GPU (registry IddGpu, default 1) */
     PMDL                 FbMdl, TvMdl;
     BOOLEAN              DoubleBuffer;
     volatile LONG        F4LockTimeouts;
@@ -410,12 +411,12 @@ static VOID GuardThread(PVOID Context)
             /* Claude 1.7.3: with the TV attached the DP notes never let the
              * timeout fire, so 1.7.2 never connected to the GPU (connected 0).
              * Connect here too; it returns at once once connected. */
-            if (ctx->GpuPresent) SwdGpuConnect(ctx);
+            if (ctx->GpuPresent || ctx->IddGpu) SwdGpuConnect(ctx);
             continue;
         }
         FlushCounters(ctx);
         if (st != STATUS_TIMEOUT) break;
-        if (ctx->GpuPresent) SwdGpuConnect(ctx);
+        if (ctx->GpuPresent || ctx->IddGpu) SwdGpuConnect(ctx);
         if (ctx->GpuPresent) G2aMaybeRun(ctx);      /* Claude 1.9.0: G2a test, once, when asked */
         elapsed += FLUSH_SECONDS;
         if (!cleared && elapsed >= GUARD_SECONDS) {
@@ -1612,7 +1613,8 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
 
     ctx->DoubleBuffer = RegGetDword(L"DoubleBuffer", 0u) == 1u;
     ctx->GpuPresent = RegGetDword(L"GpuPresent", 0u) == 1u;
-    if ((ctx->DoubleBuffer || (ctx->GpuPresent && !gGpuDisabled)) && SwdPanelMdlAllowed(ctx)) {
+    ctx->IddGpu = RegGetDword(L"IddGpu", 1u) == 1u;
+    if ((ctx->DoubleBuffer || ctx->IddGpu || (ctx->GpuPresent && !gGpuDisabled)) && SwdPanelMdlAllowed(ctx)) {
         ctx->FbMdl = SwdGpuScanoutMdl(ctx->FbVa, ctx->FbPhys, ctx->FbMapSize);
     }
     if (ctx->DoubleBuffer) {
@@ -1660,7 +1662,7 @@ static VOID StopCommon(PSWD_CONTEXT Ctx)
     DpUnregister(Ctx);
     StopGuardThread(Ctx);
     FlushCounters(Ctx);
-    if (Ctx->GpuPresent) SwdGpuDisconnect(Ctx);
+    if (Ctx->GpuPresent || Ctx->IddGpu) SwdGpuDisconnect(Ctx);
     TvStop(Ctx);
     DpUnmap();
     UnmapFb(Ctx);
@@ -1714,7 +1716,7 @@ NTSTATUS SwdRemoveDevice(IN_CONST_PVOID MiniportDeviceContext)
     if (ctx) {
         DpUnregister(ctx);
         StopGuardThread(ctx);
-        if (ctx->GpuPresent) SwdGpuDisconnect(ctx);
+        if (ctx->GpuPresent || ctx->IddGpu) SwdGpuDisconnect(ctx);
         TvStop(ctx);
         DpUnmap();
         UnmapFb(ctx);

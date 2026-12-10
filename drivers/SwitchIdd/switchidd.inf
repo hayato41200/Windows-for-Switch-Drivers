@@ -9,7 +9,7 @@ ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
 ClassVer    = 2.0
 Provider    = %Mfg%
 CatalogFile = switchidd.cat
-DriverVer   = 12/06/2026,0.1.11.0
+DriverVer   = 12/10/2026,0.1.16.0
 PnpLockdown = 1
 
 [Manufacturer]

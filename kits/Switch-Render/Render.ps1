@@ -41,7 +41,7 @@
 
   Log: C:\SwitchWOA-Render.txt
 #>
-param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'Idd', 'Perf', 'Fault', 'Panel', 'SendLogs')][string]$Mode, [switch]$Diag)
+param([Parameter(Mandatory = $true)][ValidateSet('Install', 'Status', 'Remove', 'Probe', 'Kmt', 'Tdr', 'D3D', 'App', 'Idd', 'Perf', 'Fault', 'Panel', 'PanelQuick', 'PanelApps', 'SendLogs')][string]$Mode, [switch]$Diag)
 
 $ErrorActionPreference = 'Continue'
 $Sys = Join-Path $env:windir 'Sysnative'
@@ -276,6 +276,53 @@ public static class SwoaRender {
 
   // SDC_APPLY | SDC_TOPOLOGY_EXTEND
   public static int Extend() { return SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, 0x80 | 0x04); }
+
+  // ---------------- 0.26.11 (W8b3 speed): turn the IDD monitor (720x1280 with SwitchIdd
+  // portrait=1) to landscape, so Windows composes it rotated and switchdisplay only copies.
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct DISPLAY_DEVICE {
+    public int cb;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+    public int StateFlags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+  }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct DEVMODE {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+    public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    public int dmFields;
+    public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+    public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+    public short dmLogPixels;
+    public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+  }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string dev, uint i, ref DISPLAY_DEVICE dd, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string dev, ref DEVMODE dm, IntPtr hwnd, uint flags, IntPtr param);
+
+  // Orientation: 0 = DMDO_DEFAULT, 1 = 90, 2 = 180, 3 = 270. Returns a line for the log.
+  public static string Orient(string match, int orientation) {
+    for (uint i = 0; i < 32; i++) {
+      DISPLAY_DEVICE dd = new DISPLAY_DEVICE(); dd.cb = Marshal.SizeOf(dd);
+      if (!EnumDisplayDevices(null, i, ref dd, 0)) break;
+      if (dd.DeviceString == null || dd.DeviceString.IndexOf(match, StringComparison.OrdinalIgnoreCase) < 0) continue;
+      DEVMODE dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(dm);
+      if (!EnumDisplaySettings(dd.DeviceName, -1, ref dm)) return dd.DeviceName + ": EnumDisplaySettings failed";
+      string before = String.Format("{0}x{1} orientation {2}", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayOrientation);
+      bool nowSide = (dm.dmDisplayOrientation & 1) != 0, wantSide = (orientation & 1) != 0;
+      if (nowSide != wantSide) { int t = dm.dmPelsWidth; dm.dmPelsWidth = dm.dmPelsHeight; dm.dmPelsHeight = t; }
+      dm.dmDisplayOrientation = orientation;
+      dm.dmFields |= 0x80 | 0x80000 | 0x100000;   // DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT
+      int r = ChangeDisplaySettingsEx(dd.DeviceName, ref dm, IntPtr.Zero, 1 /* CDS_UPDATEREGISTRY */, IntPtr.Zero);
+      return String.Format("{0} ({1}): {2} -> {3}x{4} orientation {5}: ChangeDisplaySettingsEx {6}", dd.DeviceName, dd.DeviceString,
+                           before, dm.dmPelsWidth, dm.dmPelsHeight, orientation, r);
+    }
+    return "no display device matching '" + match + "'";
+  }
 }
 '@
 
@@ -1017,6 +1064,70 @@ function Wait-Guarded([int]$Seconds) {
   }
   return $false
 }
+# 0.26.24: a line in <share>\ctl\live.txt right away (the watcher's status comes only after the step)
+function Send-Live([string]$s) {
+  foreach ($share in '\\DESKTOP-9Q9MN0V\D\SwitchShare\gpu', '\\192.168.11.27\D\SwitchShare\gpu') {
+    try { Add-Content -Path (Join-Path $share 'ctl\live.txt') -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $s) -ErrorAction Stop; return } catch { }
+  }
+}
+
+$ProfGo = 'C:\Users\Public\swgpu-prof-go.txt'
+function Start-AppProfile {
+  Get-ChildItem 'C:\Users\Public' -Filter 'swgpu-prof-*.txt' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  # 0.26.25: explorer.exe and mspaint.exe draw on GM20B (swrumd-allow.txt) for the hands-on time
+  Set-Content -Path $AllowFile -Value @('explorer.exe', 'mspaint.exe') -Encoding ascii
+  Get-Process mspaint -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  # explorer.exe must load the new swrumd.dll: restart it (Windows starts it again)
+  $ex = @(Get-Process explorer -ErrorAction SilentlyContinue)
+  if ($ex.Count) {
+    $ex | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 4
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+    Start-Sleep -Seconds 6
+  }
+  # 0.26.26: guard - if explorer.exe restarts 3 times, take the apps off the GPU (apps-0283 crash loop;
+  # touch goes to the hidden screen, so the user cannot fix it by hand)
+  $g = 'C:\Users\Public\swgpu-apps-guard.ps1'
+  Set-Content -Path $g -Encoding ascii -Value @(
+    '$seen = @{}; foreach ($p in @(Get-Process explorer -ErrorAction SilentlyContinue)) { $seen[$p.Id] = 1 }',
+    '$new = 0; $t0 = Get-Date',
+    'while (((Get-Date) - $t0).TotalSeconds -lt 600 -and (Test-Path ''C:\Users\Public\swrumd-allow.txt'')) {',
+    '  foreach ($p in @(Get-Process explorer -ErrorAction SilentlyContinue)) { if (-not $seen.ContainsKey($p.Id)) { $seen[$p.Id] = 1; $new++ } }',
+    '  if ($new -ge 3) { Remove-Item ''C:\Users\Public\swrumd-allow.txt'' -Force; Set-Content ''C:\Users\Public\swgpu-apps-guard.txt'' (''explorer restarted '' + $new + '' times at '' + (Get-Date)); Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force; break }',
+    '  Start-Sleep -Seconds 2',
+    '}')
+  Remove-Item 'C:\Users\Public\swgpu-apps-guard.txt' -Force -ErrorAction SilentlyContinue
+  Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $g) -WindowStyle Hidden
+  Set-Content -Path $ProfGo -Value 'go' -Encoding ascii
+  Sum ('W8B3 APPS: explorer.exe and mspaint.exe on GM20B (allow list: {0}); profiling for 240 s (scroll in File Explorer, draw in Paint)' -f ((Get-Content $AllowFile) -join ','))
+  Send-Live 'APPS GO: profiling explorer.exe / mspaint.exe for 240 s'
+}
+function Stop-AppProfile {
+  Remove-Item $ProfGo -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 8
+  # summary of what the apps did on the UMD
+  foreach ($n in 'explorer.exe', 'mspaint.exe') {
+    $ul = @(Get-Content $UmdLog -ErrorAction SilentlyContinue | Where-Object { $_ -match (' ' + [regex]::Escape($n) + ': ') })
+    $err = @($ul | Where-Object { $_ -match 'refused|fail|FAIL|error|lost|removed' })
+    Sum ('W8B3 APPS {0}: {1} swrumd lines, {2} with refused/fail/error/lost' -f $n, $ul.Count, $err.Count)
+    foreach ($l in ($err | Select-Object -First 6)) { Sum ('    ' + $l) }
+  }
+  if (Test-Path 'C:\Users\Public\swgpu-apps-guard.txt') { Sum ('W8B3 APPS GUARD: ' + (Get-Content 'C:\Users\Public\swgpu-apps-guard.txt' -Raw).Trim()); Send-Live 'APPS GUARD fired' }
+  foreach ($l in @(Get-Content $UmdLog -ErrorAction SilentlyContinue | Where-Object { $_ -match 'switchgpu: this process cannot open' } | Select-Object -First 3)) { Sum ('    ' + $l) }
+  # back to WARP for the apps before the IDD goes away
+  Remove-Item $AllowFile -Force -ErrorAction SilentlyContinue
+  Get-Process mspaint -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 4
+  if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+  Start-Sleep -Seconds 4
+  foreach ($f in Get-ChildItem 'C:\Users\Public' -Filter 'swgpu-prof-*.txt' -ErrorAction SilentlyContinue) {
+    Sum ('W8B3 APPS profile ' + $f.Name + ':')
+    foreach ($l in @(Get-Content $f.FullName -TotalCount 40 | Where-Object { $_ -match '^(module|thread)' })) { Sum ('  ' + $l) }
+  }
+  Send-Live 'APPS DONE'
+}
+
 function Restart-Dwm {
   $d = @(Get-Process dwm -ErrorAction SilentlyContinue)
   foreach ($q in $d) {
@@ -1178,16 +1289,24 @@ function Invoke-IddPhase([string]$Tag, [string]$Cfg, [int]$Seconds, [int]$PerfSe
           Log '  display paths after extend:'
           foreach ($l in [SwoaRender]::Paths()) { Log "    $l" }
         }
+        if ($Cfg -match 'portrait=1') {
+          # 0.26.11: SwitchIdd reports 720x1280 like the panel; turn it to landscape.
+          Sum ("W8B3 $Tag PORTRAIT: " + [SwoaRender]::Orient('IddCx', 1))
+          Start-Sleep -Seconds 3
+        }
         if ($PerfSeconds -gt 0 -and $Plain) {
           Invoke-PerfRun $Tag $PerfSeconds 'new' $logFile $Exclude
           # 0.26.0 (W8b3a): time to look at the Switch's screen and try the desktop.
           if ($HoldSeconds -gt 0) {
+            if ($script:Apps) { Start-AppProfile }
             Log ("  the GPU desktop stays on the Switch's screen for {0} s more (try it: mouse, windows, Start menu)" -f $HoldSeconds)
             for ($h = 30; $h -le $HoldSeconds -and -not $script:GuardHit; $h += 30) {
               if (Wait-Guarded 30) { break }
               $pl = @(Get-Content $logFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'panel \d+ s:' } | Select-Object -Last 1)
               Log ("  hold {0,3} s: {1}" -f $h, ($pl -join ''))
+              if ($script:Apps) { Send-Live ("hold {0} of {1} s" -f $h, $HoldSeconds) }
             }
+            if ($script:Apps) { Stop-AppProfile }
           }
           break
         }
@@ -1242,6 +1361,17 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
       Sum 'W8B3 STOPPED: switchdisplay is older than 1.11.3. Install the Switch-Display 1.11.3 kit (Install.cmd there), restart, then Install.cmd and Panel.cmd here.'
       return
     }
+    # 0.26.11: switchdisplay 1.11.4 copies an unrotated frame without the CPU rotate.
+    $script:Portrait = [uint32]$dv -ge 0x10B04
+    Sum ('W8B3 portrait IDD monitor (Windows rotates, no CPU rotate): {0}' -f $script:Portrait)
+    # 0.26.16: dwm.exe keeps the swrumd.dll it loaded in an earlier test; a new one is used
+    # only after dwm.exe starts again.
+    $old = @(Get-Process dwm -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Modules } catch { } } | Where-Object { $_.ModuleName -eq 'swrumd.dll' })
+    if ($old.Count -gt 0) {
+      Sum ('W8B3 dwm.exe has swrumd.dll {0} loaded from an earlier test; restarting dwm.exe so it loads the installed one' -f $old[0].FileVersion)
+      Restart-Dwm
+      Start-Sleep -Seconds 5
+    }
   }
   $umd = Join-Path $Sys 'swrumd.dll'
   if (-not (Test-Path $umd)) { Sum 'swrumd.dll is NOT in System32 (run Install.cmd first)'; return }
@@ -1269,6 +1399,7 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
   Get-ChildItem $IddDir -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
   Grant-Everyone $IddDir -Dir
   Remove-Item $UmdLog -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800   # 0.26.23: swrumd 0.25.0 keeps the log open up to 500 ms
   Set-Content -Path $UmdLog -Value '' -Encoding ascii
   Grant-Everyone $UmdLog
   Set-Content -Path $DwmFile -Value '8' -Encoding ascii
@@ -1298,14 +1429,26 @@ function Invoke-Idd([switch]$Perf, [switch]$Fault, [switch]$Panel) {
       Log ('screens before the IDD: ' + $scr)
       Log ''
       Log '=== W8B3 phase P: the desktop composed on GM20B goes to the Switch screen (120 s load window, timer 1 ms from 60 s; then 240 s to try it)'
-      $script:TimerAt = 60
-      Invoke-IddPhase 'P' ("render=1 edid=1 type=hdmi save=0 panel=1 luid=" + $swl) 380 120 $scr -Plain -HoldSeconds 240
+      $cfgP = "render=1 edid=1 type=hdmi save=0 panel=1 hz=120 " + $(if ($script:Portrait) { 'portrait=1 ' } else { '' }) + "luid=" + $swl
+      if ($script:Quick) {
+        # 0.26.19: PanelQuick - timer 1 ms from the start, 120 s measured, no 240 s hold (about 4 min instead of 10)
+        Log '    (PanelQuick: timer 1 ms from the start, no hold time)'
+        $script:TimerAt = 0
+        Set-Timer1ms
+        if ($script:Apps) { Invoke-IddPhase 'P' $cfgP 380 30 $scr -Plain -HoldSeconds 240 }
+        else { Invoke-IddPhase 'P' $cfgP 380 120 $scr -Plain -HoldSeconds 0 }
+      } else {
+        $script:TimerAt = 60
+        Invoke-IddPhase 'P' $cfgP 380 120 $scr -Plain -HoldSeconds 240
+      }
       Clear-Timer1ms
       $script:TimerAt = 0
       foreach ($l in @(Get-Content $UmdLog -ErrorAction SilentlyContinue | Where-Object { $_ -match 'dwm.exe: dxgi: kernel present #\d+ timing' })) { Sum ('W8B3 dwm ' + ($l -replace '^.*kernel present ', 'present ')) }
+      # 0.26.18: swrumd 0.23.0 makes the kernel present on its own thread after a fence.
+      foreach ($l in @(Get-Content $UmdLog -ErrorAction SilentlyContinue | Where-Object { $_ -match 'dwm.exe: dxgi: present thread' } | Select-Object -Last 12)) { Sum ('W8B3 dwm ' + ($l -replace '^.*dxgi: ', '')) }
       [void](Show-GpuRecovery 'P' $rc0)
       $dk = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\switchdisplay\Parameters' -ErrorAction SilentlyContinue
-      Sum ('W8B3 switchdisplay: IDD frames shown {0}, skipped {1}, errors {2} (last 0x{3:X8}), copy avg {4} us (lock {5}, rotate {6}, flip {7} us avg)' -f $dk.IddFrames, $dk.IddSkipped, $dk.IddErrors, [uint32]$dk.IddLastStatus, $dk.IddCopyUsAvg, $dk.IddLockUsAvg, $dk.IddRotUsAvg, $dk.IddFlipUsAvg)
+      Sum ('W8B3 switchdisplay: IDD frames shown {0}, skipped {1}, errors {2} (last 0x{3:X8}), copy avg {4} us (lock {5}, rotate {6}, flip {7} us avg); GPU copy engine frames {8}, fails {9} (last 0x{10:X8})' -f $dk.IddFrames, $dk.IddSkipped, $dk.IddErrors, [uint32]$dk.IddLastStatus, $dk.IddCopyUsAvg, $dk.IddLockUsAvg, $dk.IddRotUsAvg, $dk.IddFlipUsAvg, $dk.IddGpuFrames, $dk.IddGpuFails, [uint32]$dk.IddGpuLastStatus)
       $pl = @(Get-Content (Join-Path $IddDir 'swidd-P.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'panel' })
       foreach ($l in @($pl | Select-Object -First 6)) { Sum ('W8B3 idd ' + $l) }
       foreach ($l in @($pl | Select-Object -Last 2)) { Sum ('W8B3 idd ' + $l) }
@@ -1514,6 +1657,18 @@ switch ($Mode) {
     Invoke-Idd -Fault
   }
   'Panel' {
+    Show-Status
+    Invoke-Idd -Panel
+  }
+  'PanelApps' {
+    # 0.26.24: hands-on profile of explorer.exe / mspaint.exe (swrumd 0.26.0 sampler)
+    $script:Quick = $true
+    $script:Apps = $true
+    Show-Status
+    Invoke-Idd -Panel
+  }
+  'PanelQuick' {
+    $script:Quick = $true
     Show-Status
     Invoke-Idd -Panel
   }

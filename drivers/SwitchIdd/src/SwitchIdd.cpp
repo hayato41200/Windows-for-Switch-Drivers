@@ -19,16 +19,23 @@
 #include <wdf.h>
 #include <iddcx.h>
 #include <dxgi1_5.h>
-#include <d3d11_2.h>
+#include <d3d11_4.h>
 #include <avrt.h>
 #include <d3dkmthk.h>
 #include <stdio.h>
 #include <stdarg.h>
 
-#define SWIDD_VERSION "0.1.11"
-#define SWIDD_WIDTH 1280u
-#define SWIDD_HEIGHT 720u
-#define SWIDD_HZ 60u
+#define SWIDD_VERSION "0.1.16"
+/* 0.1.12 (W8b3 speed): portrait=1 in config.txt makes the monitor 720x1280 like the
+   Switch panel. The kit then turns it to landscape (DMDO_90/270), Windows composes
+   the desktop already rotated, and switchdisplay copies frames without rotating. */
+static UINT g_w = 1280u, g_h = 720u;
+static int g_cfgPortrait = 0;
+#define SWIDD_WIDTH g_w
+#define SWIDD_HEIGHT g_h
+/* 0.1.16: hz=120 in config.txt (test whether DWM runs at half the refresh rate) */
+static UINT g_hz = 60u;
+#define SWIDD_HZ g_hz
 
 /* 0.1.8 (W8b2 fault test): config "save=0" never saves a frame, "save=1" saves at 8 s
    and then every 15 s; without it, 8 s and then every 120 s (0.1.7). */
@@ -183,7 +190,11 @@ struct SWIDD_PANEL_BUF {
 struct SWIDD_PANEL {
     D3DKMT_HANDLE Adapter;
     ULONG Version;
-    ID3D11Texture2D *Staging;
+    ID3D11Texture2D *Stg[2];               /* 0.1.14: GPU copies of DWM frames, read by CopyThread */
+    LARGE_INTEGER StgT0[2];
+    int StgReady, StgBusy;                 /* staging index or -1 (under Lock) */
+    ID3D11DeviceContext *Ctx;
+    HANDLE CopyThread, CopyWake;
     UINT W, H;
     SWIDD_PANEL_BUF Buf[PANEL_BUFS];
     CRITICAL_SECTION Lock;
@@ -213,10 +224,48 @@ static ULONGLONG PanelUs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
     return (ULONGLONG)((b.QuadPart - a.QuadPart) * 1000000ll / f.QuadPart);
 }
 
-static DWORD WINAPI PanelThread(LPVOID)
+/* One frame to switchdisplay; returns the escape status (0 = the call worked). */
+static NTSTATUS PanelSend(UINT W, UINT H, UINT Pitch, const void *Pixels)
 {
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
+    SWD_IDD_ESCAPE e = {};
+    e.Magic = SWD_IDD_MAGIC_FRAME;
+    e.Width = W;
+    e.Height = H;
+    e.Pitch = Pitch;
+    e.Top = 0;
+    e.Bottom = H;
+    e.Pixels = (ULONG64)(ULONG_PTR)Pixels;
+    QueryPerformanceCounter(&t0);
+    NTSTATUS st = PanelEscape(g_panel.Adapter, &e);
+    QueryPerformanceCounter(&t1);
+    g_panel.LastEscape = GetTickCount64();
+    ULONGLONG us = PanelUs(t0, t1, f);
+    if (st != 0) {
+        g_panel.Last = st;
+        if (g_panel.Errors++ < 5) Log("panel: escape status 0x%08lX", (unsigned long)st);
+        return st;
+    }
+    if (e.Result != 0) {
+        if (g_panel.Skipped++ == 0 || e.Result != g_panel.LastResult)
+            Log("panel: frame not shown, switchdisplay result %lu (1 = panel asleep/not ready, 2 = panel buffer busy)", e.Result);
+        g_panel.LastResult = e.Result;
+        return 0;
+    }
+    if (g_panel.Shown++ == 0) Log("panel: first frame shown (escape %llu us)", us);
+    g_panel.LastResult = 0;
+    g_panel.EscUs += us;
+    if (us > g_panel.MaxEscUs) g_panel.MaxEscUs = us;
+    return 0;
+}
+
+/* 0.1.15: with switchdisplay 1.11.5 (GPU copy engine) the mapped staging texture goes
+   to the escape as it is, without the 11 ms memcpy; on an escape error it falls back. */
+static volatile LONG g_zeroCopyOff;
+
+static DWORD WINAPI PanelThread(LPVOID)
+{
     for (;;) {
         WaitForSingleObject(g_panel.Wake, INFINITE);
         if (g_panel.Stop) break;
@@ -227,45 +276,20 @@ static DWORD WINAPI PanelThread(LPVOID)
         LeaveCriticalSection(&g_panel.Lock);
         if (r < 0) continue;
         SWIDD_PANEL_BUF *b = &g_panel.Buf[r];
-        SWD_IDD_ESCAPE e = {};
-        e.Magic = SWD_IDD_MAGIC_FRAME;
-        e.Width = b->W;
-        e.Height = b->H;
-        e.Pitch = b->Pitch;
-        e.Top = 0;
-        e.Bottom = b->H;
-        e.Pixels = (ULONG64)(ULONG_PTR)b->Mem;
-        QueryPerformanceCounter(&t0);
-        NTSTATUS st = PanelEscape(g_panel.Adapter, &e);
-        QueryPerformanceCounter(&t1);
-        g_panel.LastEscape = GetTickCount64();
+        PanelSend(b->W, b->H, b->Pitch, b->Mem);
         EnterCriticalSection(&g_panel.Lock);
         g_panel.Busy = -1;
         LeaveCriticalSection(&g_panel.Lock);
-        ULONGLONG us = PanelUs(t0, t1, f);
-        if (st != 0) {
-            g_panel.Last = st;
-            if (g_panel.Errors++ < 5) Log("panel: escape status 0x%08lX", (unsigned long)st);
-            continue;
-        }
-        if (e.Result != 0) {
-            if (g_panel.Skipped++ == 0 || e.Result != g_panel.LastResult)
-                Log("panel: frame not shown, switchdisplay result %lu (1 = panel asleep/not ready, 2 = panel buffer busy)", e.Result);
-            g_panel.LastResult = e.Result;
-            continue;
-        }
-        if (g_panel.Shown++ == 0) Log("panel: first frame shown (escape %llu us)", us);
-        g_panel.LastResult = 0;
-        g_panel.EscUs += us;
-        if (us > g_panel.MaxEscUs) g_panel.MaxEscUs = us;
     }
     return 0;
 }
 
 /* The switchdisplay adapter is the one that answers the 'SWDV' escape. */
+static DWORD WINAPI PanelCopyThread(LPVOID);
 static void PanelOpen(void)
 {
     g_panel.Ready = g_panel.Busy = -1;
+    g_panel.StgReady = g_panel.StgBusy = -1;
     D3DKMT_ENUMADAPTERS2 e = {};
     NTSTATUS st = D3DKMTEnumAdapters2(&e);
     if (st != 0 || e.NumAdapters == 0) { Log("panel: D3DKMTEnumAdapters2 0x%08lX", (unsigned long)st); return; }
@@ -295,6 +319,12 @@ static void PanelOpen(void)
     g_panel.Thread = g_panel.Wake ? CreateThread(NULL, 0, PanelThread, NULL, 0, NULL) : NULL;
     if (g_panel.Thread) SetThreadPriority(g_panel.Thread, THREAD_PRIORITY_ABOVE_NORMAL);
     Log("panel: escape thread %s", g_panel.Thread ? "started" : "FAILED (frames stay off the panel)");
+    if (g_panel.Thread) {
+        g_panel.CopyWake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        g_panel.CopyThread = g_panel.CopyWake ? CreateThread(NULL, 0, PanelCopyThread, NULL, 0, NULL) : NULL;
+        if (g_panel.CopyThread) SetThreadPriority(g_panel.CopyThread, THREAD_PRIORITY_ABOVE_NORMAL);
+        Log("panel: copy thread %s", g_panel.CopyThread ? "started" : "FAILED (Map + memcpy in the swap chain thread)");
+    }
     if (!g_panel.Thread) {
         D3DKMT_CLOSEADAPTER c = {};
         c.hAdapter = g_panel.Adapter;
@@ -316,6 +346,13 @@ static void PanelKeepAlive(ULONGLONG now)
 
 static void PanelClose(void)
 {
+    if (g_panel.CopyThread) {
+        g_panel.Stop = 1;
+        SetEvent(g_panel.CopyWake);
+        WaitForSingleObject(g_panel.CopyThread, 5000);
+        CloseHandle(g_panel.CopyThread);
+    }
+    if (g_panel.CopyWake) CloseHandle(g_panel.CopyWake);
     if (g_panel.Thread) {
         g_panel.Stop = 1;
         SetEvent(g_panel.Wake);
@@ -323,7 +360,8 @@ static void PanelClose(void)
         CloseHandle(g_panel.Thread);
     }
     if (g_panel.Wake) { CloseHandle(g_panel.Wake); DeleteCriticalSection(&g_panel.Lock); }
-    if (g_panel.Staging) g_panel.Staging->Release();
+    for (int k = 0; k < 2; k++)
+        if (g_panel.Stg[k]) g_panel.Stg[k]->Release();
     for (int i = 0; i < PANEL_BUFS; i++)
         if (g_panel.Buf[i].Mem) VirtualFree(g_panel.Buf[i].Mem, 0, MEM_RELEASE);
     if (g_panel.Adapter) {
@@ -340,37 +378,105 @@ static void PanelClose(void)
 }
 
 /* Copy the frame to a CPU-readable texture, then to a cached buffer, and hand that
-   buffer to the escape thread. */
+   buffer to the escape thread.
+   0.1.13 (W8b3 speed): split in two. PanelFrame only queues the GPU copy; the swap chain
+   buffer goes back to DWM right after (IddCxSwapChainFinishedProcessingFrame), and
+   PanelFinish (Map + memcpy, ~17 ms) runs while DWM composes the next frame.
+   0.1.12 held DWM's buffer for all of it: DWM drew one frame per ~39 ms. */
+static void PanelFinish(int k);
+
+/* 0.1.14: the swap chain thread only queues the GPU copy into a free staging texture;
+   CopyThread maps it and copies it out, so the next DWM frame is taken at once. */
 static void PanelFrame(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex)
 {
     D3D11_TEXTURE2D_DESC td;
-    D3D11_MAPPED_SUBRESOURCE m;
-    LARGE_INTEGER f, t0, tm, tc;
     tex->GetDesc(&td);
-    if (!g_panel.Staging || td.Width != g_panel.W || td.Height != g_panel.H) {
-        if (g_panel.Staging) { g_panel.Staging->Release(); g_panel.Staging = NULL; }
-        D3D11_TEXTURE2D_DESC sd = td;
-        sd.Usage = D3D11_USAGE_STAGING;
-        sd.BindFlags = 0;
-        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        sd.MiscFlags = 0;
-        sd.MipLevels = 1;
-        sd.ArraySize = 1;
-        HRESULT hr = dev->CreateTexture2D(&sd, NULL, &g_panel.Staging);
-        Log("panel: staging %ux%u fmt %u: hr=0x%08lX", td.Width, td.Height, (UINT)td.Format, (unsigned long)hr);
-        if (FAILED(hr)) { g_panel.Staging = NULL; g_panel.Errors++; return; }
+    EnterCriticalSection(&g_panel.Lock);
+    int busy = g_panel.StgBusy, k = g_panel.StgReady;
+    if (k >= 0) { g_panel.StgReady = -1; g_panel.Dropped++; }   /* not read yet: reuse it */
+    LeaveCriticalSection(&g_panel.Lock);
+    if (!g_panel.Stg[0] || td.Width != g_panel.W || td.Height != g_panel.H) {
+        if (busy >= 0) return;   /* the copy thread still reads the old size; next frame */
+        for (int i = 0; i < 2; i++) {
+            if (g_panel.Stg[i]) { g_panel.Stg[i]->Release(); g_panel.Stg[i] = NULL; }
+            D3D11_TEXTURE2D_DESC sd = td;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            sd.MiscFlags = 0;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            HRESULT hr = dev->CreateTexture2D(&sd, NULL, &g_panel.Stg[i]);
+            Log("panel: staging %d %ux%u fmt %u: hr=0x%08lX", i, td.Width, td.Height, (UINT)td.Format, (unsigned long)hr);
+            if (FAILED(hr)) { g_panel.Stg[i] = NULL; g_panel.Errors++; return; }
+        }
         g_panel.W = td.Width;
         g_panel.H = td.Height;
+        k = -1;
     }
+    if (k < 0) k = busy == 0 ? 1 : 0;
+    QueryPerformanceCounter(&g_panel.StgT0[k]);
+    ctx->CopySubresourceRegion(g_panel.Stg[k], 0, 0, 0, 0, tex, 0, NULL);
+    ctx->Flush();
+    if (!g_panel.CopyThread) { PanelFinish(k); return; }
+    EnterCriticalSection(&g_panel.Lock);
+    g_panel.StgReady = k;
+    LeaveCriticalSection(&g_panel.Lock);
+    SetEvent(g_panel.CopyWake);
+}
+
+static DWORD WINAPI PanelCopyThread(LPVOID)
+{
+    DWORD avTask = 0;
+    HANDLE av = AvSetMmThreadCharacteristicsW(L"Distribution", &avTask);
+    while (!g_panel.Stop) {
+        WaitForSingleObject(g_panel.CopyWake, 100);
+        EnterCriticalSection(&g_panel.Lock);
+        int k = g_panel.StgReady;
+        g_panel.StgReady = -1;
+        g_panel.StgBusy = k;
+        LeaveCriticalSection(&g_panel.Lock);
+        if (k >= 0 && !g_panel.Stop) PanelFinish(k);
+        EnterCriticalSection(&g_panel.Lock);
+        g_panel.StgBusy = -1;
+        LeaveCriticalSection(&g_panel.Lock);
+    }
+    if (av) AvRevertMmThreadCharacteristics(av);
+    return 0;
+}
+
+static void PanelFinish(int k)
+{
+    ID3D11DeviceContext *ctx = g_panel.Ctx;
+    ID3D11Texture2D *stg = g_panel.Stg[k];
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    LARGE_INTEGER f, t0 = g_panel.StgT0[k], tm, tc;
     QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t0);
-    ctx->CopySubresourceRegion(g_panel.Staging, 0, 0, 0, 0, tex, 0, NULL);
-    HRESULT hr = ctx->Map(g_panel.Staging, 0, D3D11_MAP_READ, 0, &m);
+    stg->GetDesc(&td);
+    /* DO_NOT_WAIT: the runtime lock is not held while the GPU copy is still running,
+       so the swap chain thread can take the next frame meanwhile. */
+    HRESULT hr;
+    while ((hr = ctx->Map(stg, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) == DXGI_ERROR_WAS_STILL_DRAWING && !g_panel.Stop)
+        Sleep(1);
     if (FAILED(hr)) {
         if (g_panel.Errors++ < 5) Log("panel: Map hr=0x%08lX", (unsigned long)hr);
         return;
     }
     QueryPerformanceCounter(&tm);
+    if (g_panel.Version >= 0x10B05u && !g_zeroCopyOff) {
+        NTSTATUS est = PanelSend(td.Width, td.Height, m.RowPitch, m.pData);
+        ctx->Unmap(stg, 0);
+        QueryPerformanceCounter(&tc);
+        if (est != 0) {
+            g_zeroCopyOff = 1;
+            Log("panel: escape from the mapped texture failed (0x%08lX); copying frames again", (unsigned long)est);
+        } else if (g_panel.Given == 0) Log("panel: frames go to switchdisplay straight from the mapped texture (no memcpy)");
+        g_panel.Given++;
+        g_panel.MapUs += PanelUs(t0, tm, f);
+        g_panel.MainUs += PanelUs(t0, tc, f);
+        return;
+    }
     /* a buffer that is neither on its way to the panel nor waiting */
     EnterCriticalSection(&g_panel.Lock);
     int w = 0;
@@ -383,9 +489,9 @@ static void PanelFrame(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Textur
         b->Mem = (UCHAR *)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         b->Bytes = b->Mem ? bytes : 0;
     }
-    if (!b->Mem) { ctx->Unmap(g_panel.Staging, 0); g_panel.Errors++; return; }
+    if (!b->Mem) { ctx->Unmap(stg, 0); g_panel.Errors++; return; }
     memcpy(b->Mem, m.pData, bytes);
-    ctx->Unmap(g_panel.Staging, 0);
+    ctx->Unmap(stg, 0);
     b->W = td.Width;
     b->H = td.Height;
     b->Pitch = m.RowPitch;
@@ -463,7 +569,16 @@ static DWORD WINAPI SwapChainThread(LPVOID p)
         hr = IddCxSwapChainSetDevice(sc->SwapChain, &sd);
         Log("IddCxSwapChainSetDevice: hr=0x%08lX", (unsigned long)hr);
     }
-    if (g_cfgPanel && dxgiDev) PanelOpen();
+    if (g_cfgPanel && dxgiDev) {
+        /* 0.1.14: the copy thread uses the immediate context too */
+        ID3D11Multithread *mt = NULL;
+        if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread), (void **)&mt))) {
+            mt->SetMultithreadProtected(TRUE);
+            mt->Release();
+        } else Log("panel: no ID3D11Multithread");
+        g_panel.Ctx = ctx;
+        PanelOpen();
+    }
     UINT frames = 0, saved = 0, pending = 0;
     ULONGLONG t0 = GetTickCount64(), tLast = t0;
     /* 0.1.7 (W8b2): frames per 5 s, the longest gap between two frames, and how far
@@ -582,6 +697,12 @@ static void ReadConfig(void)
         g_cfgSave = sv ? (sv[5] == '1' ? 1 : 0) : -1;
         Log("config: save=%d (-1 = default: 8 s, then every 120 s)", g_cfgSave);
         g_cfgPanel = strstr(buf, "panel=1") != NULL;
+        g_cfgPortrait = strstr(buf, "portrait=1") != NULL;
+        g_w = g_cfgPortrait ? 720u : 1280u;
+        g_h = g_cfgPortrait ? 1280u : 720u;
+        Log("config: portrait=%d (monitor %ux%u)", g_cfgPortrait, g_w, g_h);
+        g_hz = strstr(buf, "hz=120") != NULL ? 120u : 60u;
+        Log("config: refresh %u Hz", g_hz);
         Log("config: panel=%d (1 = frames to the Switch's own screen)", g_cfgPanel);
     }
     const char *l = strstr(buf, "luid=");
@@ -607,7 +728,7 @@ static void BuildEdid(BYTE e[128])
     static const BYTE dtd[18] = { 0x01, 0x1D, 0x00, 0x72, 0x51, 0xD0, 0x1E, 0x20, 0x6E, 0x28,
                                   0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E };
     static const BYTE name[18] = { 0, 0, 0, 0xFC, 0, 'S', 'w', 'i', 't', 'c', 'h', 'I', 'd', 'd', '\n', ' ', ' ', ' ' };
-    static const BYTE range[18] = { 0, 0, 0, 0xFD, 0, 50, 61, 30, 50, 8, 0, '\n', ' ', ' ', ' ', ' ', ' ', ' ' };
+    static const BYTE range[18] = { 0, 0, 0, 0xFD, 0, 50, 121, 30, 180, 15, 0, '\n', ' ', ' ', ' ', ' ', ' ', ' ' };
     ZeroMemory(e, 128);
     memcpy(e, head, 8);
     e[8] = 0x4E; e[9] = 0x6F;          /* manufacturer "SWO" */
@@ -620,7 +741,16 @@ static void BuildEdid(BYTE e[128])
     e[23] = 120;                       /* gamma 2.2 */
     e[24] = 0x0A;                      /* RGB, preferred timing in DTD 1 */
     for (int i = 38; i < 54; i++) e[i] = 0x01;   /* no standard timings */
-    memcpy(e + 54, dtd, 18);
+    /* 0.1.12: 720x1280 at 60 Hz, 880x1320 total, 69.70 MHz */
+    static const BYTE dtdPortrait[18] = { 0x3A, 0x1B, 0xD0, 0xA0, 0x20, 0x00, 0x28, 0x50, 0x10, 0x20,
+                                          0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E };
+    memcpy(e + 54, g_cfgPortrait ? dtdPortrait : dtd, 18);
+    if (g_hz == 120u) {
+        /* 0.1.16: same timing at twice the pixel clock = 120 Hz (148.50 / 139.40 MHz) */
+        UINT clk = (UINT)e[54] | ((UINT)e[55] << 8);
+        clk *= 2u;
+        e[54] = (BYTE)clk; e[55] = (BYTE)(clk >> 8);
+    }
     memcpy(e + 72, name, 18);
     memcpy(e + 90, range, 18);
     e[108 + 3] = 0x10;                 /* dummy descriptor */

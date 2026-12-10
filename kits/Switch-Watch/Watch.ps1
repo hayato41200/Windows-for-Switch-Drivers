@@ -8,8 +8,11 @@
 #                        <share>\render -> C:\SwitchWOA-Render-current
 #   gpu-install-if-new   install switchgpu only if the kit's switchgpu.sys differs
 #                        from the loaded one; then a restart is needed
+#   display-install-if-new  (1.4.0) copy <share>\display and install switchdisplay
+#                        if its switchdisplay.sys differs from the loaded one;
+#                        then a restart is needed
 #   gpu <Mode>           Gpu.ps1 modes: Status ResidentStatus
-#   render <Mode> [-Diag] Render.ps1 modes: Install Status Panel Perf Idd Fault
+#   render <Mode> [-Diag] Render.ps1 modes: Install Status Panel PanelQuick PanelApps Perf Idd Fault
 #                        Probe Kmt D3D App SendLogs
 #   wait <seconds>       sleep (1..600)
 #   archive [tag]        (1.1.0) copy the files in <share>\logs written since the
@@ -35,7 +38,8 @@ $LocalLog = Join-Path $Home0 'watch.log'
 $GpuDir = 'C:\SwitchWOA-Gpu-current'
 $RenderDir = 'C:\SwitchWOA-Render-current'
 $Ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$Version = '1.3.0'
+$Version = '1.4.2'
+$DisplayDir = 'C:\SwitchWOA-Display-current'
 $GpuKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchgpu\Parameters'
 
 New-Item -ItemType Directory -Force $Home0 | Out-Null
@@ -149,6 +153,18 @@ function Invoke-Step([string]$Step, [ref]$Again) {
       foreach ($l in ($t -split "`n")) { if ($l -match 'pnputil exit') { Write-Status ('  ' + $l.Trim()) } }
       return 'reboot'
     }
+    'display-install-if-new' {
+      Copy-Kit (Join-Path $Share 'display') $DisplayDir
+      $kitHash = Get-Hash (Join-Path $DisplayDir 'switchdisplay.sys')
+      if (-not $kitHash) { Write-Status 'display-install-if-new: no switchdisplay.sys in the display kit'; return 'fail' }
+      $nowHash = Get-Hash (Get-LoadedDriverPath 'switchdisplay')
+      $dv = (Select-String -Path (Join-Path $DisplayDir 'switchdisplay.inf') -Pattern 'DriverVer').Line -replace '\s+', ' '
+      if ($kitHash -eq $nowHash) { Write-Status ('display-install-if-new: switchdisplay is already this build ({0}); skipped' -f $dv); return 'ok' }
+      Write-Status ('display-install-if-new: installing switchdisplay ({0})' -f $dv)
+      $t = Invoke-Kit (Join-Path $DisplayDir 'Display.ps1') @('-Mode', 'Install')
+      foreach ($l in ($t -split "`n")) { if ($l -match 'pnputil exit') { Write-Status ('  ' + $l.Trim()) } }
+      return 'reboot'
+    }
     'gpu' {
       $ok = @('Status', 'ResidentStatus')
       if ($w.Count -ne 2 -or $ok -notcontains $w[1]) { Write-Status "refused: $Step"; return 'fail' }
@@ -157,13 +173,13 @@ function Invoke-Step([string]$Step, [ref]$Again) {
       return 'ok'
     }
     'render' {
-      $ok = @('Install', 'Status', 'Panel', 'Perf', 'Idd', 'Fault', 'Probe', 'Kmt', 'D3D', 'App', 'SendLogs')
+      $ok = @('Install', 'Status', 'Panel', 'PanelQuick', 'PanelApps', 'Perf', 'Idd', 'Fault', 'Probe', 'Kmt', 'D3D', 'App', 'SendLogs')
       if ($w.Count -lt 2 -or $w.Count -gt 3 -or $ok -notcontains $w[1] -or ($w.Count -eq 3 -and $w[2] -ne '-Diag')) { Write-Status "refused: $Step"; return 'fail' }
       $a = @('-Mode', $w[1]); if ($w.Count -eq 3) { $a += '-Diag' }
       $t = Invoke-Kit (Join-Path $RenderDir 'Render.ps1') $a
       # Short result lines for the PC (the full log goes through SendLogs).
       foreach ($l in ($t -split "`n")) {
-        if ($l -match 'GPU FAULTED|RESULT|install driver:|create device:|GuardBlocked|Restart Windows|switchgpu version|GPU RECOVERIES|IDLE POWER-OFF|DWM RESTARTED|AVERAGE over|H2LastRecoverUs|H2LastFaultInfo') { Write-Status ('  ' + $l.Trim()) }
+        if ($l -match 'W8B3 |switchdisplay version|GPU FAULTED|RESULT|install driver:|create device:|GuardBlocked|Restart Windows|switchgpu version|GPU RECOVERIES|IDLE POWER-OFF|DWM RESTARTED|AVERAGE over|H2LastRecoverUs|H2LastFaultInfo') { Write-Status ('  ' + $l.Trim()) }
       }
       if ($t -match 'Restart Windows') { $Again.Value = $true; return 'reboot' }
       Write-Status "render $($w[1]): done"
