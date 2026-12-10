@@ -36,6 +36,38 @@ UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-fo
   - 1920x1080 より大きい解像度（今のリンク、2 レーン・2.7 Gbps では 4K は送れない）
 - **切りたいとき:** `HKLM\SYSTEM\CurrentControlSet\Services\switchbattery\Parameters` の DWORD `DpAlt` = 0（DP Alt Mode に入らない）、`switchdisplay\Parameters` の `TvHotplug` = 0（抜き差しの処理をしない）、`TvMirror` = 0（テレビに写さない）。1.7.0 より前のように、画面を1つにしてテレビには同じ画面を写すだけにするときは `TvExtend` = 0（`kits/Switch-Display` の `ExtendOff.cmd`）。テレビの音だけ切るときは、`switchdisplay\Parameters` の `TvAudio` = 0、または `switchaudio\Parameters` の `TvAudioOff` = 1。
 
+## GPU で描くデスクトップ（開発中、リリースには入っていません）
+
+デスクトップとアプリを、CPU ではなく GM20B（GPU）で描けるようにしています。いまは試験用のキット（`kits/Switch-Render`）だけで動き、リリースにはまだ入っていません。
+
+しくみ：
+- DWM が、`switchrender`（WDDM のレンダーアダプター）と `swrumd`（Direct3D 11 → DXVK → NVK）を通して、GM20B でデスクトップを組み立てます。
+- 間接ディスプレイ（`SwitchIdd`）が、組み立てたフレームを `switchdisplay` に渡します。
+- GPU のコピー機能が、そのフレームをパネルに送ります。
+- 許可リストにあるアプリ（いまはエクスプローラーとペイント）も GPU で描きます。ほかのアプリは、これまでどおり CPU（WARP）で描きます。
+
+Switch 実機での計測（Windows 11 23H2、2026 年 12 月）：
+
+| | CPU で描く（いまのリリース） | GPU で描く（試験キット 0.26.27） |
+|---|---|---|
+| パネルのデスクトップ | 60 Hz。DWM が CPU で組み立てる | 56〜58 fps（try-0281：120 秒の平均 56.4 fps、GPU の故障なし、DWM の再起動なし） |
+| ウィンドウが動いているときの DWM の CPU 使用率 | CPU 全体の 15〜22% | 約 12%（組み立ての処理そのものは GPU） |
+| ウィンドウを動かす、デスクトップで範囲を選ぶ | 滑らか | 滑らか |
+| エクスプローラーのスクロール、ペイントでの描画 | カクつく（アプリが CPU で描く） | 滑らか（実際に触って確認、apps-0284。エクスプローラーのスレッドはほとんど待っているだけ） |
+
+GPU デスクトップの速さの移り変わり（パネルの fps）：
+1. 最初に動いた版：約 8〜11 fps
+2. `switchgpu` 0.23.4：28 fps。DWM の GPU フォールトを、ゼロのページを置いて止めた
+3. `switchdisplay` 1.11.5：32 fps。フレームを GPU のコピー機能で送るようにした
+4. `swrumd` 0.25.0：57〜58 fps。ログファイルの書き方を直した（DWM の present スレッドの時間の約 20% を使っていた）
+
+わかっている問題：
+- スタートメニューや右クリックメニューの、すりガラス風（アクリル）の背景が、ときどき透明になったり暗くなったりする
+- GPU デスクトップのとき、タッチが見えていない方の画面に当たる
+- 毎回、始まってから約 30 秒は遅い
+
+予定：これらを直してから、SwitchCenter に「GPU で描く（試験的）」のスイッチを付けます。
+
 ## 動作を確かめた OS
 
 - Windows 11 Arm64 23H2（ビルド 22631）

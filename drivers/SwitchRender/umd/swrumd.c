@@ -43,8 +43,8 @@
  * 0.7.0: 0.6.0 answered quality 1 for 4x MSAA on R32G32B32A32_FLOAT and the
  * runtime destroyed the device at once. No MSAA (and no MSAA format bits).
  *
- * dwm.exe is always refused: a half-done render adapter must not be used by
- * the desktop compositor.
+ * dwm.exe is refused unless a W8b test allows it (DwmAllowed below): a
+ * half-done render adapter must not be used by the desktop compositor.
  *
  * Built with llvm-mingw (like DXVK) against the WDK d3d10umddi.h.
  */
@@ -55,11 +55,15 @@
 #include <d3d10umddi.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.17.0"
+#define SWRUMD_VERSION "0.27.0"
 
 static CRITICAL_SECTION g_logLock;
 static char g_exe[MAX_PATH];
+
+static HANDLE g_logFile;
+static ULONGLONG g_logOpened;
 
 static void Log(const char *fmt, ...)
 {
@@ -78,15 +82,32 @@ static void Log(const char *fmt, ...)
     if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
     line[n++] = '\r';
     line[n++] = '\n';
+    /* 0.25.0 (W8b3 speed): the file stays open (0.24.1 profile: opening and closing it for
+     * every line was ~20 % of DWM's present thread), and OutputDebugString only under a
+     * debugger. */
     EnterCriticalSection(&g_logLock);
-    h = CreateFileA("C:\\Users\\Public\\swrumd.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        WriteFile(h, line, (DWORD)n, &w, NULL);
-        CloseHandle(h);
+    /* closed again 500 ms after it was opened, so the kit can delete or clear the log */
+    if (g_logFile && g_logFile != INVALID_HANDLE_VALUE && GetTickCount64() - g_logOpened > 500) { CloseHandle(g_logFile); g_logFile = NULL; }
+    h = g_logFile;
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        g_logOpened = GetTickCount64();
+        g_logFile = h = CreateFileA("C:\\Users\\Public\\swrumd.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (h != INVALID_HANDLE_VALUE && !WriteFile(h, line, (DWORD)n, &w, NULL)) {
+        CloseHandle(h);   /* the kit deleted or moved it: open it again next time */
+        g_logFile = NULL;
     }
     LeaveCriticalSection(&g_logLock);
-    OutputDebugStringA(line);
+    if (IsDebuggerPresent()) OutputDebugStringA(line);
+}
+
+/* 0.25.0: per-call lines (Map, Flush, view creation, kmt calls) are logged the first
+ * First times, then every 1000th. */
+static BOOL LogQuota(volatile LONG *c, LONG first)
+{
+    LONG v = InterlockedIncrement(c);
+    return v <= first || v % 1000 == 0;
 }
 
 #include "kmthook.inc"
@@ -199,7 +220,7 @@ static VOID APIENTRY SwrCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT
     (void)hDevice;
     InterlockedIncrement(&g_hits[0][SWR_DEV_CHECKFORMATSUPPORT]);
     if (pFormatSupport) *pFormatSupport = b;
-    Log("dev CheckFormatSupport format %u -> 0x%08X", (UINT)Format, b);
+    { static volatile LONG q; if (LogQuota(&q, 200)) Log("dev CheckFormatSupport format %u -> 0x%08X", (UINT)Format, b); }
 }
 
 static VOID APIENTRY SwrCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount,
@@ -381,13 +402,79 @@ static HRESULT APIENTRY GetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_
  * "draw" through it. Allowed: d3dprobe.exe, plus exe names listed one per line
  * in C:\Users\Public\swrumd-allow.txt (for later tests with real programs).
  * 0.13.0 (W7a): also d3dh6.exe and d3dh6w.exe (H6 tests, run with -swr).
- * dwm.exe is never allowed. */
+ * dwm.exe: see DwmAllowed. */
+
+/* 0.20.0 (W8b1): dwm.exe may open the adapter only while the kit's IDD test
+ * runs: C:\Users\Public\swrumd-dwm.txt holds how many opens are left. Every
+ * open by dwm.exe takes one, so a DWM that keeps failing and restarting runs
+ * out and gets the old refusal (Windows then composes on another adapter).
+ * The kit deletes the file when the test ends. */
+#define SWR_DWM_FILE "C:\\Users\\Public\\swrumd-dwm.txt"
+static BOOL DwmAllowed(void)
+{
+    char buf[32];
+    DWORD got = 0, put = 0;
+    long left;
+    HANDLE h = CreateFileA(SWR_DWM_FILE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    if (!ReadFile(h, buf, sizeof(buf) - 1, &got, NULL)) got = 0;
+    buf[got] = 0;
+    left = strtol(buf, NULL, 10);
+    if (left > 0) {
+        int n = wsprintfA(buf, "%ld\r\n", left - 1);
+        SetFilePointer(h, 0, NULL, FILE_BEGIN);
+        WriteFile(h, buf, (DWORD)n, &put, NULL);
+        SetEndOfFile(h);
+    }
+    CloseHandle(h);
+    Log("dwm.exe open: %ld left before this one (%s)", left, left > 0 ? "allowed" : "refused");
+    return left > 0;
+}
+
+/* 0.27.0 (W8b3 apps): can this process open switchgpu (the device ACL)? NVK needs it; an app
+ * that cannot gets E_NOTIMPL at OpenAdapter and falls back to WARP instead of failing
+ * CreateDevice (apps-0283: explorer.exe crash-looped on that). */
+#include <cfgmgr32.h>
+static BOOL GpuOpenable(void)
+{
+    static const GUID g = { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81, 0x5d, 0x78, 0x1e, 0x09, 0x4b, 0x63 } };
+    GUID gg = g;
+    ULONG len = 0;
+    WCHAR *list;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    if (CM_Get_Device_Interface_List_SizeW(&len, &gg, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || len < 2) {
+        Log("switchgpu: no device interface");
+        return FALSE;
+    }
+    list = (WCHAR *)calloc(len, sizeof(WCHAR));
+    if (!list) return FALSE;
+    if (CM_Get_Device_Interface_ListW(&gg, NULL, list, len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS && list[0]) {
+        h = CreateFileW(list, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) err = GetLastError();
+    }
+    free(list);
+    if (h == INVALID_HANDLE_VALUE) {
+        Log("switchgpu: this process cannot open it (error %lu): refused, the app stays on WARP", err);
+        return FALSE;
+    }
+    CloseHandle(h);
+    return TRUE;
+}
+
+static BOOL AllowedList(void);
 static BOOL Allowed(void)
+{
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0) return AllowedList();
+    return AllowedList() && GpuOpenable();
+}
+
+static BOOL AllowedList(void)
 {
     char buf[1024];
     DWORD got = 0;
     HANDLE h;
-    if (lstrcmpiA(g_exe, "dwm.exe") == 0) return FALSE;
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0) return DwmAllowed();
     if (lstrcmpiA(g_exe, "d3dprobe.exe") == 0) return TRUE;
     if (lstrcmpiA(g_exe, "d3dh6.exe") == 0 || lstrcmpiA(g_exe, "d3dh6w.exe") == 0) return TRUE;   /* 0.13.0 (W7a) */
     h = CreateFileA("C:\\Users\\Public\\swrumd-allow.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,

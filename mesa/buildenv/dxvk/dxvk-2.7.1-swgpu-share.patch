@@ -1,0 +1,187 @@
+diff --git a/src/util/util_shared_res.cpp b/src/util/util_shared_res.cpp
+index 2a86da7..473c21a 100644
+--- a/src/util/util_shared_res.cpp
++++ b/src/util/util_shared_res.cpp
+@@ -3,14 +3,148 @@
+ 
+ #ifdef _WIN32
+ #include <winioctl.h>
++#include <cstring>
++#include <cwchar>
++#include <vector>
+ #endif
+ 
+ namespace dxvk {
+ 
+ #ifdef _WIN32
++  /* switchgpu (W8a): on the Switch, KMT handles of shared textures are
++   * switchgpu share tokens (bit 31 set), and the driver keeps the texture
++   * description with the token (SWGPU_IOCTL_H3_SHARE_META). For such a
++   * token openKmtHandle opens a switchgpu file handle, so callers still
++   * CloseHandle what they get; the token of each open handle is kept here.
++   * Other handles go to Wine's SharedGpuResource device as before. */
++  namespace swgpu {
++    constexpr DWORD    IoctlShareMeta = 0x22E06C;   /* SWGPU_IOCTL_H3_SHARE_META */
++    constexpr uint32_t UapiVersion    = 1;          /* SWGPU_UAPI_VERSION */
++    constexpr uint32_t MetaMax        = 256;        /* SWGPU_H3_META_MAX */
++    constexpr uint32_t MetaSet        = 1;
++    constexpr uint32_t MetaGet        = 2;
++    constexpr uint32_t MaxOpen        = 64;
++
++    struct ShareMeta {
++      uint32_t version, token, op, size;
++      uint8_t  data[MetaMax];
++    };
++
++    static const GUID InterfaceGuid =
++      { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81, 0x5d, 0x78, 0x1e, 0x09, 0x4b, 0x63 } };
++
++    static SRWLOCK g_lock = SRWLOCK_INIT;
++    static struct { HANDLE h; uint32_t token; } g_open[MaxOpen];
++
++    static bool interfacePath(WCHAR* path, size_t len) {
++      typedef DWORD (WINAPI *PFN_SIZE)(PULONG, LPGUID, WCHAR*, ULONG);
++      typedef DWORD (WINAPI *PFN_LIST)(LPGUID, WCHAR*, WCHAR*, ULONG, ULONG);
++      static HMODULE cfg = ::LoadLibraryA("cfgmgr32.dll");
++      if (!cfg)
++        return false;
++      auto getSize = reinterpret_cast<PFN_SIZE>(reinterpret_cast<void*>(::GetProcAddress(cfg, "CM_Get_Device_Interface_List_SizeW")));
++      auto getList = reinterpret_cast<PFN_LIST>(reinterpret_cast<void*>(::GetProcAddress(cfg, "CM_Get_Device_Interface_ListW")));
++      if (!getSize || !getList)
++        return false;
++      GUID guid = InterfaceGuid;
++      ULONG n = 0;
++      if (getSize(&n, &guid, nullptr, 0 /* CM_GET_DEVICE_INTERFACE_LIST_PRESENT */) != 0 || n < 2)
++        return false;
++      std::vector<WCHAR> list(n);
++      if (getList(&guid, nullptr, list.data(), n, 0) != 0 || !list[0] || wcslen(list.data()) >= len)
++        return false;
++      wcscpy(path, list.data());
++      return true;
++    }
++
++    /* GET: false if the token is unknown; *got = 0 if it has no description. */
++    static bool meta(HANDLE h, uint32_t token, uint32_t op, void* buf, uint32_t size, uint32_t* got) {
++      ShareMeta m = { };
++      m.version = UapiVersion;
++      m.token = token;
++      m.op = op;
++      if (op == MetaSet) {
++        if (size > MetaMax)
++          return false;
++        m.size = size;
++        std::memcpy(m.data, buf, size);
++      }
++      DWORD ret = 0;
++      if (!::DeviceIoControl(h, IoctlShareMeta, &m, sizeof(m), &m, sizeof(m), &ret, nullptr))
++        return false;
++      if (op == MetaGet) {
++        std::memcpy(buf, m.data, m.size < size ? m.size : size);
++        if (got)
++          *got = m.size;
++      }
++      return true;
++    }
++
++    static HANDLE open(uint32_t token) {
++      WCHAR path[512];
++      if (!interfacePath(path, 512))
++        return INVALID_HANDLE_VALUE;
++      HANDLE h = ::CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                               nullptr, OPEN_EXISTING, 0, nullptr);
++      if (h == INVALID_HANDLE_VALUE)
++        return h;
++
++      uint8_t probe[4];
++      uint32_t got = 0;
++      if (!meta(h, token, MetaGet, probe, sizeof(probe), &got)) {
++        ::CloseHandle(h);
++        return INVALID_HANDLE_VALUE;
++      }
++
++      /* Handles are closed by the callers without telling us. A handle value
++       * that comes back from a new open replaces its old slot; otherwise the
++       * slots are reused in turn. W8b1: the old handles must never be
++       * touched: 0.20-0.21 asked GetHandleInformation about them, and in
++       * dwm.exe (strict handle checks) using a closed handle raises
++       * STATUS_INVALID_HANDLE, so DWM crashed on its 2nd shared texture. */
++      static uint32_t s_next;
++      ::AcquireSRWLockExclusive(&g_lock);
++      uint32_t slot = MaxOpen;
++      for (uint32_t i = 0; i < MaxOpen && slot == MaxOpen; i++) {
++        if (g_open[i].h == h)
++          slot = i;
++      }
++      for (uint32_t i = 0; i < MaxOpen && slot == MaxOpen; i++) {
++        if (!g_open[i].h)
++          slot = i;
++      }
++      if (slot == MaxOpen)
++        slot = (s_next++) % MaxOpen;
++      g_open[slot].h = h;
++      g_open[slot].token = token;
++      ::ReleaseSRWLockExclusive(&g_lock);
++      return h;
++    }
++
++    static bool tokenOf(HANDLE h, uint32_t* token) {
++      bool found = false;
++      ::AcquireSRWLockShared(&g_lock);
++      for (uint32_t i = 0; i < MaxOpen && !found; i++) {
++        if (g_open[i].h == h) {
++          *token = g_open[i].token;
++          found = true;
++        }
++      }
++      ::ReleaseSRWLockShared(&g_lock);
++      return found;
++    }
++  }
++
+   #define IOCTL_SHARED_GPU_RESOURCE_OPEN             CTL_CODE(FILE_DEVICE_VIDEO, 1, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+ 
+   HANDLE openKmtHandle(HANDLE kmt_handle) {
++    uint32_t token = uint32_t(reinterpret_cast<uintptr_t>(kmt_handle));
++    if (token & 0x80000000u) {
++      HANDLE h = swgpu::open(token);
++      if (h != INVALID_HANDLE_VALUE)
++        return h;
++    }
++
+     HANDLE handle = ::CreateFileA("\\\\.\\SharedGpuResource", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+     if (handle == INVALID_HANDLE_VALUE)
+       return handle;
+@@ -27,12 +161,16 @@ namespace dxvk {
+       ::CloseHandle(handle);
+       return INVALID_HANDLE_VALUE;
+     }
+-    return handle; 
++    return handle;
+   }
+ 
+   #define IOCTL_SHARED_GPU_RESOURCE_SET_METADATA           CTL_CODE(FILE_DEVICE_VIDEO, 4, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+ 
+   bool setSharedMetadata(HANDLE handle, void *buf, uint32_t bufSize) {
++    uint32_t token;
++    if (swgpu::tokenOf(handle, &token))
++      return swgpu::meta(handle, token, swgpu::MetaSet, buf, bufSize, nullptr);
++
+     DWORD retSize;
+     return ::DeviceIoControl(handle, IOCTL_SHARED_GPU_RESOURCE_SET_METADATA, buf, bufSize, NULL, 0, &retSize, NULL);
+   }
+@@ -40,6 +178,15 @@ namespace dxvk {
+   #define IOCTL_SHARED_GPU_RESOURCE_GET_METADATA           CTL_CODE(FILE_DEVICE_VIDEO, 5, METHOD_BUFFERED, FILE_READ_ACCESS)
+ 
+   bool getSharedMetadata(HANDLE handle, void *buf, uint32_t bufSize, uint32_t *metadataSize) {
++    uint32_t token;
++    if (swgpu::tokenOf(handle, &token)) {
++      uint32_t got = 0;
++      bool ok = swgpu::meta(handle, token, swgpu::MetaGet, buf, bufSize, &got);
++      if (metadataSize)
++        *metadataSize = got;
++      return ok && got != 0;
++    }
++
+     DWORD retSize;
+     bool ret = ::DeviceIoControl(handle, IOCTL_SHARED_GPU_RESOURCE_GET_METADATA, NULL, 0, buf, bufSize, &retSize, NULL);
+     if (metadataSize)

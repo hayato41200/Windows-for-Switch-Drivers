@@ -17,6 +17,7 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
     - 3D の初期化で MME shadow RAM を TRACK_WITH_FILTER にし、CB0 はマクロを通さず直接選ぶ（`nvk_cmd_draw.c`）。どちらも原因の切り分け中に入れたもので、効果は確かめていないが、試験に通った形のまま残している。
     - コピーエンジンでの待ち合わせ（長さ 0 のコピー）の前に、読み書きのアドレスをゼロページに向ける（`nvk_cmd_buffer.c`）。同上。
   - 調査用: `SWGPU_TRACE=<file>` で nvkmd/swgpu の投入・待ち・同期・メモリー確保・VM_BIND を記録し、例外が起きたらモジュールとオフセットを残す。このとき `vk_error*()` のメッセージも stderr に出す。
+  - 調査用（W8b3、キット 0.26.4）: `C:\Users\Public\swidd\swgpu-diag.txt` があるとき、直前の命令列 64 個・VM_BIND 256 回・投入とフェンスの対応を覚えておく。ドライバーがコンテキストを失ったと伝えたら、`C:\Users\Public\swidd\fault-<exe>-<pid>-<n>.txt` に書き出す（命令列は `vk_push_print` で読める形にする）。
   - `nvkmd_swgpu.c`: 長さ 0 の投入は飛ばす。ドライバーが「使用中」や「掃除の時間切れ」を返したら、VM_BIND と EXEC をやり直す。
 - `buildenv/` … ビルド環境の設定。
   - `env.ps1` … dot-source して使う（PATH、Rust、`PYTHONUTF8=1` など）。

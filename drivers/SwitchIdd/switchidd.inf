@@ -1,0 +1,70 @@
+;
+; switchidd.inf - W8b1 test: indirect display (UMDF2 + IddCx) rendered on switchrender.
+; Root-enumerated (Root\SwitchWoaIdd); the Switch-Render kit creates the device.
+;
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+ClassVer    = 2.0
+Provider    = %Mfg%
+CatalogFile = switchidd.cat
+DriverVer   = 12/10/2026,0.1.16.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Mfg% = Std, NTarm64
+
+[Std.NTarm64]
+%DeviceName% = SwIdd_Install, Root\SwitchWoaIdd
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+switchidd.dll = 1
+
+[DestinationDirs]
+SwIdd_Copy = 13
+
+[SwIdd_Copy]
+switchidd.dll
+
+[SwIdd_Install.NT]
+CopyFiles = SwIdd_Copy
+
+[SwIdd_Install.NT.hw]
+AddReg = SwIdd_HwAddReg
+
+[SwIdd_HwAddReg]
+HKR,,UpperFilters,%REG_MULTI_SZ%,"IndirectKmd"
+HKR,"WUDF","DeviceGroupId",0,"SwitchIddGroup"
+
+[SwIdd_Install.NT.Services]
+AddService = WUDFRd, 0x000001fa, WUDFRD_ServiceInstall
+
+[SwIdd_Install.NT.Wdf]
+UmdfService              = switchidd, SwIdd_UmdfInstall
+UmdfServiceOrder         = switchidd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfHostProcessSharing   = ProcessSharingDisabled
+UmdfExtensions           = IddCx0102
+
+[SwIdd_UmdfInstall]
+UmdfLibraryVersion = 2.25.0
+ServiceBinary      = %13%\switchidd.dll
+UmdfExtensions     = IddCx0102
+
+[WUDFRD_ServiceInstall]
+DisplayName   = %WudfRdDisplayName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[Strings]
+Mfg               = "SwitchWOA"
+DiskName          = "SwitchIdd test kit"
+DeviceName        = "Switch GPU test display (IddCx)"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+REG_MULTI_SZ      = 0x00010000

@@ -396,7 +396,7 @@ static VOID APIENTRY BrSetRenderTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
     static LONG uavLogs;
     (void)clear;
     if (n > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) n = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
-    for (i = 0; i < n; i++) v[i] = rtv[i].pDrvPrivate ? RTV(rtv[i])->Rtv : NULL;
+    for (i = 0; i < n; i++) v[i] = rtv[i].pDrvPrivate ? RtvGet(RTV(rtv[i])) : NULL;
     if (nUav > D3D11_1_UAV_SLOT_COUNT) nUav = D3D11_1_UAV_SLOT_COUNT;
     for (i = 0; i < nUav; i++) u[i] = uav[i].pDrvPrivate ? (ID3D11UnorderedAccessView *)((SWR_OBJ *)uav[i].pDrvPrivate)->Obj : NULL;
     /* W6g: pixel shader UAVs. No UAV in the call and an empty changed range =
@@ -531,7 +531,8 @@ static VOID APIENTRY BrCreateShaderResourceView(D3D10DDI_HDEVICE hDevice, const 
         vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
     if (r && r->Res && vd.ViewDimension != D3D11_SRV_DIMENSION_UNKNOWN)
         hr = ID3D11Device_CreateShaderResourceView(d->Dev, r->Res, &vd, (ID3D11ShaderResourceView **)&o->Obj);
-    Log("bridge: CreateShaderResourceView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
+    static volatile LONG q;
+    if (LogQuota(&q, 300)) Log("bridge: CreateShaderResourceView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
         (unsigned long)hr);
     if (FAILED(hr)) { o->Obj = NULL; DevError(d, hr, "CreateShaderResourceView"); }
 }

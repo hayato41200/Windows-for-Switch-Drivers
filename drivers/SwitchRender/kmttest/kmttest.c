@@ -299,6 +299,7 @@ typedef struct { ULONG Magic, Op, Value, Reserved; } SWR_CMD;
 typedef struct {
     ULONG Magic, Version, Submitted, Completed, Value, Renders, Submits, Resets, Restarts;
     ULONG Hung, HangSubmits, GpuState, GpuStatus, GpuExecs, GpuErrors, GpuMirror;
+    ULONG SelfResets, LastHangMs;          /* switchrender 0.7.0 (T2) */
 } SWR_ESC_STATUS_DATA;
 
 #define KMT_PENDING             ((NTSTATUS)0x00000103)
@@ -440,6 +441,8 @@ static void print_status(const char *when, const SWR_ESC_STATUS_DATA *d)
            d->Resets, d->Restarts, d->Hung, d->HangSubmits);
     printf("INFO %s: gpu_state=%lu gpu_status=0x%08lX gpu_execs=%lu gpu_errors=%lu gpu_mirror=%lu\n",
            when, d->GpuState, d->GpuStatus, d->GpuExecs, d->GpuErrors, d->GpuMirror);
+    if (d->Version >= 0x700u)
+        printf("INFO %s: self_resets=%lu last_hang_ms=%lu\n", when, d->SelfResets, d->LastHangMs);
 }
 
 /* One D3DKMTRender with a single SWR_CMD; *cmd follows pNewCommandBuffer. */
@@ -526,33 +529,68 @@ static void render_test(D3DKMT_HANDLE adapter, D3DKMT_HANDLE context, void **cmd
     }
 }
 
-/* W5a TDR: a HANG submission never completes; dxgkrnl must reset the adapter. */
-static NTSTATUS tdr_test(D3DKMT_HANDLE adapter, D3DKMT_HANDLE context, void **cmd, UINT *cmd_size)
+/* W5a TDR: a HANG submission never completes.
+ * 0.7.0 (T2): the driver cleans it up itself before Windows' TDR fires, so the
+ * context stays usable. Returns TRUE when Windows reset the adapter instead. */
+static BOOL tdr_test(D3DKMT_HANDLE adapter, D3DKMT_HANDLE context, void **cmd, UINT *cmd_size)
 {
     SWR_ESC_STATUS_DATA d0, d;
+    BOOL windows_reset = FALSE, self_reset = FALSE;
     NTSTATUS status = swr_status(adapter, &d0);
-    if (status != 0)
-        return status;
+    if (status != 0) {
+        step("tdr_status", status);
+        return FALSE;
+    }
     print_status("before hang", &d0);
+    printf("INFO self resets before: %lu\n", d0.SelfResets);
     status = render_one(context, cmd, cmd_size, SWR_OP_HANG, 0);
     if (!step("render_hang", status))
-        return status;
+        return FALSE;
     status = KMT_TIMEOUT;
     for (ULONG t = 0; t < 20000; t += 100) {
-        if (swr_status(adapter, &d) == 0 && d.Resets > d0.Resets && d.Restarts > d0.Restarts && !d.Hung) {
-            status = 0;
-            printf("INFO TDR reset seen after about %lu ms\n", t);
-            break;
+        if (swr_status(adapter, &d) == 0) {
+            if (d.Version >= 0x700u && d.SelfResets > d0.SelfResets && !d.Hung &&
+                d.Completed == d.Submitted) {
+                self_reset = TRUE;
+                status = 0;
+                printf("INFO self reset seen after about %lu ms (driver waited %lu ms)\n", t, d.LastHangMs);
+                break;
+            }
+            if (d.Resets > d0.Resets && d.Restarts > d0.Restarts && !d.Hung) {
+                windows_reset = TRUE;
+                status = 0;
+                printf("INFO TDR reset seen after about %lu ms\n", t);
+                break;
+            }
         }
         Sleep(100);
     }
     if (swr_status(adapter, &d) == 0)
         print_status("after hang", &d);
-    step("tdr_reset", status);
-    /* The context that hung is expected to be lost now. */
-    NTSTATUS after = render_one(context, cmd, cmd_size, SWR_OP_STORE, 1);
-    printf("INFO render on the hung context after TDR: 0x%08lX\n", (ULONG)after);
-    return status;
+    if (d0.Version >= 0x700u) {
+        step("self_reset", self_reset ? 0 : (windows_reset ? KMT_UNSUCCESSFUL : status));
+        if (windows_reset)
+            puts("INFO Windows reset the adapter before the driver did");
+    } else {
+        step("tdr_reset", status);
+    }
+    if (windows_reset || !self_reset) {
+        /* The context that hung is expected to be lost now. */
+        NTSTATUS after = render_one(context, cmd, cmd_size, SWR_OP_STORE, 1);
+        printf("INFO render on the hung context after TDR: 0x%08lX\n", (ULONG)after);
+        return TRUE;
+    }
+    /* T2: the same context keeps working and the GPU runs the next job. */
+    ULONG value = 0x7A000000u | (GetTickCount() & 0xFFF0u);
+    if (!step("render_after_hang", render_one(context, cmd, cmd_size, SWR_OP_STORE, value)))
+        return FALSE;
+    status = wait_value(adapter, value, 15000, &d);  /* the GPU link is reopened */
+    print_status("after next job", &d);
+    step("after_hang_fence_complete", status);
+    if (status == 0 && d.Version >= 0x600u)
+        step("after_hang_on_gpu", d.GpuMirror == d.Completed ? 0 :
+             (d.GpuStatus ? (NTSTATUS)d.GpuStatus : KMT_INVALID_DATA));
+    return FALSE;
 }
 
 static BOOL select_adapter(const LUID *forced, D3DKMT_ADAPTERINFO *selected)
@@ -901,9 +939,10 @@ int main(int argc, char **argv)
     } else if (context) {
         render_test(adapter, context, &cmd, &cmd_size);
         if (tdr) {
-            tdr_test(adapter, context, &cmd, &cmd_size);
-            context_lost = TRUE;
-            after_tdr = TRUE;
+            if (tdr_test(adapter, context, &cmd, &cmd_size)) {
+                context_lost = TRUE;
+                after_tdr = TRUE;
+            }
         }
     } else {
         skip("render", "no context");

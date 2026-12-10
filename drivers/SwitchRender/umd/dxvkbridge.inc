@@ -1,3 +1,4 @@
+static void ProfNote(void);   /* presentbridge.inc (0.26.0 sampler) */
 /* dxvkbridge.inc - W6d (swrumd 0.9.0): the D3D11 DDI calls go to DXVK.
  *
  * DXVK (d3d11 + dxgi, renamed swr_d3d11.dll / swr_dxgi.dll so they never clash
@@ -53,11 +54,23 @@ static HRESULT DxInit(void)
     snprintf(icd, sizeof(icd), "%s\\nouveau_icd.json", g_dxDir);
     SetEnvironmentVariableA("VK_DRIVER_FILES", icd);
     SetEnvironmentVariableA("LOADER_USE_UNSAFE_FILE_SEARCH", "1");   /* the loader ignores VK_DRIVER_FILES when elevated otherwise */
-    SetEnvironmentVariableA("DXVK_LOG_PATH", "C:\\Users\\Public");
-    SetEnvironmentVariableA("DXVK_LOG_LEVEL", "info");
+    /* 0.20.1 (W8b1): dwm.exe and the IDD host log into C:\Users\Public\swidd (the kit
+     * makes it writable for them), one NVK trace per process. */
+    {
+        BOOL idd = lstrcmpiA(g_exe, "dwm.exe") == 0 || lstrcmpiA(g_exe, "WUDFHost.exe") == 0;
+        char tr[MAX_PATH];
+        const char *dir = idd ? "C:\\Users\\Public\\swidd" : "C:\\Users\\Public";
+        SetEnvironmentVariableA("DXVK_LOG_PATH", dir);
+        SetEnvironmentVariableA("DXVK_LOG_LEVEL", "info");
+        if (idd) {
+            snprintf(tr, sizeof(tr), "%s\\swgpu-trace-%s-%lu.txt", dir, g_exe, GetCurrentProcessId());
+            _putenv_s("SWGPU_TRACE", tr);
+        }
+    }
     /* NVK reads these with the CRT getenv(), which does not see SetEnvironmentVariable
      * (0.9.2 got no trace): _putenv_s updates the shared UCRT table and the process. */
-    _putenv_s("SWGPU_TRACE", "C:\\Users\\Public\\swgpu-trace-umd.txt");   /* NVK bring-up trace + vk_error messages */
+    if (!getenv("SWGPU_TRACE"))
+        _putenv_s("SWGPU_TRACE", "C:\\Users\\Public\\swgpu-trace-umd.txt");   /* NVK bring-up trace + vk_error messages */
     /* W7e: NVK caches HOST_CACHED (non-coherent) mappings only with this; DXVK
      * never uses that type, only vkreadback.inc does. */
     _putenv_s("SWGPU_CACHED", "all");
@@ -102,6 +115,12 @@ typedef struct SWR_DEV {
     /* W7c: kernel allocations for shared / displayable resources */
     HANDLE RtDevice;
     const D3DDDI_DEVICECALLBACKS *Kt;
+    /* 0.21.0 (W8b1): kernel present (DWM's IDD swap chain) */
+    DXGI_DDI_BASE_CALLBACKS *DxgiCb;
+    HANDLE KmCtx;                     /* switchrender context made with CreateContextCb, 0 = none yet */
+    BOOL KmCtxFailed;
+    ID3D11Query *PresQuery;           /* DXVK event query: GPU done before the kernel present */
+    struct SWR_KMA *Kma;              /* 0.23.0: present thread (presentbridge.inc) */
 } SWR_DEV;
 _Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
 
@@ -115,7 +134,14 @@ typedef struct SWR_RES {
 
 typedef struct SWR_RTV {
     ID3D11RenderTargetView *Rtv;
+    /* 0.21.1: RotateResourceIdentities swaps the DXVK textures under the DDI
+     * resources; the view is made again when its resource's texture changed. */
+    struct SWR_RES *Res;
+    ID3D11Resource *Made;             /* the texture Rtv was made from (not referenced) */
+    D3D11_RENDER_TARGET_VIEW_DESC Desc;
 } SWR_RTV;
+
+static ID3D11RenderTargetView *RtvGet(SWR_RTV *v);
 
 _Static_assert(sizeof(SWR_RES) <= 64 && sizeof(SWR_RTV) <= 64, "fits the Calc*Size answer");
 
@@ -147,6 +173,18 @@ static UINT MiscToD3D11(UINT m)
     return m & (0x1 | 0x10 | 0x20 | 0x40 | 0x80);
 }
 
+/* W8a: SWRUMD_SHARE=0 makes kernel-allocated textures unshared again (W7g). */
+static BOOL ShareEnabled(void)
+{
+    static LONG v = -1;
+    if (v < 0) {
+        char e[8];
+        DWORD n = GetEnvironmentVariableA("SWRUMD_SHARE", e, sizeof(e));
+        InterlockedExchange(&v, (n > 0 && n < sizeof(e) && e[0] == '0') ? 0 : 1);
+    }
+    return v != 0;
+}
+
 /* ---- W7c: kernel allocations --------------------------------------------------
  * Swap chain back buffers of a flip-model swap chain are created SHARED (+
  * DISPLAYABLE_SURFACE): the runtime then needs a kernel resource to share. The
@@ -172,6 +210,84 @@ static UINT DxgiToDdiFormat(UINT f)
     }
 }
 
+/* 0.21.3 (W8b1): hang watchdog. dwm.exe stops inside DXVK's shared texture
+ * creation (often the 2nd one). If a watched call is still running after 5 s,
+ * a minidump with every thread's stack is written once per process to
+ * C:\Users\Public\swidd\hang-<exe>-<pid>.dmp (the kit collects it). */
+typedef BOOL (WINAPI *PFN_MDWD)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+                                PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+static volatile LONG g_hangDumped;
+typedef struct HANG_WATCH { HANDLE Ev; char What[96]; } HANG_WATCH;
+
+static DWORD WINAPI HangWatchThread(LPVOID p)
+{
+    HANG_WATCH *w = (HANG_WATCH *)p;
+    if (WaitForSingleObject(w->Ev, 5000) == WAIT_TIMEOUT) {
+        Log("hang watchdog: %s still running after 5 s", w->What);
+        if (!InterlockedExchange(&g_hangDumped, 1)) {
+            char path[MAX_PATH];
+            HMODULE dh = LoadLibraryA("dbghelp.dll");
+            PFN_MDWD mdwd = dh ? (PFN_MDWD)(void *)GetProcAddress(dh, "MiniDumpWriteDump") : NULL;
+            HANDLE f;
+            BOOL ok = FALSE;
+            snprintf(path, sizeof(path), "C:\\Users\\Public\\swidd\\hang-%s-%lu.dmp", g_exe, GetCurrentProcessId());
+            f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (f != INVALID_HANDLE_VALUE && mdwd) {
+                ok = mdwd(GetCurrentProcess(), GetCurrentProcessId(), f,
+                          (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+                                          MiniDumpWithIndirectlyReferencedMemory), NULL, NULL, NULL);
+            }
+            Log("hang watchdog: minidump %s -> %s (error %lu)", path, ok ? "written" : "FAILED", ok ? 0 : GetLastError());
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        }
+        WaitForSingleObject(w->Ev, INFINITE);
+        Log("hang watchdog: %s finished after all", w->What);
+    }
+    CloseHandle(w->Ev);
+    free(w);
+    return 0;
+}
+
+/* Returns the event to signal when the call is done (NULL if no watch). */
+static HANDLE HangWatchStart(const char *what)
+{
+    HANG_WATCH *w = (HANG_WATCH *)calloc(1, sizeof(*w));
+    HANDLE ev, th;
+    if (!w) return NULL;
+    ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ev || !DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &w->Ev, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        if (ev) CloseHandle(ev);
+        free(w);
+        return NULL;
+    }
+    lstrcpynA(w->What, what, sizeof(w->What));
+    th = CreateThread(NULL, 0, HangWatchThread, w, 0, NULL);
+    if (!th) { CloseHandle(w->Ev); free(w); CloseHandle(ev); return NULL; }
+    CloseHandle(th);
+    return ev;
+}
+
+static void HangWatchEnd(HANDLE ev)
+{
+    if (!ev) return;
+    SetEvent(ev);
+    CloseHandle(ev);
+}
+
+static UINT ShareRegister(ID3D11Resource *res, UINT token);   /* W7g: stubbridge.inc */
+static void ShareForget(ID3D11Resource *res);
+
+/* W8a: the KMT handle (switchgpu share token) of a DXVK shared texture, or 0. */
+static UINT SharedToken(ID3D11Resource *res)
+{
+    IDXGIResource *dr = NULL;
+    HANDLE h = NULL;
+    if (!res || FAILED(ID3D11Resource_QueryInterface(res, &IID_IDXGIResource, (void **)&dr))) return 0;
+    if (FAILED(IDXGIResource_GetSharedHandle(dr, &h))) h = NULL;
+    IDXGIResource_Release(dr);
+    return ((UINT)(UINT_PTR)h & 0x80000000u) ? (UINT)(UINT_PTR)h : 0;
+}
+
 static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOURCE *a, HANDLE hRt)
 {
     D3DDDICB_ALLOCATE cb;
@@ -187,6 +303,7 @@ static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOU
     pd.Pitch = w * 4;
     pd.Format = DxgiToDdiFormat((UINT)a->Format);
     pd.Size = (UINT64)pd.Pitch * pd.Height;
+    pd.Reserved = ShareRegister(r->Res, SharedToken(r->Res));   /* W7g/W8a: how OpenResource finds it */
     memset(&ai, 0, sizeof(ai));
     ai.pPrivateDriverData = &pd;
     ai.PrivateDriverDataSize = sizeof(pd);
@@ -251,7 +368,29 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
             td.MiscFlags |= D3D11_RESOURCE_MISC_TEXTURECUBE;
             if (td.ArraySize % 6) td.ArraySize *= 6;    /* faces, whichever way the runtime counts */
         }
-        hr = ID3D11Device_CreateTexture2D(d->Dev, &td, pInit, (ID3D11Texture2D **)&r->Res);
+        if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && ((a->MiscFlags & SWR_MISC_KERNEL) || a->pPrimaryDesc) &&
+            ShareEnabled()) {
+            /* W8a: a DXVK shared texture, so that other devices / processes
+             * open the same memory (KMT token in the kernel allocation). */
+            D3D11_TEXTURE2D_DESC sd = td;
+            sd.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+            /* 0.20.1: DXVK flushes and waits for the GPU here; dwm.exe stopped in this call. */
+            Log("bridge: shared tex2d %ux%u fmt %u: DXVK create (flush + GPU wait) ...", sd.Width, sd.Height, (UINT)sd.Format);
+            {
+                HANDLE wd = HangWatchStart("shared tex2d create");
+                hr = ID3D11Device_CreateTexture2D(d->Dev, &sd, pInit, (ID3D11Texture2D **)&r->Res);
+                HangWatchEnd(wd);
+            }
+            if (FAILED(hr)) {
+                Log("bridge: shared tex2d %ux%u fmt %u -> 0x%08lX, making it unshared", sd.Width, sd.Height,
+                    (UINT)sd.Format, (unsigned long)hr);
+                r->Res = NULL;
+            } else {
+                td = sd;
+            }
+        }
+        if (!r->Res)
+            hr = ID3D11Device_CreateTexture2D(d->Dev, &td, pInit, (ID3D11Texture2D **)&r->Res);
         Log("bridge: CreateResource tex2d%s %ux%u x%u mips %u fmt %u usage %u bind 0x%X cpu 0x%X misc 0x%X ms %u -> 0x%08lX",
             a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE ? " cube" : "", td.Width, td.Height, td.ArraySize,
             td.MipLevels, (UINT)td.Format, (UINT)td.Usage, td.BindFlags, td.CPUAccessFlags, td.MiscFlags,
@@ -310,6 +449,7 @@ static VOID APIENTRY BrDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOU
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RES *r = RES(hResource);
+    if (r->KmAlloc) ShareForget(r->Res);
     if (r->Res) ID3D11Resource_Release(r->Res);
     r->Res = NULL;
     if (r->KmAlloc && d->Kt && d->Kt->pfnDeallocateCb) {
@@ -351,8 +491,10 @@ static VOID APIENTRY BrCreateRenderTargetView(D3D10DDI_HDEVICE hDevice, const D3
             vd.Texture2D.MipSlice = a->Tex2D.MipSlice;
         }
         hr = ID3D11Device_CreateRenderTargetView(d->Dev, r->Res, &vd, &v->Rtv);
+        if (SUCCEEDED(hr)) { v->Res = r; v->Made = r->Res; v->Desc = vd; }
     }
-    Log("bridge: CreateRenderTargetView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
+    static volatile LONG q;
+    if (LogQuota(&q, 300)) Log("bridge: CreateRenderTargetView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
         (unsigned long)hr);
     if (FAILED(hr)) DevError(d, hr, "CreateRenderTargetView");
 }
@@ -363,12 +505,33 @@ static VOID APIENTRY BrDestroyRenderTargetView(D3D10DDI_HDEVICE hDevice, D3D10DD
     (void)hDevice;
     if (v->Rtv) ID3D11RenderTargetView_Release(v->Rtv);
     v->Rtv = NULL;
+    v->Res = NULL;
+    v->Made = NULL;
+}
+
+static ID3D11RenderTargetView *RtvGet(SWR_RTV *v)
+{
+    ID3D11Device *dev = NULL;
+    ID3D11RenderTargetView *nv = NULL;
+    static LONG remakes;
+    if (!v) return NULL;
+    if (!v->Res || !v->Res->Res || v->Res->Res == v->Made) return v->Rtv;
+    ID3D11Resource_GetDevice(v->Res->Res, &dev);
+    if (dev && SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev, v->Res->Res, &v->Desc, &nv))) {
+        if (v->Rtv) ID3D11RenderTargetView_Release(v->Rtv);
+        v->Rtv = nv;
+        v->Made = v->Res->Res;
+        if (InterlockedIncrement(&remakes) <= 5) Log("bridge: render target view made again after a rotation");
+    }
+    if (dev) ID3D11Device_Release(dev);
+    return v->Rtv;
 }
 
 static VOID APIENTRY BrClearRenderTargetView(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hView, FLOAT c[4])
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RTV *v = RTV(hView);
+    RtvGet(v);
     if (v->Rtv) ID3D11DeviceContext_ClearRenderTargetView(d->Ctx, v->Rtv, c);
     Log("bridge: ClearRenderTargetView %.3f %.3f %.3f %.3f%s", c[0], c[1], c[2], c[3], v->Rtv ? "" : " (no view)");
 }
@@ -389,11 +552,13 @@ static VOID APIENTRY BrMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResourc
     D3D11_MAPPED_SUBRESOURCE m;
     HRESULT hr = E_INVALIDARG;
     memset(&m, 0, sizeof(m));
+    ProfNote();
     if (r->Res) hr = ID3D11DeviceContext_Map(d->Ctx, r->Res, sub, (D3D11_MAP)type, flags, &m);
     out->pData = m.pData;
     out->RowPitch = m.RowPitch;
     out->DepthPitch = m.DepthPitch;
-    Log("bridge: Map sub %u type %u flags 0x%X -> 0x%08lX pitch %u", sub, (UINT)type, flags, (unsigned long)hr, m.RowPitch);
+    static volatile LONG q;
+    if (LogQuota(&q, 300)) Log("bridge: Map sub %u type %u flags 0x%X -> 0x%08lX pitch %u", sub, (UINT)type, flags, (unsigned long)hr, m.RowPitch);
     if (FAILED(hr)) DevError(d, hr == DXGI_ERROR_WAS_STILL_DRAWING ? DXGI_DDI_ERR_WASSTILLDRAWING : hr, "Map");
 }
 
@@ -408,13 +573,15 @@ static BOOL APIENTRY BrFlush(D3D10DDI_HDEVICE hDevice, UINT flags)
 {
     SWR_DEV *d = DEV(hDevice);
     (void)flags;
+    ProfNote();
     ID3D11DeviceContext_Flush(d->Ctx);
-    Log("bridge: Flush");
+    { static volatile LONG q; if (LogQuota(&q, 300)) Log("bridge: Flush"); }
     return TRUE;
 }
 
 #include "vkreadback.inc"   /* W7e: present readback through cached memory */
 
+static void KmaDestroy(SWR_DEV *d);   /* presentbridge.inc */
 static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     SWR_DEV *d = DEV(hDevice);
@@ -422,6 +589,15 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     Log("bridge: DestroyDevice");
     VkrbDestroy(d->Vk);
     d->Vk = NULL;
+    KmaDestroy(d);
+    if (d->PresQuery) ID3D11Query_Release(d->PresQuery);
+    d->PresQuery = NULL;
+    if (d->KmCtx && d->Kt && d->Kt->pfnDestroyContextCb) {
+        D3DDDICB_DESTROYCONTEXT dc;
+        dc.hContext = d->KmCtx;
+        d->Kt->pfnDestroyContextCb(d->RtDevice, &dc);
+    }
+    d->KmCtx = NULL;
     for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
     free(d->PresBits);
     d->PresBits = NULL;
@@ -434,6 +610,7 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
 #include "drawbridge.inc"   /* W6e: shaders, input layout, states, draws */
 #include "computebridge.inc"   /* W6g: compute, UAVs, tessellation, indirect */
 #include "presentbridge.inc"   /* W7a: DXGI present / blt (logging) */
+#include "stubbridge.inc"   /* W7g: OpenResource, ClearView, Discard, SO targets, offer/reclaim */
 
 /* Called by CreateDevice after the stub tables are filled. */
 static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
@@ -454,6 +631,9 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     d->Cb = a->pUMCallbacks;
     d->RtDevice = a->hRTDevice.handle;
     d->Kt = a->pKTCallbacks;
+    d->DxgiCb = a->DXGIBaseDDI.pDXGIBaseCallbacks;
+    /* 0.21.2: the IDD host's device needs a kernel context (see KmContextEnsure) */
+    if (lstrcmpiA(g_exe, "WUDFHost.exe") == 0 || lstrcmpiA(g_exe, "dwm.exe") == 0) KmContextEnsure(d, "CreateDevice");
     f->pfnCreateResource = BrCreateResource;
     f->pfnDestroyResource = BrDestroyResource;
     f->pfnCreateRenderTargetView = BrCreateRenderTargetView;
@@ -465,6 +645,7 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     DrawBridgeInstall(f);
     ComputeBridgeInstall(f);
     PresentBridgeInstall(a->DXGIBaseDDI.pDXGIDDIBaseFunctions4);
+    StubBridgeInstall(f, a->DXGIBaseDDI.pDXGIDDIBaseFunctions4);
     /* every Map slot (staging, dynamic, ...) and every Unmap slot */
     for (i = 0; i < SWR_NDEV; i++) {
         const char *n = g_devNames[i];

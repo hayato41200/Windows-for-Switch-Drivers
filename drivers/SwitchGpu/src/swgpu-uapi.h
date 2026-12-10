@@ -34,6 +34,18 @@
 #define SWGPU_IOCTL_H3_EXEC          SWGPU_IOCTL(0x816)   /* 0x22E058 */
 #define SWGPU_IOCTL_H3_WAIT          SWGPU_IOCTL(0x817)   /* 0x22E05C */
 #define SWGPU_IOCTL_H3_MEM_SYNC      SWGPU_IOCTL(0x818)   /* 0x22E060, driver 0.21.0 */
+/* W8a (driver 0.23.0): memory shared between handles / processes. EXPORT
+ * gives a memory object a global 32-bit token (like a D3DKMT "KMT" handle);
+ * IMPORT maps the same pages into the caller as a new memory object of its
+ * handle. The pages live until every object made from them is freed. A
+ * token can carry up to SWGPU_H3_META_MAX bytes of description (DXVK keeps
+ * the D3D11 texture description there). */
+#define SWGPU_IOCTL_H3_MEM_EXPORT    SWGPU_IOCTL(0x819)   /* 0x22E064 */
+#define SWGPU_IOCTL_H3_MEM_IMPORT    SWGPU_IOCTL(0x81A)   /* 0x22E068 */
+#define SWGPU_IOCTL_H3_SHARE_META    SWGPU_IOCTL(0x81B)   /* 0x22E06C */
+#define SWGPU_H3_META_MAX    256u
+#define SWGPU_H3_META_SET    1u
+#define SWGPU_H3_META_GET    2u
 
 #define SWGPU_H3_STATUS_LOST     0xC00002B6u  /* STATUS_DEVICE_REMOVED: GPU restarted, context gone */
 #define SWGPU_H3_STATUS_FAULTED  0xC0000185u  /* STATUS_IO_DEVICE_ERROR: this context faulted or hung */
@@ -121,6 +133,30 @@ struct swgpu_h3_mem_sync {         /* in */
    uint32_t op;                    /* SWGPU_H3_SYNC_* */
    uint32_t pad;
 };
+struct swgpu_h3_mem_export {       /* in/out */
+   uint32_t version;
+   uint32_t handle;                /* in: memory object of this handle */
+   uint32_t token;                 /* out: same token every time for the same pages */
+   uint32_t pad;
+};
+
+struct swgpu_h3_mem_import {       /* in/out */
+   uint32_t version;
+   uint32_t token;                 /* in */
+   uint32_t handle;                /* out: new memory object of this handle */
+   uint32_t flags;                 /* out: SWGPU_H3_MEM_* of the pages */
+   uint64_t size;                  /* out: bytes */
+   uint64_t cpu_ptr;               /* out: mapping in the caller */
+};
+
+struct swgpu_h3_share_meta {       /* in/out */
+   uint32_t version;
+   uint32_t token;
+   uint32_t op;                    /* SWGPU_H3_META_SET / _GET */
+   uint32_t size;                  /* SET: in, GET: out (0 = none set) */
+   uint8_t data[SWGPU_H3_META_MAX];
+};
+
 struct swgpu_h3_exec_entry {
    uint64_t va;
    uint32_t size_dw;               /* dwords */

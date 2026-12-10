@@ -59,9 +59,10 @@ static const GUID SWR_GPU_INTERFACE = { 0x2cc9cb4d, 0x6412, 0x4f31, { 0xa7, 0x81
 #define SWR_GPU_PUSH_OFF   0x1000u
 #define SWR_GPU_IDLE_MS    5000u
 #define SWR_GPU_WAIT_MS    2000u
+#define SWR_SELF_RESET_MS  1500u          /* T2: below the TDR delay (2 s by default) */
 #define SWR_QUEUE          256u
 
-#define SWR_VERSION        0x00000602u      /* 0.6.2 */
+#define SWR_VERSION        0x00000740u      /* 0.7.4 (W8b3: Seq trace no longer flushed on every DDI call) */
 #define SWR_TAG            'RwsS'
 #define SWR_SEQ_FILE       L"\\DosDevices\\C:\\switchrender-seq.bin"
 #define SWR_APERTURE_BASE  0x100000000ull   /* GPU logical base of the aperture segment */
@@ -125,13 +126,20 @@ typedef struct _SWR_ESC_STATUS_DATA {
     ULONG GpuExecs;                         /* jobs run on the GPU */
     ULONG GpuErrors;                        /* jobs whose GPU run failed */
     ULONG GpuMirror;                        /* last fence id the GPU wrote */
+    /* 0.7.0 (T2), filled when the caller's buffer is big enough */
+    ULONG SelfResets;                       /* hangs the driver cleaned up itself */
+    ULONG LastHangMs;                       /* how long the last one waited */
 } SWR_ESC_STATUS_DATA;
+#define SWR_ESC_STATUS_V1  (16u * sizeof(ULONG))
 
 typedef struct _SWR_JOB {
     ULONG Fence;
     ULONG Store;
     ULONG Value;
     ULONG Hang;
+    ULONG NoGpu;                            /* 0.7.1: present packet, nothing for the GPU to do */
+    ULONG Flags;                            /* 0.7.2: DXGK_SUBMITCOMMANDFLAGS.Value */
+    LONG64 SubmitQpc;                       /* 0.7.3: when SubmitCommand queued it */
 } SWR_JOB;
 
 typedef struct _SWR_UMD_INFO {
@@ -162,6 +170,10 @@ typedef struct _SWR_ADAPTER {
     KSPIN_LOCK Lock;
     volatile LONG SubmittedFence;           /* last fence handed to SubmitCommand */
     volatile LONG CompletedFence;           /* last fence reported as completed */
+    volatile LONG LastSubmitFence;          /* T1: newest SubmissionFenceId seen by SubmitCommand */
+    volatile LONG FastPresents;             /* 0.7.1: presents completed without a GPU job */
+    volatile LONG FlagsOr;                  /* 0.7.2: OR of all submit flags seen */
+    volatile LONG Jobs;                     /* 0.7.2: jobs popped by the worker */
     volatile LONG PreemptFence;             /* pending preemption request, 0 = none */
     volatile LONG PreemptReport;            /* preemption fence being reported */
     volatile LONG NotifyFence;              /* value used by the sync callback */
@@ -188,6 +200,21 @@ typedef struct _SWR_ADAPTER {
     ULONG64 GpuVa;
     ULONG64 GpuIdleSince;
     volatile LONG GpuState, GpuStatus, GpuExecs, GpuErrors, GpuMirror;
+    /* T2: self-handled hang (worker thread) */
+    ULONG HangFence;
+    ULONG64 HangSince;
+    volatile LONG SelfResets, LastHangMs;
+    /* 0.7.3 (W8b3): packet timing, one window of 300 jobs (worker thread;
+     * the gap is taken under QLock, the DPC delay in the DPC). Written to
+     * the registry as Pkt* when a window is full. */
+    LONG64 QpcFreq;
+    LONG64 LastSubmitQpc;
+    ULONG64 GapSum, GapMax;                 /* SubmitCommand to SubmitCommand */
+    ULONG64 QueueSum, QueueMax;             /* SubmitCommand to the worker popping it */
+    ULONG64 RunSum, RunMax;                 /* worker: popped to done */
+    volatile LONG64 DpcQueuedQpc;
+    ULONG64 DpcSum, DpcMax, DpcN;           /* DPC queued to DPC running */
+    ULONG PktN, PktNoGpu, PktWindows;
 } SWR_ADAPTER, *PSWR_ADAPTER;
 
 /* ------------------------------------------------------------ debug counters */
@@ -294,11 +321,25 @@ static VOID SeqFlush(VOID)
     }
 }
 
+/* 0.7.4 (W8b3 speed): SeqFlush writes the registry, flushes the key and
+ * rewrites a write-through file. Done on every call it cost DWM ~50 ms per
+ * present (DescribeAllocation is in dxgkrnl's present path) until the 4096
+ * entries were full, then presents took 0.2 ms: idd 10 -> 28 fps. Now only
+ * the first SWR_SEQ_EAGER calls (bring-up and device start) are written at
+ * once; after that at most once every 5 s. */
+#define SWR_SEQ_EAGER 512
+static volatile LONG64 gSeqLastFlush;
 static VOID SwrTrace(UCHAR Id)
 {
     LONG i = InterlockedIncrement(&gSeqN) - 1;
     if (i < SWR_SEQ_MAX) gSeq[i] = Id;
-    SeqFlush();
+    if (i < SWR_SEQ_EAGER) { SeqFlush(); return; }
+    if (i < SWR_SEQ_MAX) {
+        LONG64 now = (LONG64)KeQueryInterruptTime(), last = gSeqLastFlush;
+        if (now - last >= 5ll * 10000000ll &&
+            InterlockedCompareExchange64(&gSeqLastFlush, now, last) == last)
+            SeqFlush();
+    }
 }
 
 /* Writes all counters. PASSIVE_LEVEL only (checked in RegPutDword). */
@@ -368,14 +409,29 @@ static VOID SwrReport(PSWR_ADAPTER a, LONG Kind, LONG Fence)
     KeReleaseSpinLock(&a->Lock, old);
 }
 
+/* 0.7.3: microseconds between two performance counter values. */
+static ULONG64 SwrUs(PSWR_ADAPTER a, LONG64 From, LONG64 To)
+{
+    if (a->QpcFreq <= 0 || From == 0 || To <= From) return 0;
+    return (ULONG64)(To - From) * 1000000ull / (ULONG64)a->QpcFreq;
+}
+
 static VOID SwrCompleteDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
 {
     PSWR_ADAPTER a = (PSWR_ADAPTER)Context;
     LONG sub, pre;
+    LONG64 q;
 
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(A1);
     UNREFERENCED_PARAMETER(A2);
+
+    q = InterlockedExchange64(&a->DpcQueuedQpc, 0);
+    if (q != 0) {
+        ULONG64 us = SwrUs(a, q, KeQueryPerformanceCounter(NULL).QuadPart);
+        a->DpcSum += us; a->DpcN++;
+        if (us > a->DpcMax) a->DpcMax = us;
+    }
 
     /* Nothing is executed yet: everything submitted before a HANG is done. */
     sub = a->SubmittedFence;
@@ -581,14 +637,78 @@ static VOID SwrCheckPreempt(PSWR_ADAPTER a)
     KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
 }
 
+/* T2: the driver handles a hang itself, before Windows' TDR fires (whose reset
+ * path blue-screens inside dxgmms1). After SWR_SELF_RESET_MS the GPU link is
+ * closed (switchgpu frees the context and recovers the channel), the hung
+ * packet is reported complete, and the jobs queued behind it run normally.
+ * Returns TRUE when the hang is over. */
+static BOOLEAN SwrSelfReset(PSWR_ADAPTER a)
+{
+    ULONG64 waited = KeQueryInterruptTime() - a->HangSince;
+    if (!a->Hung) return TRUE;              /* Windows reset it first */
+    if (waited < SWR_SELF_RESET_MS * 10000ull) return FALSE;
+    if (a->GpuFile != NULL) SwrGpuClose(a);
+    InterlockedExchange(&a->GpuState, 0);   /* reopened by the next job */
+    InterlockedExchange(&a->LastHangMs, (LONG)(waited / 10000ull));
+    InterlockedIncrement(&a->SelfResets);
+    InterlockedExchange(&a->SubmittedFence, (LONG)a->HangFence);
+    InterlockedExchange(&a->Hung, 0);
+    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+    RegPutDword(L"SelfResets", (ULONG)a->SelfResets);
+    RegPutDword(L"SelfResetFence", a->HangFence);
+    RegPutDword(L"SelfResetMs", (ULONG)a->LastHangMs);
+    return TRUE;
+}
+
+/* 0.7.3: queue the completion DPC and note when (DPC delay). */
+static VOID SwrQueueComplete(PSWR_ADAPTER a)
+{
+    (VOID)InterlockedCompareExchange64(&a->DpcQueuedQpc, KeQueryPerformanceCounter(NULL).QuadPart, 0);
+    KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+}
+
+/* 0.7.3: one job done by the worker; every 300 jobs the window goes to the
+ * registry (averages and maxima in microseconds). */
+static VOID SwrPktDone(PSWR_ADAPTER a, LONG64 PopQpc)
+{
+    ULONG64 us = SwrUs(a, PopQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+    a->RunSum += us;
+    if (us > a->RunMax) a->RunMax = us;
+    if (++a->PktN < 300u) return;
+    {
+        KIRQL old;
+        ULONG64 gapSum, gapMax, dpcSum, dpcMax, dpcN;
+        KeAcquireSpinLock(&a->QLock, &old);
+        gapSum = a->GapSum; gapMax = a->GapMax; a->GapSum = 0; a->GapMax = 0;
+        KeReleaseSpinLock(&a->QLock, old);
+        dpcSum = a->DpcSum; dpcMax = a->DpcMax; dpcN = a->DpcN;
+        a->DpcSum = 0; a->DpcMax = 0; a->DpcN = 0;
+        RegPutDword(L"PktWindows", ++a->PktWindows);
+        RegPutDword(L"PktNoGpu", a->PktNoGpu);
+        RegPutDword(L"PktGapAvgUs", (ULONG)(gapSum / a->PktN));
+        RegPutDword(L"PktGapMaxUs", (ULONG)gapMax);
+        RegPutDword(L"PktQueueAvgUs", (ULONG)(a->QueueSum / a->PktN));
+        RegPutDword(L"PktQueueMaxUs", (ULONG)a->QueueMax);
+        RegPutDword(L"PktRunAvgUs", (ULONG)(a->RunSum / a->PktN));
+        RegPutDword(L"PktRunMaxUs", (ULONG)a->RunMax);
+        RegPutDword(L"PktDpcAvgUs", dpcN ? (ULONG)(dpcSum / dpcN) : 0u);
+        RegPutDword(L"PktDpcMaxUs", (ULONG)dpcMax);
+        RegPutDword(L"PktFlagsOr", (ULONG)a->FlagsOr);
+        a->PktN = 0; a->PktNoGpu = 0;
+        a->QueueSum = 0; a->QueueMax = 0; a->RunSum = 0; a->RunMax = 0;
+    }
+}
+
 static VOID SwrWorker(PVOID Context)
 {
     PSWR_ADAPTER a = (PSWR_ADAPTER)Context;
     LARGE_INTEGER timeout;
     SWR_JOB j;
+    LONG64 popQpc;
 
-    timeout.QuadPart = -10ll * 1000 * 1000;   /* 1 s */
     for (;;) {
+        /* 100 ms while a hang is pending (T2), else 1 s */
+        timeout.QuadPart = a->Hung ? -10ll * 1000 * 100 : -10ll * 1000 * 1000;
         (VOID)KeWaitForSingleObject(&a->WorkEvent, Executive, KernelMode, FALSE, &timeout);
         if (a->StopWorker) break;
         /* 0.6.2: wake the GPU when an app creates a device, before its first job:
@@ -601,11 +721,38 @@ static VOID SwrWorker(PVOID Context)
         }
         for (;;) {
             ULONG value;
+            if (a->Hung && !SwrSelfReset(a)) break;   /* T2: jobs behind a hang wait */
             SwrCheckPreempt(a);
             if (!SwrPopJob(a, &j)) break;
-            if (j.Hang) { InterlockedExchange(&a->Hung, 1); Count(C_HangSubmit); continue; }
-            if (a->Hung) continue;          /* never completes until the TDR reset */
+            if ((InterlockedIncrement(&a->Jobs) % 300) == 1) {
+                RegPutDword(L"Jobs", (ULONG)a->Jobs);
+                RegPutDword(L"SubmitFlagsOr", (ULONG)a->FlagsOr);
+            }
+            popQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+            {
+                ULONG64 us = SwrUs(a, j.SubmitQpc, popQpc);
+                a->QueueSum += us;
+                if (us > a->QueueMax) a->QueueMax = us;
+            }
+            if (j.Hang) {
+                a->HangFence = j.Fence;
+                a->HangSince = KeQueryInterruptTime();
+                InterlockedExchange(&a->Hung, 1);
+                Count(C_HangSubmit);
+                continue;
+            }
             value = j.Value;
+            if (j.NoGpu) {
+                if ((a->FastPresents % 300) == 1) {
+                    RegPutDword(L"FastPresents", (ULONG)a->FastPresents);
+                    RegPutDword(L"FastFlags", j.Flags);
+                }
+                a->PktNoGpu++;
+                SwrPktDone(a, popQpc);
+                InterlockedExchange(&a->SubmittedFence, (LONG)j.Fence);
+                SwrQueueComplete(a);
+                continue;
+            }
             if (a->GpuState == 0) {
                 NTSTATUS st = SwrGpuOpen(a);
                 InterlockedExchange(&a->GpuStatus, st);
@@ -628,8 +775,9 @@ static VOID SwrWorker(PVOID Context)
                 InterlockedExchange(&a->PendingValue, (LONG)value);
                 InterlockedExchange(&a->PendingValueFence, (LONG)j.Fence);
             }
+            SwrPktDone(a, popQpc);
             InterlockedExchange(&a->SubmittedFence, (LONG)j.Fence);
-            KeInsertQueueDpc(&a->CompleteDpc, NULL, NULL);
+            SwrQueueComplete(a);
         }
         if (a->GpuState == 1 && KeQueryInterruptTime() - a->GpuIdleSince > SWR_GPU_IDLE_MS * 10000ull) {
             SwrGpuClose(a);                 /* let switchgpu power the GPU down */
@@ -665,6 +813,7 @@ static NTSTATUS SwrAddDevice(PDEVICE_OBJECT Pdo, PVOID *MiniportDeviceContext)
     a->Pdo = Pdo;
     KeInitializeSpinLock(&a->Lock);
     KeInitializeDpc(&a->CompleteDpc, SwrCompleteDpc, a);
+    { LARGE_INTEGER f; (VOID)KeQueryPerformanceCounter(&f); a->QpcFreq = f.QuadPart; }   /* 0.7.3 */
     KeInitializeSpinLock(&a->QLock);
     KeInitializeEvent(&a->WorkEvent, SynchronizationEvent, FALSE);
     *MiniportDeviceContext = a;
@@ -687,6 +836,7 @@ static NTSTATUS SwrStartDevice(PVOID MiniportDeviceContext, PDXGK_START_INFO Dxg
     a->CompletedFence = 0;
     a->PreemptFence = 0;
     a->Hung = 0;
+    a->SelfResets = 0;
     a->PendingValueFence = 0;
     a->QHead = a->QTail = 0;
     a->StopWorker = 0;
@@ -1244,7 +1394,7 @@ static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s
 { SwrTrace(31);
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     BOOLEAN hang = FALSE, store = FALSE;
-    ULONG value = 0;
+    ULONG value = 0, recs = 0;
     KIRQL old;
     Count(C_Submit);
     /* Walk the private data of this submission (one SWR_DMA_PRIV per Render call). */
@@ -1256,6 +1406,7 @@ static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s
         for (; p + sizeof(SWR_DMA_PRIV) <= end; p += sizeof(SWR_DMA_PRIV)) {
             const SWR_DMA_PRIV *v = (const SWR_DMA_PRIV *)p;
             if (v->Magic != SWR_PRIV_MAGIC) break;
+            recs++;
             if (v->Hang) hang = TRUE;
             if (v->Store) { store = TRUE; value = v->Value; }
         }
@@ -1265,9 +1416,30 @@ static NTSTATUS SwrSubmitCommand(HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *s
     if (a->QTail - a->QHead < SWR_QUEUE) {
         SWR_JOB *j = &a->Queue[a->QTail % SWR_QUEUE];
         j->Fence = s->SubmissionFenceId;
+        InterlockedExchange(&a->LastSubmitFence, (LONG)s->SubmissionFenceId);
         j->Store = store;
         j->Value = value;
         j->Hang = hang;
+        /* 0.7.1 (W8b2): a present packet is empty (Present DDI writes nothing) and
+         * DWM's UMD already waited for its GPU work. Running it as a GPU job cost
+         * an EXEC plus switchgpu's 1 ms-sleep polling, i.e. 15.6 ms steps at the
+         * default timer resolution: pfnPresentCb took 45-60 ms and DWM ran at
+         * ~14 fps until some program raised the timer resolution. Complete it
+         * in order on the worker without touching the GPU. */
+        /* 0.7.2: 0.7.1 never saw Flags.Present set (FastPresents stayed 0). Any
+         * packet without a Render record (our Present DDI writes none) has
+         * nothing for the GPU, whatever its flags. */
+        j->Flags = s->Flags.Value;
+        InterlockedOr(&a->FlagsOr, (LONG)s->Flags.Value);
+        j->NoGpu = (recs == 0 && !hang && !store) ? 1u : 0u;
+        j->SubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        {
+            ULONG64 gap = SwrUs(a, a->LastSubmitQpc, j->SubmitQpc);
+            a->LastSubmitQpc = j->SubmitQpc;
+            a->GapSum += gap;
+            if (gap > a->GapMax) a->GapMax = gap;
+        }
+        if (j->NoGpu) InterlockedIncrement(&a->FastPresents);
         a->QTail++;
     } else {
         InterlockedIncrement(&a->QueueOverflow);
@@ -1300,6 +1472,12 @@ static NTSTATUS SwrResetFromTimeout(HANDLE hAdapter)
 { SwrTrace(34);
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Reset);
+    /* T1: what the driver knew when Windows reset it (read back after a blue screen). */
+    RegPutDword(L"ResetSubmitted", (ULONG)a->SubmittedFence);
+    RegPutDword(L"ResetCompleted", (ULONG)a->CompletedFence);
+    RegPutDword(L"ResetLastSubmit", (ULONG)a->LastSubmitFence);
+    RegPutDword(L"ResetHung", (ULONG)a->Hung);
+    RegPutDword(L"ResetQueued", a->QTail - a->QHead);
     KeRemoveQueueDpc(&a->CompleteDpc);
     InterlockedExchange(&a->PreemptFence, 0);
     InterlockedExchange(&a->Hung, 0);       /* the "engine" is reset */
@@ -1310,6 +1488,7 @@ static NTSTATUS SwrResetFromTimeout(HANDLE hAdapter)
         a->QHead = a->QTail;                /* drop jobs that did not run */
         KeReleaseSpinLock(&a->QLock, old);
     }
+    Flush();
     return STATUS_SUCCESS;
 }
 
@@ -1318,8 +1497,10 @@ static NTSTATUS SwrRestartFromTimeout(HANDLE hAdapter)
 { SwrTrace(35);
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Restart);
-    InterlockedExchange(&a->SubmittedFence, 0);
-    InterlockedExchange(&a->CompletedFence, 0);
+    /* T1: fence ids keep growing across a reset (W5a set them back to 0 here).
+     * Packets dropped by the reset are not reported; the next job reports its
+     * own (higher) fence. */
+    RegPutDword(L"RestartCompleted", (ULONG)a->CompletedFence);
     Flush();
     return STATUS_SUCCESS;
 }
@@ -1383,10 +1564,11 @@ static NTSTATUS SwrEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *e)
     PSWR_ADAPTER a = (PSWR_ADAPTER)hAdapter;
     Count(C_Escape);
     /* Escape 'SWRS' returns the W5a submission state (test tools). */
-    if (e->pPrivateDriverData && e->PrivateDriverDataSize >= sizeof(SWR_ESC_STATUS_DATA) &&
+    if (e->pPrivateDriverData && e->PrivateDriverDataSize >= SWR_ESC_STATUS_V1 &&
         ((ULONG *)e->pPrivateDriverData)[0] == SWR_ESC_STATUS) {
         SWR_ESC_STATUS_DATA *d = (SWR_ESC_STATUS_DATA *)e->pPrivateDriverData;
-        RtlZeroMemory(d, sizeof(*d));
+        BOOLEAN v2 = e->PrivateDriverDataSize >= sizeof(SWR_ESC_STATUS_DATA);
+        RtlZeroMemory(d, v2 ? sizeof(*d) : SWR_ESC_STATUS_V1);
         d->Magic = SWR_ESC_STATUS;
         d->Version = SWR_VERSION;
         d->Submitted = (ULONG)a->SubmittedFence;
@@ -1403,6 +1585,10 @@ static NTSTATUS SwrEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *e)
         d->GpuExecs = (ULONG)a->GpuExecs;
         d->GpuErrors = (ULONG)a->GpuErrors;
         d->GpuMirror = (ULONG)a->GpuMirror;
+        if (v2) {
+            d->SelfResets = (ULONG)a->SelfResets;
+            d->LastHangMs = (ULONG)a->LastHangMs;
+        }
         return STATUS_SUCCESS;
     }
     /* Escape 'SWRV' returns the driver version (test tools). */
