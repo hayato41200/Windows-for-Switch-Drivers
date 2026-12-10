@@ -34,6 +34,23 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 - **Planned:** a check with the official Nintendo dock; modes above 1920x1080 (the current link, two lanes at 2.7 Gbps, cannot carry 4K).
 - **Turning it off:** DWORD `DpAlt` = 0 under `HKLM\SYSTEM\CurrentControlSet\Services\switchbattery\Parameters` (no DP Alt Mode), `TvHotplug` = 0 or `TvMirror` = 0 under `switchdisplay\Parameters`; one display that always mirrors to the TV, as before 1.7.0: `TvExtend` = 0 (`ExtendOff.cmd` in `kits/Switch-Display`); TV sound only: `TvAudio` = 0 under `switchdisplay\Parameters`, or `TvAudioOff` = 1 under `switchaudio\Parameters`.
 
+## GPU desktop (in development, not in a release)
+
+The desktop and apps can be drawn on the GM20B instead of the CPU. This is in the test kits only (`kits/Switch-Render`), not in a release yet. How it works: DWM composes the desktop on the GM20B through `switchrender` (WDDM render adapter) and `swrumd` (Direct3D 11 -> DXVK -> NVK), an indirect display (`SwitchIdd`) hands each frame to `switchdisplay`, and the GPU copy engine puts it on the panel. Apps on the allow list (so far File Explorer and Paint) draw on the GPU too; the others still draw on the CPU (WARP).
+
+Measured on the Switch (Windows 11 23H2, December 2026):
+
+| | CPU drawing (today's release) | GPU drawing (test kit 0.26.27) |
+|---|---|---|
+| Desktop on the panel | 60 Hz, composed by DWM on the CPU | 56-58 fps (try-0281: 56.4 fps average over 120 s, no GPU faults, DWM never restarted) |
+| DWM's CPU use while a window animates | 15-22 % of the CPU | about 12 % (the composing itself runs on the GPU) |
+| Moving windows, selecting on the desktop | smooth | smooth |
+| Scrolling in File Explorer, drawing in Paint | stutters (the app draws on the CPU) | smooth (hands-on, apps-0284; File Explorer's threads are almost idle) |
+
+How the GPU desktop got there (panel frames per second): first working version about 8-11 fps -> 28 fps (DWM's GPU faults fixed with a zero page, `switchgpu` 0.23.4) -> 32 fps (frames copied by the GPU copy engine, `switchdisplay` 1.11.5) -> 57-58 fps (`swrumd` 0.25.0: the log file had taken about 20 % of DWM's present thread).
+
+Known problems: the acrylic (blurred) background of the Start menu and of context menus is sometimes transparent or dark; touch goes to the hidden display while the GPU desktop is on; the start of each run is slow for about 30 s. Planned: fix these, then an "experimental GPU drawing" switch in SwitchCenter.
+
 ## Tested OS
 
 - Windows 11 Arm64 23H2 (build 22631)
