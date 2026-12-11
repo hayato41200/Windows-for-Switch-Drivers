@@ -142,7 +142,7 @@ namespace SwitchCenter
             return ExitUpdated;
         }
 
-        static void CopyChecked(string src, string dest)
+        internal static void CopyChecked(string src, string dest)
         {
             if (File.Exists(dest)) File.SetAttributes(dest, FileAttributes.Normal);
             File.Copy(src, dest, true);
@@ -162,7 +162,7 @@ namespace SwitchCenter
         }
 
         /// <summary>Mounts the EFI system partition on a free drive letter (mountvol /s). Returns the letter.</summary>
-        static string MountEsp(Action<string> log)
+        internal static string MountEsp(Action<string> log)
         {
             string used = new string(DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToArray());
             char free = "STUVWXYZRQPONMLKJIHG".FirstOrDefault(c => used.IndexOf(c) < 0);
@@ -173,7 +173,7 @@ namespace SwitchCenter
             return free.ToString();
         }
 
-        static void UnmountEsp(string letter, Action<string> log)
+        internal static void UnmountEsp(string letter, Action<string> log)
         {
             if (Mountvol($"{letter}: /d") != 0) log(T($"{letter}: を閉じられませんでした（再起動で消えます）。", $"Could not unmount {letter}: (gone after a restart)."));
         }
@@ -193,9 +193,15 @@ namespace SwitchCenter
         readonly UiButton close = new UiButton { Dock = DockStyle.Bottom, Primary = true, Enabled = false };
         public int Result { get; private set; } = UefiUpdate.ExitFailed;
 
-        public UefiUpdateForm(string tag)
+        readonly Func<Action<string>, Task<int>> run;
+
+        public UefiUpdateForm(string tag) : this(T("UEFI の更新（hekate）", "UEFI update (hekate)"), log => UefiUpdate.RunAsync(tag, log)) { }
+
+        /// <summary>The same window for another elevated ESP update (the SD loader).</summary>
+        public UefiUpdateForm(string title, Func<Action<string>, Task<int>> run)
         {
-            Text = T("UEFI の更新（hekate）", "UEFI update (hekate)");
+            this.run = run;
+            Text = title;
             Theme.StyleForm(this);
             Theme.StyleLog(logBox);
             Padding = new Padding(Theme.Px(16));
@@ -214,7 +220,7 @@ namespace SwitchCenter
             {
                 try
                 {
-                    Result = await UefiUpdate.RunAsync(tag, Log);
+                    Result = await run(Log);
                 }
                 catch (Exception e)
                 {
