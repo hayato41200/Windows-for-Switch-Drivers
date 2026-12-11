@@ -13,6 +13,7 @@ namespace SwitchCenter
         /// --self-update &lt;folder&gt; &lt;pid&gt;: an unpacked new version replacing the one in folder.
         /// --wifi-firmware &lt;folder&gt;: the elevated copy of the user's Wi-Fi firmware files.
         /// --update-uefi &lt;tag&gt;: the elevated UEFI (bl33.bin) update for the hekate chain.
+        /// --update-sd-loader &lt;tag&gt;: the elevated SD loader (EFI\Boot\bootaa64.efi) update.
         /// --gpu on|off: the elevated GPU drawing switch (applies at the next restart).
         /// --restart-to windows|menu: the elevated choice of where hekate goes after a restart.</param>
         [STAThread]
@@ -36,6 +37,18 @@ namespace SwitchCenter
                 Application.SetHighDpiMode(HighDpiMode.SystemAware);
                 Lang.Load();
                 using var form = new UefiUpdateForm(args[1]);
+                Application.Run(form);
+                Environment.ExitCode = form.Result;
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--update-sd-loader")
+            {
+                // Elevated SD loader (EFI\Boot\bootaa64.efi) update started by the Drivers tab (SdLoaderUpdate.RunElevatedAsync).
+                Application.EnableVisualStyles();
+                Application.SetHighDpiMode(HighDpiMode.SystemAware);
+                Lang.Load();
+                string tag = args[1];
+                using var form = new UefiUpdateForm(Lang.T("SD ローダーの更新", "SD loader update"), log => SdLoaderUpdate.RunAsync(tag, log));
                 Application.Run(form);
                 Environment.ExitCode = form.Result;
                 return;
