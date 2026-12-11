@@ -650,6 +650,7 @@ namespace SwitchCenter
         readonly UiButton installButton = new UiButton { Primary = true, AutoSize = true, Enabled = false };
         readonly UiButton appButton = new UiButton { Primary = true, Visible = false };
         readonly UiButton uefiButton = new UiButton { Visible = false };
+        readonly UiButton sdLoaderButton = new UiButton { Visible = false };
         readonly Label updateStatus = new Label();
         // Kept away from the buttons (a tap meant for them opened it), at the bottom.
         readonly LinkLabel releaseLink = new LinkLabel { Visible = false, Margin = new Padding(3, 24, 3, 3), LinkColor = Theme.Accent, ActiveLinkColor = Theme.AccentPressed };
@@ -702,6 +703,7 @@ namespace SwitchCenter
             installButton.Click += async (_, _) => await InstallUpdates();
             appButton.Click += async (_, _) => await UpdateApp();
             uefiButton.Click += async (_, _) => await UpdateUefi();
+            sdLoaderButton.Click += async (_, _) => await UpdateSdLoader();
             releaseLink.Text = T("リリースのページを開く", "Open the release page");
             releaseLink.LinkClicked += (_, _) => { if (latest != null) OpenInBrowser(latest.PageUrl); };
             signButton.Click += async (_, _) => await SignInOrOut();
@@ -718,6 +720,7 @@ namespace SwitchCenter
             update.Controls.Add(new Row(checkButton, installButton, reload));
             update.Controls.Add(appButton);
             update.Controls.Add(uefiButton);
+            update.Controls.Add(sdLoaderButton);
             var list = new Card { Title = T("ドライバー", "Drivers") };
             list.Controls.Add(driverList);
             var account = new Card { Title = "GitHub" };
@@ -837,6 +840,12 @@ namespace SwitchCenter
                     uefiButton.Text = same ? T($"UEFI は最新です（{running}）", $"UEFI is up to date ({running})")
                                     : running != null ? T($"UEFI を {running} から {latest.Uefi.Version} にする…", $"Update the UEFI from {running} to {latest.Uefi.Version}...")
                                     : T($"UEFI を {latest.Uefi.Version} にする（hekate から起動のとき）…", $"UEFI {latest.Uefi.Version} (when booted from hekate)...");
+                // SD loader (EFI\Boot\bootaa64.efi): only on Switches that boot through one.
+                bool sdSame = SdLoaderUpdate.UpToDate(latest.Sd);
+                sdLoaderButton.Visible = latest.Sd != null && SdLoaderUpdate.Present();
+                sdLoaderButton.Enabled = !sdSame;
+                sdLoaderButton.Text = sdSame ? T("SD ローダーは最新です", "The SD loader is up to date")
+                                             : T($"SD ローダーを {latest.Tag} のものにする…", $"Update the SD loader from {latest.Tag}...");
                 releaseLink.Visible = true;
             }
             catch (SignInRequiredException e)
@@ -922,6 +931,37 @@ namespace SwitchCenter
                 _ => T("UEFI を更新できませんでした。理由は、更新の画面に出ています。", "The UEFI update failed; the update window shows why."),
             };
             uefiButton.Enabled = checkButton.Enabled = true;
+        }
+
+        /// <summary>The SD loader on the ESP (EFI\Boot\bootaa64.efi), replaced by the elevated --update-sd-loader process.</summary>
+        async System.Threading.Tasks.Task UpdateSdLoader()
+        {
+            if (latest?.Sd == null) return;
+            if (MessageBox.Show(this,
+                    T($"SD の起動用ローダー（ESP の EFI\\Boot\\bootaa64.efi）を、{latest.Tag} のものにします。\n\n" +
+                      "Windows に SD ホストを見せるローダーです。今のものは bootaa64.efi.prev として残します。" +
+                      "新しいローダーで起動しなくなったら、PC で SD の bootaa64.efi.prev を bootaa64.efi に戻してください。\n\n" +
+                      "管理者の確認が出ます。置く前に SHA-256 を確かめます。",
+                      $"Replace the SD boot loader (EFI\\Boot\\bootaa64.efi on the ESP) with the one from {latest.Tag}?\n\n" +
+                      "This loader shows the SD host to Windows. The current one stays as bootaa64.efi.prev; " +
+                      "if Windows no longer starts, rename bootaa64.efi.prev back to bootaa64.efi on a PC.\n\n" +
+                      "Windows will ask for administrator approval. The SHA-256 is checked first."),
+                    T("SD ローダーの更新", "SD loader update"), MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            sdLoaderButton.Enabled = checkButton.Enabled = false;
+            int? code = await SdLoaderUpdate.RunElevatedAsync(latest.Tag);
+            updateStatus.ForeColor = code is SdLoaderUpdate.ExitUpdated or SdLoaderUpdate.ExitUpToDate ? Theme.Success : Theme.Danger;
+            updateStatus.Text = code switch
+            {
+                null => T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled."),
+                SdLoaderUpdate.ExitUpdated => T("SD ローダーを新しくしました。再起動すると使われます。", "The SD loader is updated; it is used after a restart."),
+                SdLoaderUpdate.ExitUpToDate => T("SD ローダーはもう最新です。", "The SD loader is already up to date."),
+                SdLoaderUpdate.ExitNoLoader => T("ESP に SD ローダーがないので、何も変えていません。", "There is no SD loader on the ESP, so nothing was changed."),
+                _ => T("SD ローダーを更新できませんでした。理由は、更新の画面に出ています。", "The SD loader update failed; the update window shows why."),
+            };
+            bool same = code is SdLoaderUpdate.ExitUpdated or SdLoaderUpdate.ExitUpToDate;
+            if (same) sdLoaderButton.Text = T("SD ローダーは最新です", "The SD loader is up to date");
+            sdLoaderButton.Enabled = !same;
+            checkButton.Enabled = true;
         }
 
         async System.Threading.Tasks.Task UpdateApp()
