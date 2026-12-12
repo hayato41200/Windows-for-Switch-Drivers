@@ -27,6 +27,22 @@
  * driver start) is automatic again. At 68 C or more the fan runs at 100 %
  * whatever the manual setting (released below 65 C). Sensor failures still go
  * to the 65 % failsafe, or to the manual duty if that is higher.
+ *
+ * v4: Hekate puts the TMP451 in shutdown (config 0xC0) before it starts the
+ * UEFI, so the temperature registers kept the value from boot. Every poll now
+ * reads the config (0x03); in shutdown it writes run mode 0x80 (alert masked,
+ * 0-127 C, as Hekate tmp451_init) and a 1 s conversion rate. This also covers
+ * resume, where the firmware may stop the sensor again.
+ *
+ * v5: the automatic fan follows a line instead of the steps above, so it
+ * no longer jumps at 60 C and 68 C:
+ *   < 42 C: off (40-41 C keeps a running fan at its floor, as before)
+ *   42 C: 20 %   50 C: 35 %   60 C: 55 %   >= 70 C: 100 %, linear between.
+ * Per 2 s poll it rises at most 5 % (from off straight to 20 %) and falls at
+ * most 2 %; it only falls once the curve 2 C cooler is below it. At 75 C or
+ * more it goes to 100 % at once. The 68 C guard now applies to manual mode
+ * only (the automatic curve is at about 91 % there and 100 % by 70 C); the
+ * sensor failsafe is unchanged.
  */
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -77,10 +93,21 @@ typedef struct _SWFAN_SET {
 #define PWM_ABSOLUTE_OFF (0x100u << 16)
 #define TMP451_LOCAL     0x00
 #define TMP451_REMOTE    0x01
+#define TMP451_CONFIG_RD 0x03
+#define TMP451_CONFIG_WR 0x09
+#define TMP451_RATE_WR   0x0A
+#define TMP451_SHUTDOWN  0x40     /* config bit 6: no conversions */
+#define TMP451_RUN       0x80     /* alert masked, 0-127 C */
+#define TMP451_RATE_1S   0x04
 #define POLL_MS          2000
 #define FAILSAFE_DUTY    153u
 #define GUARD_ON_C       68u
 #define GUARD_OFF_C      65u     /* the guard is released below this */
+#define AUTO_UP_STEP     12u     /* v5: duty per poll, about 5 % */
+#define AUTO_DOWN_STEP   5u      /* about 2 % */
+#define AUTO_FLOOR       47u     /* 20 %: lowest running duty */
+#define AUTO_FULL_C      75u     /* at or above: 100 % at once */
+#define AUTO_DOWN_HYST_C 2u
 
 typedef struct _SWFAN_DEVICE {
     volatile UCHAR *Pwm;
@@ -91,6 +118,7 @@ typedef struct _SWFAN_DEVICE {
     volatile BOOLEAN Stopping;
     ULONG Duty;
     ULONG Failures;
+    ULONG SensorWakes;      /* times the TMP451 was found in shutdown */
     LONG Runs;
     WDFWAITLOCK FanLock;    /* timer and IOCTL: everything below */
     ULONG AutoDuty;         /* what the temperature steps ask for (keeps the hysteresis) */
@@ -181,6 +209,48 @@ static NTSTATUS SwFanReadReg(WDFIOTARGET Target, UCHAR Register, PUCHAR Value)
     return Status;
 }
 
+static NTSTATUS SwFanWriteReg(WDFIOTARGET Target, UCHAR Register, UCHAR Value)
+{
+    UCHAR Buffer[2] = { Register, Value };
+    WDF_MEMORY_DESCRIPTOR Output;
+    WDF_REQUEST_SEND_OPTIONS Options;
+    ULONG_PTR Bytes = 0;
+    NTSTATUS Status;
+
+    if (Target == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, Buffer, sizeof(Buffer));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    Options.Timeout = WDF_REL_TIMEOUT_IN_MS(500);
+    Status = WdfIoTargetSendWriteSynchronously(Target, NULL, &Output, NULL, &Options, &Bytes);
+    if (NT_SUCCESS(Status) && Bytes != sizeof(Buffer)) {
+        Status = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return Status;
+}
+
+/* Hekate leaves the sensor in shutdown; put it back in run mode. */
+static VOID SwFanWakeSensor(PSWFAN_DEVICE Dev)
+{
+    UCHAR Config = 0;
+    NTSTATUS Status = SwFanReadReg(Dev->Sensor, TMP451_CONFIG_RD, &Config);
+
+    if (!NT_SUCCESS(Status)) {
+        return;                 /* the temperature read reports the failure */
+    }
+    SwFanTrace(L"SensorConfig", Config);
+    if ((Config & TMP451_SHUTDOWN) == 0) {
+        return;
+    }
+    Status = SwFanWriteReg(Dev->Sensor, TMP451_CONFIG_WR, TMP451_RUN);
+    if (NT_SUCCESS(Status)) {
+        Status = SwFanWriteReg(Dev->Sensor, TMP451_RATE_WR, TMP451_RATE_1S);
+    }
+    SwFanTrace(L"SensorWakeStatus", (ULONG)Status);
+    SwFanTrace(L"SensorWakes", ++Dev->SensorWakes);
+}
+
 /* ------------------------------------------------------------------- fan */
 
 static VOID SwFanSetDuty(PSWFAN_DEVICE Dev, ULONG Duty)
@@ -194,15 +264,52 @@ static VOID SwFanSetDuty(PSWFAN_DEVICE Dev, ULONG Duty)
     Dev->Duty = Duty;
 }
 
+/* v5: the curve, duty 0..236 for a temperature. */
+static ULONG SwFanCurve(ULONG Temp)
+{
+    static const struct { ULONG C, Pct; } Points[] = { { 42, 20 }, { 50, 35 }, { 60, 55 }, { 70, 100 } };
+    ULONG Index;
+
+    if (Temp < Points[0].C) {
+        return 0;
+    }
+    for (Index = 1; Index < RTL_NUMBER_OF(Points); ++Index) {
+        if (Temp < Points[Index].C) {
+            ULONG Pct10 = Points[Index - 1].Pct * 10 +
+                          (Temp - Points[Index - 1].C) * (Points[Index].Pct - Points[Index - 1].Pct) * 10 /
+                          (Points[Index].C - Points[Index - 1].C);
+            return Pct10 * PWM_DUTY_MAX / 1000;
+        }
+    }
+    return PWM_DUTY_MAX;
+}
+
+/* v5: next automatic duty from the temperature and the current one (rate limited). */
 static ULONG SwFanDutyForTemp(ULONG Temp, ULONG Previous)
 {
-    if (Temp >= 68) return 236;
-    if (Temp >= 60) return 153;
-    if (Temp >= 52) return 102;
-    if (Temp >= 47) return 76;
-    if (Temp >= 42) return 51;
-    if (Temp <= 39) return 0;
-    return (Previous > 51) ? 51 : Previous;    /* 40-41 C: hold (at most the 42 C step) */
+    ULONG Up = SwFanCurve(Temp), Down;
+
+    if (Temp >= AUTO_FULL_C) {
+        return PWM_DUTY_MAX;
+    }
+    if (Up > Previous) {
+        if (Previous < AUTO_FLOOR) {
+            return (Up < AUTO_FLOOR) ? Up : AUTO_FLOOR;     /* start at the floor */
+        }
+        return (Up - Previous > AUTO_UP_STEP) ? Previous + AUTO_UP_STEP : Up;
+    }
+    /* Fall only once the curve 2 C cooler is below; 40-41 C keeps the floor. */
+    Down = (Temp <= 39) ? 0 : SwFanCurve(Temp + AUTO_DOWN_HYST_C);
+    if (Down >= Previous) {
+        return Previous;
+    }
+    if (Down == 0 && Previous <= AUTO_FLOOR) {
+        return 0;
+    }
+    if (Previous - Down > AUTO_DOWN_STEP) {
+        Down = Previous - AUTO_DOWN_STEP;
+    }
+    return (Down < AUTO_FLOOR && Down != 0) ? AUTO_FLOOR : Down;
 }
 
 /* Duty from the mode, the guard and the sensor state. Caller holds FanLock. */
@@ -213,8 +320,8 @@ static VOID SwFanApply(PSWFAN_DEVICE Dev)
 
     if (Dev->Failures >= 3) {
         Duty = (Dev->Manual && ManualDuty > FAILSAFE_DUTY) ? ManualDuty : FAILSAFE_DUTY;
-    } else if (Dev->Guard) {
-        Duty = PWM_DUTY_MAX;
+    } else if (Dev->Guard && Dev->Manual) {
+        Duty = PWM_DUTY_MAX;                    /* v5: the automatic curve is at 100 % by 70 C itself */
     } else if (Dev->Manual) {
         Duty = ManualDuty;
     } else {
@@ -231,6 +338,7 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
     UCHAR Local = 0, Remote = 0;
     NTSTATUS Status;
 
+    SwFanWakeSensor(Dev);
     Status = SwFanReadReg(Dev->Sensor, TMP451_REMOTE, &Remote);
     if (NT_SUCCESS(Status)) {
         Status = SwFanReadReg(Dev->Sensor, TMP451_LOCAL, &Local);
@@ -335,7 +443,7 @@ VOID SwFanEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
                 Out->Duty = Dev->Duty;
                 Out->Temp = Dev->Temp;
                 Out->TempValid = (Dev->Failures == 0 && Dev->Temp != 0) ? 1 : 0;
-                Out->Guard = Dev->Guard ? 1 : 0;
+                Out->Guard = (Dev->Guard && Dev->Manual) ? 1 : 0;
                 Out->Failsafe = (Dev->Failures >= 3) ? 1 : 0;
                 Info = sizeof(*Out);
             }
@@ -571,7 +679,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwFanParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwFanParamsPath);
     }
-    SwFanTrace(L"DriverVersion", 3);
+    SwFanTrace(L"DriverVersion", 5);
     WDF_DRIVER_CONFIG_INIT(&Config, SwFanEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }
