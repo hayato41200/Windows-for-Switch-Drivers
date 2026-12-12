@@ -27,6 +27,12 @@
  * driver start) is automatic again. At 68 C or more the fan runs at 100 %
  * whatever the manual setting (released below 65 C). Sensor failures still go
  * to the 65 % failsafe, or to the manual duty if that is higher.
+ *
+ * v4: Hekate puts the TMP451 in shutdown (config 0xC0) before it starts the
+ * UEFI, so the temperature registers kept the value from boot. Every poll now
+ * reads the config (0x03); in shutdown it writes run mode 0x80 (alert masked,
+ * 0-127 C, as Hekate tmp451_init) and a 1 s conversion rate. This also covers
+ * resume, where the firmware may stop the sensor again.
  */
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -77,6 +83,12 @@ typedef struct _SWFAN_SET {
 #define PWM_ABSOLUTE_OFF (0x100u << 16)
 #define TMP451_LOCAL     0x00
 #define TMP451_REMOTE    0x01
+#define TMP451_CONFIG_RD 0x03
+#define TMP451_CONFIG_WR 0x09
+#define TMP451_RATE_WR   0x0A
+#define TMP451_SHUTDOWN  0x40     /* config bit 6: no conversions */
+#define TMP451_RUN       0x80     /* alert masked, 0-127 C */
+#define TMP451_RATE_1S   0x04
 #define POLL_MS          2000
 #define FAILSAFE_DUTY    153u
 #define GUARD_ON_C       68u
@@ -91,6 +103,7 @@ typedef struct _SWFAN_DEVICE {
     volatile BOOLEAN Stopping;
     ULONG Duty;
     ULONG Failures;
+    ULONG SensorWakes;      /* times the TMP451 was found in shutdown */
     LONG Runs;
     WDFWAITLOCK FanLock;    /* timer and IOCTL: everything below */
     ULONG AutoDuty;         /* what the temperature steps ask for (keeps the hysteresis) */
@@ -181,6 +194,48 @@ static NTSTATUS SwFanReadReg(WDFIOTARGET Target, UCHAR Register, PUCHAR Value)
     return Status;
 }
 
+static NTSTATUS SwFanWriteReg(WDFIOTARGET Target, UCHAR Register, UCHAR Value)
+{
+    UCHAR Buffer[2] = { Register, Value };
+    WDF_MEMORY_DESCRIPTOR Output;
+    WDF_REQUEST_SEND_OPTIONS Options;
+    ULONG_PTR Bytes = 0;
+    NTSTATUS Status;
+
+    if (Target == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, Buffer, sizeof(Buffer));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    Options.Timeout = WDF_REL_TIMEOUT_IN_MS(500);
+    Status = WdfIoTargetSendWriteSynchronously(Target, NULL, &Output, NULL, &Options, &Bytes);
+    if (NT_SUCCESS(Status) && Bytes != sizeof(Buffer)) {
+        Status = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return Status;
+}
+
+/* Hekate leaves the sensor in shutdown; put it back in run mode. */
+static VOID SwFanWakeSensor(PSWFAN_DEVICE Dev)
+{
+    UCHAR Config = 0;
+    NTSTATUS Status = SwFanReadReg(Dev->Sensor, TMP451_CONFIG_RD, &Config);
+
+    if (!NT_SUCCESS(Status)) {
+        return;                 /* the temperature read reports the failure */
+    }
+    SwFanTrace(L"SensorConfig", Config);
+    if ((Config & TMP451_SHUTDOWN) == 0) {
+        return;
+    }
+    Status = SwFanWriteReg(Dev->Sensor, TMP451_CONFIG_WR, TMP451_RUN);
+    if (NT_SUCCESS(Status)) {
+        Status = SwFanWriteReg(Dev->Sensor, TMP451_RATE_WR, TMP451_RATE_1S);
+    }
+    SwFanTrace(L"SensorWakeStatus", (ULONG)Status);
+    SwFanTrace(L"SensorWakes", ++Dev->SensorWakes);
+}
+
 /* ------------------------------------------------------------------- fan */
 
 static VOID SwFanSetDuty(PSWFAN_DEVICE Dev, ULONG Duty)
@@ -231,6 +286,7 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
     UCHAR Local = 0, Remote = 0;
     NTSTATUS Status;
 
+    SwFanWakeSensor(Dev);
     Status = SwFanReadReg(Dev->Sensor, TMP451_REMOTE, &Remote);
     if (NT_SUCCESS(Status)) {
         Status = SwFanReadReg(Dev->Sensor, TMP451_LOCAL, &Local);
