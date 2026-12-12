@@ -48,6 +48,9 @@ namespace SwitchCenter
         readonly SystemUsage usage = new SystemUsage();
         MainForm window;
         ToolStripMenuItem[] profileItems = Array.Empty<ToolStripMenuItem>();
+        // 0.13.0: automatic CPU clock (switchcpu 1.0.0.5)
+        readonly ToolStripMenuItem autoItem = new ToolStripMenuItem();
+        readonly ToolStripMenuItem autoCapMenu = new ToolStripMenuItem();
         CpuClock.Profile[] profiles;
         Font boldFont;
         Icon currentIcon;
@@ -78,7 +81,7 @@ namespace SwitchCenter
             language.DropDownItems.Add(japanese);
             language.DropDownItems.Add(english);
             language.DropDownOpening += (_, _) => { japanese.Checked = !English; english.Checked = English; };
-            window = new MainForm(ChooseProfile, usage, auto, ChangeLanguage); // created hidden so the chart collects history
+            window = NewWindow(); // created hidden so the chart collects history
             BuildMenu();
             tray.Visible = true;
             timer.Tick += (_, _) => { usage.Sample(); RefreshCpu(); };
@@ -89,6 +92,23 @@ namespace SwitchCenter
             RefreshCpu();
             if (openWindowAtStart) OpenWindow();
         }
+
+        MainForm NewWindow() => new MainForm(ChooseProfile, usage, auto, ChangeLanguage) { ChooseAutoMax = SetAutoMax, GetAutoMax = () => AutoMax };
+
+        /// <summary>The highest profile the automatic mode may use (HKCU, default: profile 3, 1420.8 MHz).</summary>
+        int AutoMax
+        {
+            get
+            {
+                object v;
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(SettingsKey)) v = k?.GetValue("AutoMax");
+                int max = v is int i ? i : 3;
+                int top = profiles != null ? profiles.Length - 1 : 6;
+                return Math.Clamp(max, 1, Math.Max(1, top));
+            }
+        }
+
+        static string AutoName => T("自動（負荷に合わせる）", "Automatic (follows the load)");
 
         string ProfileLabel(CpuClock.Profile p)
         {
@@ -113,7 +133,7 @@ namespace SwitchCenter
             Lang.Set(english);
             bool visible = window.Visible;
             var old = window;
-            window = new MainForm(ChooseProfile, usage, auto, ChangeLanguage);
+            window = NewWindow();
             window.CopyHistoryFrom(old);
             old.Dispose();
             BuildMenu();
@@ -137,6 +157,23 @@ namespace SwitchCenter
             catch (Win32Exception) { profiles = null; }
             if (profiles != null)
             {
+                autoItem.Text = AutoName;
+                autoItem.Click -= AutoItemClick;
+                autoItem.Click += AutoItemClick;
+                menu.Items.Add(autoItem);
+                autoCapMenu.Text = T("自動のときの上限", "Automatic: highest clock");
+                autoCapMenu.DropDownItems.Clear();
+                foreach (CpuClock.Profile p in profiles)
+                {
+                    if (p.Index == 0 || p.Experimental) continue;
+                    int index = p.Index;
+                    var item = new ToolStripMenuItem(ProfileLabel(p)) { Tag = index };
+                    item.Click += (_, _) => SetAutoMax(index);
+                    autoCapMenu.DropDownItems.Add(item);
+                }
+                autoCapMenu.DropDownOpening -= AutoCapOpening;
+                autoCapMenu.DropDownOpening += AutoCapOpening;
+                menu.Items.Add(autoCapMenu);
                 profileItems = new ToolStripMenuItem[profiles.Length];
                 foreach (CpuClock.Profile p in profiles)
                 {
@@ -166,9 +203,51 @@ namespace SwitchCenter
             window?.RefreshAll(profiles, ProfileLabel);
         }
 
-        /// <summary>Switch to a profile (asks first for experimental ones). False if cancelled or failed.</summary>
+        void AutoItemClick(object sender, EventArgs e) => ChooseProfile(CpuClock.AutoIndex);
+
+        void AutoCapOpening(object sender, EventArgs e)
+        {
+            int max = AutoMax;
+            foreach (ToolStripItem item in autoCapMenu.DropDownItems)
+                if (item is ToolStripMenuItem m) m.Checked = (int)m.Tag == max;
+        }
+
+        /// <summary>Automatic mode up to the saved cap. False if it failed.</summary>
+        bool ChooseAuto()
+        {
+            try
+            {
+                CpuClock.SetAuto(AutoMax);
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(SettingsKey)) k.SetValue("LastProfile", CpuClock.AutoIndex);
+                return true;
+            }
+            catch (Win32Exception e)
+            {
+                MessageBox.Show(T("自動にできませんでした（CPU のドライバー 1.0.0.5 以降が必要です）: ", "Could not switch to automatic (needs CPU driver 1.0.0.5 or later): ") + e.Message,
+                                AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+            finally
+            {
+                RefreshCpu();
+                window?.RefreshAll();
+            }
+        }
+
+        /// <summary>Save the automatic mode's cap; applies it now if the automatic mode is on.</summary>
+        bool SetAutoMax(int max)
+        {
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(SettingsKey)) k.SetValue("AutoMax", max);
+            bool on = false;
+            try { on = CpuClock.GetStatus().Auto; } catch (Win32Exception) { }
+            return on ? ChooseAuto() : true;
+        }
+
+        /// <summary>Switch to a profile (asks first for experimental ones), or to the automatic mode
+        /// (CpuClock.AutoIndex). False if cancelled or failed.</summary>
         bool ChooseProfile(int index)
         {
+            if (index == CpuClock.AutoIndex) return ChooseAuto();
             CpuClock.Profile p = profiles[index];
             bool ok = true;
             if (p.Experimental)
@@ -205,6 +284,11 @@ namespace SwitchCenter
             object v;
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(SettingsKey)) v = k?.GetValue("LastProfile");
             if (v is not int index || profiles == null) return;
+            if (index == CpuClock.AutoIndex)
+            {
+                try { CpuClock.SetAuto(AutoMax); } catch (Win32Exception) { }     // an older driver: stays at its boot profile
+                return;
+            }
             if (index < 0 || index >= profiles.Length || profiles[index].Experimental) return;
             try { CpuClock.SetProfile(index); } catch (Win32Exception) { }
         }
@@ -258,12 +342,15 @@ namespace SwitchCenter
             window?.AddSample(s);
             string temp = s.TempValid ? $"SoC {s.TempSoC}℃" : T("温度不明", "temperature unknown");
             string status = $"{s.Khz / 1000.0:0.0} MHz / {s.Mv} mV / {temp}";
+            if (s.Auto) status = T("自動 ", "Auto ") + status;
             SetTip(s.Throttled ? status + T(" / 温度で制限中", " / thermal limit") : status);
             header.Text = s.Throttled ? status + T("（温度で標準に制限中）", " (held at standard: too hot)") : status;
             boldFont ??= new Font(menu.Font, FontStyle.Bold);
+            autoItem.Visible = autoCapMenu.Visible = s.AutoSupported;
+            autoItem.Checked = s.Auto;
             for (int i = 0; i < profileItems.Length; i++)
             {
-                profileItems[i].Checked = i == s.Requested;
+                profileItems[i].Checked = !s.Auto && i == s.Requested;
                 profileItems[i].Font = i == s.Active ? boldFont : menu.Font;
             }
             bool experimental = profiles != null && s.Active >= 0 && s.Active < profiles.Length && profiles[s.Active].Experimental;

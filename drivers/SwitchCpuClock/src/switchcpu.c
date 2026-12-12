@@ -24,6 +24,22 @@
  * 893 mV): at idle that saves about 0.7 W (measured 2026-11-26). The profile
  * the user chose comes back when the display is on or dimmed again. Registry
  * Parameters\ScreenOffLowPower = 0 turns this off (read at start).
+ *
+ * v5: automatic mode (IOCTL_SWCPU_SET_AUTO), a load-based governor. Every
+ * 100 ms the per-CPU idle time (SystemProcessorPerformanceInformation) gives
+ * the load of the busiest core (all four share PLLX). Two samples in a row
+ * >= 85 %: straight to the cap. Otherwise proportional: up to the lowest
+ * profile that would run the last two samples at <= 70 %; down (once 5
+ * samples, 0.5 s, were taken at the current clock) to the lowest profile that
+ * would run their average at <= 60 %. (1.0.0.5 stepped down one profile after
+ * 5 samples in a row below 30 %, which one small spike kept resetting: 4-6 s
+ * to come down from 1420.8 MHz on hardware.) It runs between profile 0 and the
+ * cap the user chose; the thermal guard lowers the cap to the default profile,
+ * and with the display off profile 0 is held as before. Only the table
+ * profiles and the same safe switch sequence are used; a change costs a few
+ * ms (one or two MAX77621 writes with 2 ms settle, PLLX relock ~100s of us).
+ * While automatic, per-change registry traces are replaced by a summary every
+ * 10 s.
  */
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -56,6 +72,27 @@
 #define RESUME_C              70
 #define DEFAULT_PROFILE       1
 #define SCREEN_OFF_PROFILE    0
+#define AUTO_TICK_MS          100
+#define AUTO_JUMP_PCT         85     /* busiest core, two samples in a row at or above: to the cap */
+#define AUTO_UP_TARGET_PCT    70     /* up: lowest profile that runs the load at or below this */
+#define AUTO_DOWN_TARGET_PCT  60     /* down: the same, lower target = hysteresis */
+#define AUTO_WINDOW           5      /* samples at the current clock before going down (0.5 s) */
+#define AUTO_RETRY_MS         1000   /* after a failed change */
+#define AUTO_TRACE_MS         10000
+#define AUTO_MAX_CPUS         8
+
+/* SystemProcessorPerformanceInformation (class 8), one entry per CPU. */
+typedef struct _SWCPU_PROC_TIMES {
+    LARGE_INTEGER IdleTime;
+    LARGE_INTEGER KernelTime;   /* includes IdleTime */
+    LARGE_INTEGER UserTime;
+    LARGE_INTEGER DpcTime;
+    LARGE_INTEGER InterruptTime;
+    ULONG InterruptCount;
+} SWCPU_PROC_TIMES;
+
+NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG SystemInformationClass, PVOID SystemInformation,
+                                                 ULONG SystemInformationLength, PULONG ReturnLength);
 
 typedef struct _CPU_PROFILE {
     ULONG N;
@@ -98,6 +135,20 @@ typedef struct _SWCPU_DEVICE {
     BOOLEAN DisplayOff;
     BOOLEAN ScreenOffLowPower;
     ULONG ScreenOffSwitches;
+    BOOLEAN Auto;           /* v5 governor */
+    ULONG AutoMax;
+    ULONG AutoHist[AUTO_WINDOW];    /* LoadMax samples taken at the current clock */
+    ULONG AutoHistCount;
+    ULONG AutoPrevLoad;     /* previous LoadMax sample */
+    ULONG AutoHoldMs;       /* only after a failed change */
+    ULONG AutoTraceMs;
+    ULONG GuardMs;          /* time since the last thermal guard run */
+    ULONG LoadMax;
+    ULONG LoadAvg;
+    ULONG LoadCpus;         /* 0 until a first sample is stored */
+    LONGLONG PrevIdle[AUTO_MAX_CPUS];
+    LONGLONG PrevTotal[AUTO_MAX_CPUS];
+    ULONG TimerPeriod;      /* ms the timer was last armed with */
 } SWCPU_DEVICE, *PSWCPU_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWCPU_DEVICE, SwCpuGetDevice)
 
@@ -326,7 +377,9 @@ static NTSTATUS SwCpuRelockPllx(PSWCPU_DEVICE Dev, ULONG N)
     SwCpuWriteCar(Dev, CAR_CCLK_BURST_POLICY, OldPolicy);
     KeStallExecutionProcessor(10);
     KeLowerIrql(OldIrql);
-    SwCpuTrace(L"LastLockSpins", Spin);
+    if (!Dev->Auto) {
+        SwCpuTrace(L"LastLockSpins", Spin);
+    }
     return Locked ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
 }
 
@@ -361,10 +414,12 @@ static NTSTATUS SwCpuApply(PSWCPU_DEVICE Dev, ULONG Index)
         (VOID)SwCpuSetVoltage(Dev, Target->Mv);
     }
     ++Dev->Switches;
-    SwCpuTrace(L"Switches", Dev->Switches);
-    SwCpuTrace(L"ActiveProfile", Index);
-    SwCpuTrace(L"CurrentKhz", SwCpuPllxKhz(SwCpuReadCar(Dev, CAR_PLLX_BASE)));
-    SwCpuTrace(L"CurrentMv", SwCpuReadMv(Dev));
+    if (!Dev->Auto) {       /* v5: the governor writes a summary every 10 s instead */
+        SwCpuTrace(L"Switches", Dev->Switches);
+        SwCpuTrace(L"ActiveProfile", Index);
+        SwCpuTrace(L"CurrentKhz", SwCpuPllxKhz(SwCpuReadCar(Dev, CAR_PLLX_BASE)));
+        SwCpuTrace(L"CurrentMv", SwCpuReadMv(Dev));
+    }
     return STATUS_SUCCESS;
 
 Fail:
@@ -415,12 +470,162 @@ static NTSTATUS SwCpuReadFanTemps(PSWCPU_DEVICE Dev, PUCHAR Remote, PUCHAR Local
 }
 
 /* v4: the profile to run now: the user's choice, or the lowest one while the display is off. */
+static BOOLEAN SwCpuScreenOffHold(PSWCPU_DEVICE Dev)
+{
+    return Dev->DisplayOff && Dev->ScreenOffLowPower;
+}
+
+/* v5: highest profile the governor may use now. */
+static ULONG SwCpuAutoCap(PSWCPU_DEVICE Dev)
+{
+    return (Dev->Throttled && Dev->AutoMax > DEFAULT_PROFILE) ? DEFAULT_PROFILE : Dev->AutoMax;
+}
+
 static ULONG SwCpuWanted(PSWCPU_DEVICE Dev)
 {
-    if (Dev->DisplayOff && Dev->ScreenOffLowPower) {
+    LONG Active;
+
+    if (SwCpuScreenOffHold(Dev)) {
         return SCREEN_OFF_PROFILE;
     }
+    if (Dev->Auto) {        /* v5: keep what the governor runs, within the cap */
+        Active = SwCpuActiveProfile(Dev);
+        if (Active < 0) {
+            Active = DEFAULT_PROFILE;
+        }
+        return min((ULONG)Active, SwCpuAutoCap(Dev));
+    }
     return (ULONG)Dev->Requested;
+}
+
+/* v5: load of the busiest CPU and of all CPUs since the last call, percent.
+ * FALSE for the first call (no baseline yet) or if the query fails. */
+static BOOLEAN SwCpuSampleLoad(PSWCPU_DEVICE Dev)
+{
+    SWCPU_PROC_TIMES Times[AUTO_MAX_CPUS];
+    ULONG Bytes = 0, Cpus, Index, Max = 0;
+    LONGLONG SumBusy = 0, SumTotal = 0;
+    BOOLEAN Valid;
+    NTSTATUS Status;
+
+    RtlZeroMemory(Times, sizeof(Times));
+    Status = ZwQuerySystemInformation(8 /* SystemProcessorPerformanceInformation */, Times, sizeof(Times), &Bytes);
+    if (!NT_SUCCESS(Status) || Bytes < sizeof(Times[0])) {
+        Dev->LoadCpus = 0;
+        return FALSE;
+    }
+    Cpus = min(Bytes / (ULONG)sizeof(Times[0]), AUTO_MAX_CPUS);
+    Valid = (Dev->LoadCpus == Cpus);
+    for (Index = 0; Index < Cpus; ++Index) {
+        LONGLONG Idle = Times[Index].IdleTime.QuadPart;
+        LONGLONG Total = Times[Index].KernelTime.QuadPart + Times[Index].UserTime.QuadPart;
+        if (Valid) {
+            LONGLONG DIdle = Idle - Dev->PrevIdle[Index], DTotal = Total - Dev->PrevTotal[Index], Busy;
+            /* A CPU that slept through the whole window may not be charged yet: count it idle. */
+            Busy = (DTotal > 0 && DIdle < DTotal) ? DTotal - max(DIdle, 0) : 0;
+            if (DTotal > 0) {
+                Max = max(Max, (ULONG)(Busy * 100 / DTotal));
+                SumBusy += Busy;
+                SumTotal += DTotal;
+            }
+        }
+        Dev->PrevIdle[Index] = Idle;
+        Dev->PrevTotal[Index] = Total;
+    }
+    Dev->LoadCpus = Cpus;
+    if (!Valid) {
+        return FALSE;
+    }
+    Dev->LoadMax = min(Max, 100);
+    Dev->LoadAvg = SumTotal > 0 ? (ULONG)min(SumBusy * 100 / SumTotal, 100) : 0;
+    return TRUE;
+}
+
+static ULONG SwCpuProfileKhz(ULONG Index)
+{
+    return OSC_KHZ * SwCpuProfiles[Index].N / PLLX_M;
+}
+
+/* v6: lowest profile that runs Load % at CurrentKhz at or below Target % (at most Cap). */
+static ULONG SwCpuProfileFor(ULONG CurrentKhz, ULONG Load, ULONG TargetPct, ULONG Cap)
+{
+    ULONG Need = (ULONG)((ULONGLONG)CurrentKhz * Load / TargetPct), Index;
+
+    for (Index = 0; Index < Cap; ++Index) {
+        if (SwCpuProfileKhz(Index) >= Need) {
+            break;
+        }
+    }
+    return Index;
+}
+
+/* Forget the window: it was taken at another clock. The previous sample is
+ * kept, so a load that stays busy after a step up still reaches the jump. */
+static VOID SwCpuAutoReset(PSWCPU_DEVICE Dev)
+{
+    Dev->AutoHistCount = 0;
+}
+
+/* v5/v6: one governor step. Caller holds Dev->Lock, PASSIVE_LEVEL, Dev->Auto set. */
+static VOID SwCpuGovern(PSWCPU_DEVICE Dev, ULONG ElapsedMs)
+{
+    ULONG Cap = SwCpuAutoCap(Dev), Current, Target, Load, Khz, Index, Sum = 0;
+    LONG Active;
+
+    if (!SwCpuSampleLoad(Dev)) {
+        return;
+    }
+    Load = Dev->LoadMax;
+    Active = SwCpuActiveProfile(Dev);
+    Current = (Active < 0) ? DEFAULT_PROFILE : (ULONG)Active;
+    Khz = SwCpuProfileKhz(Current);
+    Target = Current;
+    Dev->AutoHist[Dev->AutoHistCount % AUTO_WINDOW] = Load;
+    ++Dev->AutoHistCount;
+    if (Current > Cap) {
+        Target = Cap;                           /* guard just engaged or the cap was lowered */
+    } else if (Dev->AutoHoldMs > ElapsedMs) {
+        Dev->AutoHoldMs -= ElapsedMs;           /* the last change failed */
+    } else {
+        Dev->AutoHoldMs = 0;
+        if (Load >= AUTO_JUMP_PCT && Dev->AutoPrevLoad >= AUTO_JUMP_PCT) {
+            Target = Cap;                       /* busy for about 0.2 s: no steps */
+        } else {
+            Target = SwCpuProfileFor(Khz, (Load + Dev->AutoPrevLoad) / 2, AUTO_UP_TARGET_PCT, Cap);
+            if (Target <= Current) {
+                Target = Current;
+                if (Dev->AutoHistCount >= AUTO_WINDOW) {
+                    for (Index = 0; Index < AUTO_WINDOW; ++Index) {
+                        Sum += Dev->AutoHist[Index];
+                    }
+                    Target = min(Current, SwCpuProfileFor(Khz, Sum / AUTO_WINDOW, AUTO_DOWN_TARGET_PCT, Cap));
+                }
+            }
+        }
+    }
+    Dev->AutoPrevLoad = Load;
+    if (Target != Current || Active < 0) {
+        if (NT_SUCCESS(SwCpuApply(Dev, Target))) {
+            SwCpuAutoReset(Dev);
+        } else {
+            Dev->AutoHoldMs = AUTO_RETRY_MS;    /* do not retry every tick */
+        }
+    }
+}
+
+static VOID SwCpuAutoTrace(PSWCPU_DEVICE Dev)
+{
+    SwCpuTrace(L"Switches", Dev->Switches);
+    SwCpuTrace(L"ActiveProfile", (ULONG)SwCpuActiveProfile(Dev));
+    SwCpuTrace(L"CurrentKhz", SwCpuPllxKhz(SwCpuReadCar(Dev, CAR_PLLX_BASE)));
+    SwCpuTrace(L"LoadMax", Dev->LoadMax);
+    SwCpuTrace(L"LoadAvg", Dev->LoadAvg);
+}
+
+/* v5: the timer period: 100 ms while the governor runs, else the 1 s guard. */
+static ULONG SwCpuTimerPeriod(PSWCPU_DEVICE Dev)
+{
+    return (Dev->Auto && !SwCpuScreenOffHold(Dev)) ? AUTO_TICK_MS : GUARD_MS;
 }
 
 static ULONG SwCpuReadParam(PCWSTR Name, ULONG Default)
@@ -460,6 +665,11 @@ NTSTATUS SwCpuDisplayStateCallback(LPCGUID Setting, PVOID Value, ULONG Length, P
                 (VOID)SwCpuApply(Dev, SwCpuWanted(Dev));
                 SwCpuTrace(L"ScreenOffSwitches", ++Dev->ScreenOffSwitches);
             }
+            /* v5: the governor ticks every 100 ms again once the display is back. */
+            if (Dev->Auto && !Off && Dev->Timer != NULL && !Dev->Stopping) {
+                Dev->TimerPeriod = AUTO_TICK_MS;
+                WdfTimerStart(Dev->Timer, WDF_REL_TIMEOUT_IN_MS(AUTO_TICK_MS));
+            }
         }
         WdfWaitLockRelease(Dev->Lock);
     }
@@ -471,8 +681,15 @@ VOID SwCpuEvtTimer(WDFTIMER Timer)
     PSWCPU_DEVICE Dev = SwCpuGetDevice(SwCpuGetTimer(Timer)->Device);
     UCHAR Local = 0, Remote = 0;
     NTSTATUS Status;
+    ULONG Elapsed, Period;
 
     WdfWaitLockAcquire(Dev->Lock, NULL);
+    Elapsed = Dev->TimerPeriod ? Dev->TimerPeriod : GUARD_MS;
+    Dev->GuardMs += Elapsed;
+    if (Dev->GuardMs < GUARD_MS) {
+        goto Govern;                            /* v5: the guard still runs once a second */
+    }
+    Dev->GuardMs = 0;
     if (Dev->Sensor != NULL) {
         Status = SwCpuReadReg(Dev->Sensor, TMP451_REMOTE, &Remote);
         if (NT_SUCCESS(Status)) {
@@ -490,19 +707,36 @@ VOID SwCpuEvtTimer(WDFTIMER Timer)
         Dev->TempValid = FALSE;
         ++Dev->SensorFailures;
     }
+    /* v5: in automatic mode the guard engages at any profile, so the governor's cap drops at once. */
     if (!Dev->Throttled && (Dev->SensorFailures >= 3 || (Dev->TempValid && Dev->TempSoC >= THROTTLE_C)) &&
-        SwCpuActiveProfile(Dev) > DEFAULT_PROFILE) {
+        (Dev->Auto || SwCpuActiveProfile(Dev) > DEFAULT_PROFILE)) {
         Dev->Throttled = TRUE;
         SwCpuTrace(L"ThrottleTemp", Dev->TempSoC);
-        (VOID)SwCpuApply(Dev, DEFAULT_PROFILE);
+        if (SwCpuActiveProfile(Dev) != (LONG)min(SwCpuWanted(Dev), DEFAULT_PROFILE)) {
+            (VOID)SwCpuApply(Dev, min(SwCpuWanted(Dev), DEFAULT_PROFILE));
+        }
     } else if (Dev->Throttled && Dev->TempValid && Dev->TempSoC < RESUME_C) {
         Dev->Throttled = FALSE;
-        (VOID)SwCpuApply(Dev, SwCpuWanted(Dev));
+        if (!Dev->Auto) {                       /* the governor raises it by load */
+            (VOID)SwCpuApply(Dev, SwCpuWanted(Dev));
+        }
     }
     SwCpuTrace(L"Throttled", Dev->Throttled);
+
+Govern:
+    if (Dev->Auto && !SwCpuScreenOffHold(Dev) && !Dev->Stopping && Dev->Car != NULL && Dev->Pmic != NULL) {
+        SwCpuGovern(Dev, Elapsed);
+        Dev->AutoTraceMs += Elapsed;
+        if (Dev->AutoTraceMs >= AUTO_TRACE_MS) {
+            Dev->AutoTraceMs = 0;
+            SwCpuAutoTrace(Dev);
+        }
+    }
+    Period = SwCpuTimerPeriod(Dev);
+    Dev->TimerPeriod = Period;
     WdfWaitLockRelease(Dev->Lock);
     if (!Dev->Stopping) {
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(GUARD_MS));    /* one-shot passive timer, re-armed */
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(Period));    /* one-shot passive timer, re-armed */
     }
 }
 
@@ -519,11 +753,14 @@ VOID SwCpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
     WdfWaitLockAcquire(Dev->Lock, NULL);
     switch (Code) {
     case IOCTL_SWCPU_GET_STATUS: {
-        SWCPU_STATUS *Out;
-        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*Out), (PVOID *)&Out, NULL);
+        SWCPU_STATUS Full, *Out = &Full;
+        PVOID Buffer;
+        size_t Length = 0;
+        /* v5: version 2 is longer; a version 1 caller's 48 bytes get the first part. */
+        Status = WdfRequestRetrieveOutputBuffer(Request, SWCPU_STATUS_V1_SIZE, &Buffer, &Length);
         if (NT_SUCCESS(Status)) {
             RtlZeroMemory(Out, sizeof(*Out));
-            Out->Version = 1;
+            Out->Version = 2;
             Out->CurrentKhz = SwCpuPllxKhz(SwCpuReadCar(Dev, CAR_PLLX_BASE));
             Out->CurrentMv = SwCpuReadMv(Dev);
             Out->ActiveProfile = SwCpuActiveProfile(Dev);
@@ -535,7 +772,12 @@ VOID SwCpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
             Out->ProfileCount = PROFILE_COUNT;
             Out->Switches = Dev->Switches;
             Out->LastError = (ULONG)Dev->LastError;
-            Info = sizeof(*Out);
+            Out->Auto = Dev->Auto;
+            Out->AutoMax = Dev->AutoMax;
+            Out->LoadMax = Dev->LoadMax;
+            Out->LoadAvg = Dev->LoadAvg;
+            Info = min(Length, sizeof(*Out));
+            RtlCopyMemory(Buffer, Out, Info);
         }
         break;
     }
@@ -562,10 +804,49 @@ VOID SwCpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
             Status = STATUS_INVALID_PARAMETER;
         }
         if (NT_SUCCESS(Status)) {
+            if (Dev->Auto) {
+                Dev->Auto = FALSE;              /* v5: a fixed choice ends automatic mode */
+                SwCpuTrace(L"Auto", 0);
+            }
             Dev->Requested = (LONG)In->Profile;
             SwCpuTrace(L"RequestedProfile", In->Profile);
             /* While throttled, a faster profile waits for the guard to release it. */
             /* v4: while the display is off the lowest profile stays; the choice applies when it comes on. */
+            if (!Dev->Throttled || SwCpuWanted(Dev) <= DEFAULT_PROFILE) {
+                Status = SwCpuApply(Dev, SwCpuWanted(Dev));
+            }
+        }
+        break;
+    }
+    case IOCTL_SWCPU_SET_AUTO: {
+        SWCPU_SET_AUTO_INPUT *In;
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(*In), (PVOID *)&In, NULL);
+        if (NT_SUCCESS(Status) && In->Enable && (In->MaxProfile < 1 || In->MaxProfile >= PROFILE_COUNT)) {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        if (NT_SUCCESS(Status) && In->Enable) {
+            Dev->AutoMax = In->MaxProfile;
+            SwCpuAutoReset(Dev);
+            Dev->AutoPrevLoad = 0;
+            Dev->AutoHoldMs = 0;
+            Dev->AutoTraceMs = 0;
+            Dev->LoadCpus = 0;                  /* new baseline at the next tick */
+            Dev->Auto = TRUE;
+            SwCpuTrace(L"Auto", 1);
+            SwCpuTrace(L"AutoMax", Dev->AutoMax);
+            if (SwCpuActiveProfile(Dev) != (LONG)SwCpuWanted(Dev)) {
+                Status = SwCpuApply(Dev, SwCpuWanted(Dev));     /* above the new cap: down now */
+            }
+            (VOID)SwCpuSampleLoad(Dev);
+            if (Dev->Timer != NULL && !Dev->Stopping && !SwCpuScreenOffHold(Dev)) {
+                Dev->TimerPeriod = AUTO_TICK_MS;
+                WdfTimerStart(Dev->Timer, WDF_REL_TIMEOUT_IN_MS(AUTO_TICK_MS));
+            }
+        } else if (NT_SUCCESS(Status)) {
+            if (Dev->Auto) {
+                Dev->Auto = FALSE;
+                SwCpuTrace(L"Auto", 0);
+            }
             if (!Dev->Throttled || SwCpuWanted(Dev) <= DEFAULT_PROFILE) {
                 Status = SwCpuApply(Dev, SwCpuWanted(Dev));
             }
@@ -676,6 +957,7 @@ NTSTATUS SwCpuEvtSelfManagedIoInit(WDFDEVICE Device)
         SwCpuGetTimer(Dev->Timer)->Device = Device;
     }
     Dev->Stopping = FALSE;
+    Dev->TimerPeriod = GUARD_MS;
     WdfTimerStart(Dev->Timer, WDF_REL_TIMEOUT_IN_MS(GUARD_MS));
 
     /* v4: lowest profile while the display is off. Not under Dev->Lock: the callback takes it. */
@@ -704,6 +986,7 @@ VOID SwCpuEvtSelfManagedIoCleanup(WDFDEVICE Device)
         WdfTimerStop(Dev->Timer, TRUE);
     }
     WdfWaitLockAcquire(Dev->Lock, NULL);
+    Dev->Auto = FALSE;
     if (Dev->Car != NULL && Dev->Pmic != NULL && SwCpuActiveProfile(Dev) != DEFAULT_PROFILE) {
         (VOID)SwCpuApply(Dev, DEFAULT_PROFILE);    /* leave the UEFI default behind */
     }
@@ -774,7 +1057,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwCpuParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwCpuParamsPath);
     }
-    SwCpuTrace(L"DriverVersion", 4);
+    SwCpuTrace(L"DriverVersion", 6);
     WDF_DRIVER_CONFIG_INIT(&Config, SwCpuEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

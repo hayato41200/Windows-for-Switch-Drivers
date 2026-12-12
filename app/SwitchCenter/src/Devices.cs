@@ -34,13 +34,19 @@ namespace SwitchCenter
     static class CpuClock
     {
         const string Device = @"\\.\SwitchCpu";
-        const uint GetStatusCode = 0x00226000, GetProfilesCode = 0x00226004, SetProfileCode = 0x0022A008;
+        const uint GetStatusCode = 0x00226000, GetProfilesCode = 0x00226004, SetProfileCode = 0x0022A008, SetAutoCode = 0x0022A00C;
         public const int FlagExperimental = 1, FlagDefault = 2;
+        /// <summary>Profile "index" that stands for the automatic (load-based) mode in the UI.</summary>
+        public const int AutoIndex = -1;
 
         public sealed class Status
         {
-            public int Khz, Mv, Active, Requested, TempSoC, TempBoard, Switches;
+            public int Version, Khz, Mv, Active, Requested, TempSoC, TempBoard, Switches;
             public bool Throttled, TempValid;
+            // switchcpu 1.0.0.5 (status version 2): automatic mode
+            public bool Auto;
+            public int AutoMax, LoadMax, LoadAvg;
+            public bool AutoSupported => Version >= 2;
         }
 
         public sealed class Profile
@@ -52,12 +58,14 @@ namespace SwitchCenter
 
         public static Status GetStatus()
         {
-            byte[] b = Native.Ioctl(Device, GetStatusCode, null, 48);
+            byte[] b = Native.Ioctl(Device, GetStatusCode, null, 64);     // an older driver fills the first 48 bytes
             return new Status
             {
+                Version = Native.I32(b, 0),
                 Khz = Native.I32(b, 1), Mv = Native.I32(b, 2), Active = Native.I32(b, 3), Requested = Native.I32(b, 4),
                 Throttled = Native.I32(b, 5) != 0, TempSoC = Native.I32(b, 6), TempBoard = Native.I32(b, 7),
                 TempValid = Native.I32(b, 8) != 0, Switches = Native.I32(b, 10),
+                Auto = Native.I32(b, 12) != 0, AutoMax = Native.I32(b, 13), LoadMax = Native.I32(b, 14), LoadAvg = Native.I32(b, 15),
             };
         }
 
@@ -72,6 +80,16 @@ namespace SwitchCenter
         }
 
         public static void SetProfile(int index) => Native.Ioctl(Device, SetProfileCode, BitConverter.GetBytes(index), 0);
+
+        /// <summary>Automatic mode between the lowest profile and <paramref name="maxProfile"/> (1..count-1).
+        /// SetProfile ends it. Needs switchcpu 1.0.0.5.</summary>
+        public static void SetAuto(int maxProfile)
+        {
+            byte[] input = new byte[8];
+            BitConverter.GetBytes(1).CopyTo(input, 0);
+            BitConverter.GetBytes(maxProfile).CopyTo(input, 4);
+            Native.Ioctl(Device, SetAutoCode, input, 0);
+        }
     }
 
     /// <summary>switchfan.sys v2 (\\.\SwitchBacklight): brightness 8..255 and the display state.</summary>
