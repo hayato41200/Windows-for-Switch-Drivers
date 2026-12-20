@@ -1,3 +1,30 @@
+diff --git a/meson.build b/meson.build
+index 59d30c8..14ab22d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2145,7 +2145,12 @@ if host_machine.system() == 'windows'
+   dep_version = cpp.find_library('version')
+ endif
+ 
+-dep_elf = dependency('libelf', required : false)
++# libelf (LGPL) is only for NVK's CUDA binary import, which the Windows build leaves out.
++if with_platform_windows
++  dep_elf = null_dep
++else
++  dep_elf = dependency('libelf', required : false)
++endif
+ if not with_platform_windows and not dep_elf.found()
+   dep_elf = cc.find_library('elf', required : false)
+ endif
+@@ -2153,7 +2158,7 @@ if dep_elf.found()
+   pre_args += '-DUSE_LIBELF'
+ elif with_gallium_radeonsi and with_gfx_compute
+   error('Gallium driver radeonsi requires libelf')
+-elif with_nouveau_vk
++elif with_nouveau_vk and not with_platform_windows
+   error('NVK requires libelf')
+ endif
+ 
 diff --git a/src/compiler/clc/mesa_clc.c b/src/compiler/clc/mesa_clc.c
 index 6b910ed..8a39bff 100644
 --- a/src/compiler/clc/mesa_clc.c
@@ -30,7 +57,7 @@ index e766da1..4559c3f 100644
  };
 +#endif
 diff --git a/src/nouveau/meson.build b/src/nouveau/meson.build
-index de6d458..15b35f1 100644
+index de6d458..4c10f62 100644
 --- a/src/nouveau/meson.build
 +++ b/src/nouveau/meson.build
 @@ -3,7 +3,11 @@
@@ -46,11 +73,31 @@ index de6d458..15b35f1 100644
  if with_nouveau_vk
    subdir('rust')
    subdir('nil')
+@@ -14,7 +18,9 @@ if with_tools.contains('drm-shim')
+ endif
+ 
+ if with_nouveau_vk
+-  subdir('cubin')
++  if host_machine.system() != 'windows'
++    subdir('cubin')
++  endif
+   subdir('mme')
+   subdir('vulkan')
+ endif
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index 029ecbd..9a31b19 100644
+index 029ecbd..4f73627 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
-@@ -92,12 +92,6 @@ nvk_files = files(
+@@ -34,8 +34,6 @@ nvk_files = files(
+   'nvk_cmd_pool.c',
+   'nvk_cmd_pool.h',
+   'nvk_cmd_video.c',
+-  'nvk_cubin.c',
+-  'nvk_cubin.h',
+   'nvk_debug.h',
+   'nvk_descriptor_set.h',
+   'nvk_descriptor_set.c',
+@@ -92,12 +90,6 @@ nvk_files = files(
    'nvk_wsi.h',
    'layers/nvk_app_workarounds.c',
    'layers/nvk_app_workarounds.h',
@@ -63,7 +110,7 @@ index 029ecbd..9a31b19 100644
    'nvkmd/nvkmd.c',
    'nvkmd/nvkmd.h',
  )
-@@ -154,6 +148,23 @@ nvk_drirc = custom_target(
+@@ -154,6 +146,27 @@ nvk_drirc = custom_target(
    ],
  )
  
@@ -71,10 +118,14 @@ index 029ecbd..9a31b19 100644
 +  nvk_files += files(
 +    'nvkmd/swgpu/nvkmd_swgpu.h',
 +    'nvkmd/swgpu/nvkmd_swgpu.c',
++    'nvkmd/swgpu/swgpu_shader_store.c',
++    'nvkmd/swgpu/swgpu_shader_store.h',
 +    'nvkmd/swgpu/swgpu_uapi.h',
 +  )
 +else
 +  nvk_files += files(
++    'nvk_cubin.c',
++    'nvk_cubin.h',
 +    'nvkmd/nouveau/nvkmd_nouveau.h',
 +    'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
 +    'nvkmd/nouveau/nvkmd_nouveau_dev.c',
@@ -87,17 +138,29 @@ index 029ecbd..9a31b19 100644
  nvk_deps = [
    dep_libdrm,
    dep_elf,
-@@ -173,6 +184,9 @@ nvk_deps = [
+@@ -162,7 +175,6 @@ nvk_deps = [
+   idep_nir,
+   idep_nir_headers,
+   idep_mesautil,
+-  idep_nouveau_cubin,
+   idep_nouveau_mme,
+   idep_nouveau_ws,
+   idep_nvidia_headers,
+@@ -173,6 +185,13 @@ nvk_deps = [
    idep_vulkan_wsi,
    idep_vulkan_wsi_headers,
  ]
++if host_machine.system() != 'windows'
++  nvk_deps += idep_nouveau_cubin
++endif
 +if host_machine.system() == 'windows'
 +  nvk_deps += cc.find_library('cfgmgr32')
++  nvk_deps += cc.find_library('advapi32')
 +endif
  
  nvk_include_directories = [
    fs.relative_to(meson.project_build_root(), meson.current_source_dir()),
-@@ -299,6 +313,10 @@ libvulkan_nouveau = shared_library(
+@@ -299,6 +318,10 @@ libvulkan_nouveau = shared_library(
    link_whole : [libnvk],
    link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
    gnu_symbol_visibility : 'hidden',
@@ -126,10 +189,15 @@ index 58f01b0..e4f917f 100644
        goto unsupported;
     }
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 168e00a..c00164e 100644
+index 168e00a..2ba64e2 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
-@@ -662,7 +662,19 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
+  * SPDX-License-Identifier: MIT
+@@ -662,7 +663,19 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
              struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
              __push_immd(p, SUBC_NV90B5, NVA16F_WFI, 0);
           } else {
@@ -150,11 +218,29 @@ index 168e00a..c00164e 100644
              P_MTHD(p, NV90B5, LINE_LENGTH_IN);
              P_NV90B5_LINE_LENGTH_IN(p, 0);
              P_NV90B5_LINE_COUNT(p, 0);
+@@ -779,7 +792,16 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 24);
+ 
+    if (barriers & NVK_BARRIER_INVALIDATE_TEX_DATA) {
+-      if (pdev->info.cls_eng3d >= MAXWELL_A) {
++      /* SwitchWOA (W8b3 flicker): GM20B (Tegra X1) may share Kepler's problem
++       * with the _NO_WFI texture cache invalidate (stale texels: DWM composed
++       * menu tiles from 3..6 frames earlier). Use the full form unless
++       * NVK_SWR_TEX_NO_WFI=1. */
++      static int swr_tex_nowfi = -1;
++      if (swr_tex_nowfi < 0) {
++         const char *e = getenv("NVK_SWR_TEX_NO_WFI");
++         swr_tex_nowfi = e && e[0] == '1';
++      }
++      if (pdev->info.cls_eng3d >= MAXWELL_A && swr_tex_nowfi) {
+          if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
+             P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
+                .lines = LINES_ALL,
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
-index 2261c84..472d151 100644
+index 2261c84..a655488 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.h
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
-@@ -216,6 +216,12 @@ struct nvk_graphics_state {
+@@ -216,6 +216,16 @@ struct nvk_graphics_state {
     /* Needed by vk_command_buffer::dynamic_graphics_state */
     struct vk_vertex_input_state _dynamic_vi;
     struct vk_sample_locations_state _dynamic_sl;
@@ -163,15 +249,52 @@ index 2261c84..472d151 100644
 +   /* switchgpu: the root table changed since it was last uploaded and
 +    * bound as c[0] (see nvk_swgpu_flush_root_upload) */
 +   bool swgpu_root_dirty;
++   /* SwitchWOA: a constant buffer was bound / a render pass began since the
++    * last draw (see nvk_swr_draw_wait) */
++   bool swgpu_cb_bound;
++   bool swgpu_pass_begun;
 +#endif
  };
  
  struct nvk_compute_state {
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 3fbd54f..ee9bfa3 100644
+index 3fbd54f..11b806e 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -153,6 +153,15 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -140,6 +140,32 @@ nvk_mme_select_cb0(struct mme_builder *b)
+ 
+ static uint32_t nvk_mme_anti_alias_init(void);
+ 
++#ifdef _WIN32
++/* SwitchWOA (W8b3 flicker): Maxwell B bins draws in the "tiled cache". NVK
++ * never programs it, so its state is whatever the golden context holds.
++ * Method offsets from deko3d's engine_3d.def (not in clb197.h).
++ * NVK_SWR_TC: 1 = disable it at queue init, 2 = tiled cache barrier + WFI
++ * before each draw, 3 = only a WFI before each draw, 4 = WFI + texture, data
++ * and constant cache invalidate before each draw, 0/unset = leave alone.
++ * Narrower forms of 3, to find what the WFI really orders and to make it
++ * cheaper: 5 = WFI only before a draw that got a new constant buffer binding
++ * (root table included), 6 = WFI only before the first draw of a render pass,
++ * 7 = like 5, but a constant cache invalidate without WFI in its place. */
++#define SWR_TILED_CACHE_ENABLE  0x0f60
++#define SWR_TILED_CACHE_BARRIER 0x0f7c
++
++static int
++nvk_swr_tc_mode(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *e = getenv("NVK_SWR_TC");
++      mode = e ? atoi(e) : 0;
++   }
++   return mode;
++}
++#endif
++
+ VkResult
+ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+ {
+@@ -153,6 +179,20 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
        .engine_id = 0,
     });
  
@@ -184,10 +307,15 @@ index 3fbd54f..ee9bfa3 100644
 +    */
 +   P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK_WITH_FILTER);
 +
++#ifdef _WIN32
++   if (pdev->info.cls_eng3d == MAXWELL_B && nvk_swr_tc_mode() == 1)
++      __push_immd(p, SUBC_NV9097, SWR_TILED_CACHE_ENABLE, 0);
++#endif
++
     for (uint32_t mme = 0, mme_pos = 0; mme < NVK_MME_COUNT; mme++) {
        size_t size;
        uint32_t *dw = nvk_build_mme(&pdev->info, mme, &size);
-@@ -426,6 +435,22 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -426,6 +466,22 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
        .vtg_primitives_out_enable = false,
     });
  
@@ -210,7 +338,7 @@ index 3fbd54f..ee9bfa3 100644
     P_IMMD(p, NV9097, SET_POINT_SIZE, fui(1.0));
     P_IMMD(p, NV9097, SET_ATTRIBUTE_POINT_SIZE, { .enable = ENABLE_TRUE });
  
-@@ -678,8 +703,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -678,8 +734,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     P_NV9097_SET_MME_SHADOW_SCRATCH(p, NVK_MME_SCRATCH_ZERO_ADDR_LO, zero_addr);
  
     /* We leave CB0 selected by default */
@@ -229,7 +357,7 @@ index 3fbd54f..ee9bfa3 100644
  
     /* Bind CB0 to all shader groups */
     for (uint32_t group = 0; group < 5; group++) {
-@@ -738,11 +773,91 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
+@@ -738,11 +804,129 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
     BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
  }
  
@@ -280,6 +408,44 @@ index 3fbd54f..ee9bfa3 100644
 +      });
 +   }
 +   cmd->state.gfx.swgpu_root_dirty = false;
++   cmd->state.gfx.swgpu_cb_bound = true;
++}
++
++/* SwitchWOA (W8b3 flicker): see nvk_swr_tc_mode(). Called after the state of
++ * a draw has been pushed, right before the draw itself. */
++static void
++nvk_swr_draw_wait(struct nvk_cmd_buffer *cmd)
++{
++   const int mode = nvk_swr_tc_mode();
++   const bool cb_bound = cmd->state.gfx.swgpu_cb_bound;
++   const bool pass_begun = cmd->state.gfx.swgpu_pass_begun;
++
++   cmd->state.gfx.swgpu_cb_bound = false;
++   cmd->state.gfx.swgpu_pass_begun = false;
++
++   if (mode < 2 || (mode == 5 && !cb_bound) || (mode == 6 && !pass_begun) ||
++       (mode == 7 && !cb_bound))
++      return;
++
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
++   if (mode == 7) {
++      P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
++         .constant = CONSTANT_TRUE,
++      });
++      return;
++   }
++   if (mode == 2)
++      __push_immd(p, SUBC_NV9097, SWR_TILED_CACHE_BARRIER, 0);
++   __push_immd(p, SUBC_NV9097, NV9097_WAIT_FOR_IDLE, 0);
++   if (mode == 4) {
++      P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE, {
++         .lines = LINES_ALL,
++      });
++      P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES, {
++         .data = DATA_TRUE,
++         .constant = CONSTANT_TRUE,
++      });
++   }
 +}
 +
 +/* The DRAW macros write the draw parameters into CB0, which the shaders do
@@ -321,17 +487,18 @@ index 3fbd54f..ee9bfa3 100644
     const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
-@@ -812,6 +927,9 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
+@@ -812,6 +996,10 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
     }
  
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
 +#ifdef _WIN32
 +   cmd->state.gfx.swgpu_root_dirty = true;
++   cmd->state.gfx.swgpu_pass_begun = true;
 +#endif
  
     if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
         (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
-@@ -884,6 +1002,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
+@@ -884,6 +1072,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
  
     /* We need to keep the flush_root callback */
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -341,7 +508,28 @@ index 3fbd54f..ee9bfa3 100644
  
     cmd->state.gfx.shaders_dirty = ~0;
  }
-@@ -4391,9 +4512,18 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -1178,6 +1369,9 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    struct nvk_rendering_state *render = &cmd->state.gfx.render;
+ 
+    memset(render, 0, sizeof(*render));
++#ifdef _WIN32
++   cmd->state.gfx.swgpu_pass_begun = true;
++#endif
+ 
+    render->flags = pRenderingInfo->flags;
+    render->area = pRenderingInfo->renderArea;
+@@ -4385,15 +4579,29 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+       group->dirty &= ~rebind;
+    }
+ 
++#ifdef _WIN32
++   if (bound_any_cbuf)
++      cmd->state.gfx.swgpu_cb_bound = true;
++#endif
++
+    /* We bind all root descriptors last so that CONSTANT_BUFFER_SELECTOR is
+     * always left pointing at the root descriptor table.  This way draw
+     * parameters and similar MME root table updates always hit the root
      * descriptor table and not some random UBO.
      */
     if (bound_any_cbuf) {
@@ -360,17 +548,18 @@ index 3fbd54f..ee9bfa3 100644
     }
  }
  
-@@ -4404,6 +4534,9 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+@@ -4404,6 +4612,10 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
     nvk_cmd_flush_gfx_dynamic_state(cmd);
     nvk_cmd_flush_gfx_shaders(cmd);
     nvk_cmd_flush_gfx_cbufs(cmd);
 +#ifdef _WIN32
 +   nvk_swgpu_flush_root_upload(cmd);
++   nvk_swr_draw_wait(cmd);
 +#endif
  
     if (NAK_CAN_PRINTF)
        nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
-@@ -4904,6 +5037,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -4904,6 +5116,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
     if (unlikely(!vertexCount || !instanceCount))
        return;
  
@@ -380,7 +569,7 @@ index 3fbd54f..ee9bfa3 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-@@ -4931,6 +5067,11 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+@@ -4931,6 +5146,13 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
     nvk_cmd_flush_gfx_state(cmd);
  
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
@@ -388,11 +577,13 @@ index 3fbd54f..ee9bfa3 100644
 +      nvk_swgpu_set_draw_params(cmd, pVertexInfo->firstVertex, firstInstance,
 +                                draw_index);
 +      nvk_swgpu_flush_root_upload(cmd);
++      if (draw_index > 0 && nvk_swr_tc_mode() >= 5)
++         nvk_swr_draw_wait(cmd);
 +#endif
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
        P_INLINE_DATA(p, draw_index);
-@@ -5082,6 +5223,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+@@ -5082,6 +5304,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
     if (unlikely(!indexCount || !instanceCount))
        return;
  
@@ -402,13 +593,15 @@ index 3fbd54f..ee9bfa3 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
-@@ -5113,6 +5257,10 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+@@ -5113,6 +5338,12 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
        const uint32_t vertex_offset =
           pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
 +#ifdef _WIN32
 +      nvk_swgpu_set_draw_params(cmd, vertex_offset, firstInstance, draw_index);
 +      nvk_swgpu_flush_root_upload(cmd);
++      if (draw_index > 0 && nvk_swr_tc_mode() >= 5)
++         nvk_swr_draw_wait(cmd);
 +#endif
  
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
@@ -758,10 +951,20 @@ index ce217ce..8d6dc0e 100644
     *pInstance = nvk_instance_to_handle(instance);
     return VK_SUCCESS;
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
-index c66a394..39c10e0 100644
+index c66a394..20b4671 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
-@@ -31,7 +31,9 @@
+@@ -20,6 +20,9 @@
+ #include "git_sha1.h"
+ #include "util/detect_os.h"
+ #include "util/disk_cache.h"
++#ifdef _WIN32
++#include "nvkmd/swgpu/swgpu_shader_store.h"
++#endif
+ #include "util/hex.h"
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+@@ -31,7 +34,9 @@
  #include "vk_shader_module.h"
  #include "vulkan/wsi/wsi_common.h"
  
@@ -771,7 +974,7 @@ index c66a394..39c10e0 100644
  
  #include "nv_push.h"
  #include "cl90c0.h"
-@@ -145,6 +147,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -145,6 +150,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .KHR_external_fence_fd = true,
        .KHR_external_memory = true,
        .KHR_external_memory_fd = true,
@@ -781,7 +984,7 @@ index c66a394..39c10e0 100644
        .KHR_external_semaphore = true,
        .KHR_external_semaphore_fd = true,
        .KHR_format_feature_flags2 = true,
-@@ -177,7 +182,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -177,7 +185,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .KHR_pipeline_binary = true,
        .KHR_pipeline_executable_properties = true,
        .KHR_pipeline_library = true,
@@ -790,7 +993,7 @@ index c66a394..39c10e0 100644
        .KHR_present_id = true,
        .KHR_present_id2 = true,
        .KHR_present_wait = true,
-@@ -285,7 +290,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -285,7 +293,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .EXT_pipeline_robustness = true,
        .EXT_physical_device_drm = true,
        .EXT_post_depth_coverage = info->cls_eng3d >= MAXWELL_B,
@@ -799,7 +1002,18 @@ index c66a394..39c10e0 100644
        .EXT_present_timing = true,
  #endif
        .EXT_primitive_restart_index = true,
-@@ -714,7 +719,7 @@ nvk_get_device_features(const struct nv_device_info *info,
+@@ -336,8 +344,10 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .NV_shader_atomic_float16_vector = info->cls_eng3d >= TURING_A,
+       .NV_shader_sm_builtins = true,
+       .NVX_image_view_handle = info->cls_eng3d >= MAXWELL_A, /* needs true bindless descriptors */
++#ifndef _WIN32   /* needs libelf */
+       .NVX_binary_import = info->cls_eng3d >= MAXWELL_A &&
+          instance->experimental_flags & NVK_EXPERIMENTAL_DLSS,
++#endif
+       .VALVE_mutable_descriptor_type = true,
+    };
+ }
+@@ -714,7 +724,7 @@ nvk_get_device_features(const struct nv_device_info *info,
        /* VK_EXT_image_sliced_view_of_3d */
        .imageSlicedViewOf3D = true,
  
@@ -808,7 +1022,7 @@ index c66a394..39c10e0 100644
        /* VK_KHR_swapchain_maintenance1 */
        .swapchainMaintenance1 = true,
  #endif
-@@ -831,7 +836,7 @@ nvk_get_device_features(const struct nv_device_info *info,
+@@ -831,7 +841,7 @@ nvk_get_device_features(const struct nv_device_info *info,
        /* VK_NV_shader_sm_builtins */
        .shaderSMBuiltins = true,
  
@@ -817,7 +1031,18 @@ index c66a394..39c10e0 100644
        /* VK_KHR_present_id2 */
        .presentId2 = true,
  
-@@ -1514,6 +1519,8 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
+@@ -1473,6 +1483,10 @@ nvk_physical_device_init_pipeline_cache(struct nvk_physical_device *pdev)
+    memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
+    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
+ 
++#ifdef _WIN32
++   swgpu_shader_store_init(blake3, sizeof(blake3));
++#endif
++
+ #ifdef ENABLE_SHADER_CACHE
+    char renderer[10];
+    ASSERTED int len = snprintf(renderer, sizeof(renderer), "nvk_%04x",
+@@ -1514,6 +1528,8 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
        vk_loge(VK_LOG_OBJS(pdev), "Failed to query available system memory");
        return 0;
     }
@@ -826,7 +1051,7 @@ index c66a394..39c10e0 100644
  
     return ROUND_DOWN_TO(sysmem_size_B, 1 << 20);
  }
-@@ -1548,7 +1555,16 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1548,7 +1564,16 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        goto fail_nvkmd;
     }
  
@@ -844,7 +1069,7 @@ index c66a394..39c10e0 100644
         !debug_get_bool_option("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", false)) {
  #ifdef NDEBUG
        result = VK_ERROR_INCOMPATIBLE_DRIVER;
-@@ -1588,10 +1604,22 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1588,10 +1613,22 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
     struct vk_features supported_features;
     nvk_get_device_features(&nvkmd->dev_info, &supported_extensions,
                             &supported_features);
@@ -867,7 +1092,7 @@ index c66a394..39c10e0 100644
     if (nvkmd->drm.render_dev) {
        properties.drmHasRender = true;
        properties.drmRenderMajor = major(nvkmd->drm.render_dev);
-@@ -1603,6 +1631,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1603,6 +1640,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        properties.drmPrimaryMajor = major(nvkmd->drm.primary_dev);
        properties.drmPrimaryMinor = minor(nvkmd->drm.primary_dev);
     }
@@ -875,7 +1100,7 @@ index c66a394..39c10e0 100644
  
     result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                      &supported_extensions,
-@@ -1632,6 +1661,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1632,6 +1670,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
                           "Failed to query total system memory");
        goto fail_disk_cache;
     }
@@ -884,7 +1109,7 @@ index c66a394..39c10e0 100644
  
     if (pdev->info.vram_size_B > 0) {
        uint32_t vram_heap_idx = pdev->mem_heap_count++;
-@@ -1717,7 +1748,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1717,7 +1757,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        .queue_flags = VK_QUEUE_GRAPHICS_BIT |
                       VK_QUEUE_COMPUTE_BIT |
                       VK_QUEUE_TRANSFER_BIT |
@@ -907,6 +1132,108 @@ index 69cbe03..774729d 100644
  #define NVK_USE_WSI_PLATFORM
  #endif
  
+diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+index 0b543a6..e70cb62 100644
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -13,8 +13,10 @@
+ #include "nv_push.h"
+ 
+ #include "nv_push_cl9039.h"
++#include <stdlib.h>
+ #include "nv_push_cl9097.h"
+ #include "nv_push_cl90b5.h"
++#include "nv_push_cla097.h"
+ #include "nv_push_cla0c0.h"
+ #include "cla1c0.h"
+ #include "nv_push_clc3c0.h"
+@@ -362,6 +364,48 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   /* SwitchWOA (W8b3 flicker): on Windows, processes share textures (an app's
++    * swap chain buffer that dwm.exe composes) with no acquire barrier and no
++    * implicit sync, so dwm's texture / L1 caches can still hold texels of the
++    * previous frame when the app has rewritten the memory on its own channel.
++    * Invalidate them before each submission's command buffers.
++    * NVK_SWR_NO_SUBMIT_INV=1 turns it off. */
++   if (submit->command_buffer_count > 0 &&
++       (queue->engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE))) {
++      static int swr_inv = -1;
++      if (swr_inv < 0) {
++         const char *e = getenv("NVK_SWR_NO_SUBMIT_INV");
++         swr_inv = !(e && e[0] == '1');
++      }
++      if (swr_inv) {
++         uint32_t inv_data[16];
++         struct nv_push inv;
++         nv_push_init(&inv, inv_data, 16,
++                      nvk_queue_subchannels_from_engines(queue->engines));
++         struct nv_push *p = &inv;
++         if (queue->engines & NVKMD_ENGINE_3D) {
++            P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE, {
++               .lines = LINES_ALL,
++            });
++            P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES, {
++               .data = DATA_TRUE,
++               .constant = CONSTANT_TRUE,
++            });
++         } else {
++            P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE, {
++               .lines = LINES_ALL,
++            });
++            P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES, {
++               .data = DATA_TRUE,
++               .constant = CONSTANT_TRUE,
++            });
++         }
++         result = nvk_queue_push(queue, p);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++   }
++
+    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+       struct nvk_cmd_buffer *cmd =
+          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index f0680fb..170c5e6 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -1687,3 +1687,33 @@ const struct vk_device_shader_ops nvk_device_shader_ops = {
+    .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
+    .cmd_bind_shaders = nvk_cmd_bind_shaders,
+ };
++
++#ifdef _WIN32
++/* Pipeline creation with its time in the SWGPU_TRACE file (only slow ones). */
++#include "nvkmd/swgpu/swgpu_shader_store.h"
++#include "vk_common_entrypoints.h"
++#include "nvk_entrypoints.h"
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
++                            const VkGraphicsPipelineCreateInfo *infos,
++                            const VkAllocationCallbacks *alloc, VkPipeline *pipelines)
++{
++   const struct swgpu_timer t = swgpu_timer_start();
++   VkResult r = vk_common_CreateGraphicsPipelines(device, cache, count, infos, alloc, pipelines);
++   swgpu_timer_note(&t, r == VK_PIPELINE_COMPILE_REQUIRED ? "graphics pipeline (not cached)" : "graphics pipeline",
++                    count ? infos[0].stageCount : 0, count ? vk_graphics_pipeline_create_flags(&infos[0]) : 0);
++   return r;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
++                           const VkComputePipelineCreateInfo *infos,
++                           const VkAllocationCallbacks *alloc, VkPipeline *pipelines)
++{
++   const struct swgpu_timer t = swgpu_timer_start();
++   VkResult r = vk_common_CreateComputePipelines(device, cache, count, infos, alloc, pipelines);
++   swgpu_timer_note(&t, "compute pipeline", count, count ? vk_compute_pipeline_create_flags(&infos[0]) : 0);
++   return r;
++}
++#endif
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
 index ae36a88..6e0953e 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
@@ -1013,10 +1340,10 @@ index 06f602f..6a4514a 100644
        dev_t primary_dev;
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
 new file mode 100644
-index 0000000..3fdea01
+index 0000000..b41af67
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
-@@ -0,0 +1,1641 @@
+@@ -0,0 +1,1754 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -1030,6 +1357,7 @@ index 0000000..3fdea01
 + * fence) plus Mesa's emulated timeline on top of it.
 + */
 +#include "nvkmd_swgpu.h"
++#include "swgpu_shader_store.h"
 +#include "util/cache_ops.h"
 +
 +#include "util/os_misc.h"
@@ -1050,9 +1378,22 @@ index 0000000..3fdea01
 +
 +#include <stdarg.h>
 +
-+static FILE *swgpu_trace_f;
-+static int swgpu_trace_state;   /* 0 unknown, 1 on, 2 off */
-+static SRWLOCK swgpu_trace_lock = SRWLOCK_INIT;
++#include "swgpu_alog.h"
++
++static HANDLE swgpu_trace_f = INVALID_HANDLE_VALUE;
++static INIT_ONCE swgpu_trace_once = INIT_ONCE_STATIC_INIT;
++static bool swgpu_trace_on, swgpu_trace_quiet;
++
++static void
++swgpu_trace_write(const char *data, DWORD size)
++{
++   DWORD n;
++   WriteFile(swgpu_trace_f, data, size, &n, NULL);
++}
++
++/* Written by a thread pool callback: submitting must not wait for the disk. */
++static char swgpu_trace_buf[2][ALOG_SIZE];
++static struct alog swgpu_trace_log = { .lock = SRWLOCK_INIT, .write = swgpu_trace_write, .buf = swgpu_trace_buf };
 +
 +static void swgpu_trace(const char *fmt, ...);
 +
@@ -1113,32 +1454,66 @@ index 0000000..3fdea01
 +      fp = next;
 +   }
 +#endif
++   alog_wait(&swgpu_trace_log, 2000);
 +   return EXCEPTION_CONTINUE_SEARCH;
++}
++
++static BOOL CALLBACK
++swgpu_trace_open(PINIT_ONCE once, PVOID param, PVOID *ctx)
++{
++   const char *path = getenv("SWGPU_TRACE");
++   const char *quiet = getenv("SWGPU_TRACE_QUIET");
++   HMODULE mod;
++   swgpu_trace_quiet = quiet && quiet[0] == '1';
++   if (!path || !path[0])
++      return TRUE;
++   swgpu_trace_f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, NULL);
++   if (swgpu_trace_f == INVALID_HANDLE_VALUE)
++      return TRUE;
++   /* the exception handler is never removed */
++   GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                      (LPCSTR)(uintptr_t)swgpu_veh, &mod);
++   swgpu_trace_on = true;
++   AddVectoredExceptionHandler(1, swgpu_veh);
++   return TRUE;
 +}
 +
 +static void
 +swgpu_trace(const char *fmt, ...)
 +{
-+   if (swgpu_trace_state == 2)
++   char line[1024];
++   va_list va;
++   InitOnceExecuteOnce(&swgpu_trace_once, swgpu_trace_open, NULL, NULL);
++   if (!swgpu_trace_on)
 +      return;
-+   AcquireSRWLockExclusive(&swgpu_trace_lock);
-+   if (swgpu_trace_state == 0) {
-+      const char *path = getenv("SWGPU_TRACE");
-+      swgpu_trace_f = path && path[0] ? fopen(path, "w") : NULL;
-+      swgpu_trace_state = swgpu_trace_f ? 1 : 2;
-+      if (swgpu_trace_f)
-+         AddVectoredExceptionHandler(1, swgpu_veh);
-+   }
-+   if (swgpu_trace_f) {
-+      va_list va;
-+      fprintf(swgpu_trace_f, "%10.3f t%05lu ", os_time_get_nano() / 1e6, GetCurrentThreadId());
-+      va_start(va, fmt);
-+      vfprintf(swgpu_trace_f, fmt, va);
-+      va_end(va);
-+      fputc(10, swgpu_trace_f);
-+      fflush(swgpu_trace_f);
-+   }
-+   ReleaseSRWLockExclusive(&swgpu_trace_lock);
++   int n = snprintf(line, sizeof(line), "%10.3f t%05lu ", os_time_get_nano() / 1e6, GetCurrentThreadId());
++   va_start(va, fmt);
++   int k = vsnprintf(line + n, sizeof(line) - n - 1, fmt, va);
++   va_end(va);
++   if (k > 0)
++      n = MIN2(n + k, (int)sizeof(line) - 2);
++   line[n++] = 10;
++   alog_put(&swgpu_trace_log, line, n);
++}
++
++/* Lines for each submit, wait and bind; not with SWGPU_TRACE_QUIET=1. */
++#define swgpu_trace_hot(...)                                                        \
++   do {                                                                             \
++      InitOnceExecuteOnce(&swgpu_trace_once, swgpu_trace_open, NULL, NULL);         \
++      if (swgpu_trace_on && !swgpu_trace_quiet)                                     \
++         swgpu_trace(__VA_ARGS__);                                                  \
++   } while (0)
++
++void
++nvkmd_swgpu_note(const char *fmt, ...)
++{
++   char line[768];
++   va_list va;
++   va_start(va, fmt);
++   vsnprintf(line, sizeof(line), fmt, va);
++   va_end(va);
++   swgpu_trace("%s", line);
 +}
 +
 +/* ---- W8b3 fault diag ------------------------------------------------------
@@ -1379,7 +1754,7 @@ index 0000000..3fdea01
 +      return VK_ERROR_DEVICE_LOST;
 +   }
 +   if (timeout_ms > 0 || (w.result != 0 && w.result != SWGPU_H3_STATUS_TIMEOUT))
-+      swgpu_trace("WAIT ch%u fence %llu %ums -> 0x%08x", chid, (unsigned long long)fence, timeout_ms, w.result);
++      swgpu_trace_hot("WAIT ch%u fence %llu %ums -> 0x%08x", chid, (unsigned long long)fence, timeout_ms, w.result);
 +   if (w.result == 0) { *done = true; return VK_SUCCESS; }
 +   if (w.result != SWGPU_H3_STATUS_TIMEOUT)
 +      swgpu_diag_dump("WAIT reported the context lost", chid, fence, w.result);
@@ -1466,7 +1841,7 @@ index 0000000..3fdea01
 +   simple_mtx_lock(&s->mtx);
 +   s->state = SWGPU_SYNC_SIGNALED;
 +   simple_mtx_unlock(&s->mtx);
-+   swgpu_trace("SYNC %p cpu-signal", (void *)sync);
++   swgpu_trace_hot("SYNC %p cpu-signal", (void *)sync);
 +   return VK_SUCCESS;
 +}
 +
@@ -1477,7 +1852,7 @@ index 0000000..3fdea01
 +   simple_mtx_lock(&s->mtx);
 +   s->state = SWGPU_SYNC_RESET;
 +   simple_mtx_unlock(&s->mtx);
-+   swgpu_trace("SYNC %p reset", (void *)sync);
++   swgpu_trace_hot("SYNC %p reset", (void *)sync);
 +   return VK_SUCCESS;
 +}
 +
@@ -1493,7 +1868,7 @@ index 0000000..3fdea01
 +   simple_mtx_lock(&d->mtx);
 +   d->state = st; d->h = h; d->chid = chid; d->fence = fence;
 +   simple_mtx_unlock(&d->mtx);
-+   swgpu_trace("SYNC %p <- move %p (state %d fence %llu)", (void *)dst, (void *)src, (int)st, (unsigned long long)fence);
++   swgpu_trace_hot("SYNC %p <- move %p (state %d fence %llu)", (void *)dst, (void *)src, (int)st, (unsigned long long)fence);
 +   return VK_SUCCESS;
 +}
 +
@@ -1505,7 +1880,7 @@ index 0000000..3fdea01
 +   s->state = SWGPU_SYNC_PENDING;
 +   s->h = h; s->chid = chid; s->fence = fence;
 +   simple_mtx_unlock(&s->mtx);
-+   swgpu_trace("SYNC %p pending ch%u fence %llu", (void *)sync, chid, (unsigned long long)fence);
++   swgpu_trace_hot("SYNC %p pending ch%u fence %llu", (void *)sync, chid, (unsigned long long)fence);
 +}
 +
 +/* Wait until signalled (or, with pending_only, until at least submitted).
@@ -1518,10 +1893,10 @@ index 0000000..3fdea01
 +{
 +   struct swgpu_sync *s = to_swgpu_sync(sync);
 +   uint64_t t0 = os_time_get_nano();
-+   swgpu_trace("SYNC %p wait begin (state %d, pending_only %d, timeout %lld ms)", (void *)sync, (int)s->state,
++   swgpu_trace_hot("SYNC %p wait begin (state %d, pending_only %d, timeout %lld ms)", (void *)sync, (int)s->state,
 +               (int)pending_only, abs_timeout_ns == UINT64_MAX ? -1ll : (long long)((int64_t)(abs_timeout_ns - t0) / 1000000));
 +   VkResult res = swgpu_sync_wait_loop(s, pending_only, abs_timeout_ns);
-+   swgpu_trace("SYNC %p wait end %d after %.3f ms", (void *)sync, (int)res, (os_time_get_nano() - t0) / 1e6);
++   swgpu_trace_hot("SYNC %p wait end %d after %.3f ms", (void *)sync, (int)res, (os_time_get_nano() - t0) / 1e6);
 +   return res;
 +}
 +
@@ -1669,7 +2044,7 @@ index 0000000..3fdea01
 +nvkmd_swgpu_tl_wait_one(struct vk_sync *sync, uint64_t value, bool pending_only, uint64_t abs_timeout_ns)
 +{
 +   struct swgpu_tl *t = to_swgpu_tl(sync);
-+   swgpu_trace("TL %p wait value %llu (now %llu, pending_only %d)", (void *)sync, (unsigned long long)value,
++   swgpu_trace_hot("TL %p wait value %llu (now %llu, pending_only %d)", (void *)sync, (unsigned long long)value,
 +               (unsigned long long)t->value, (int)pending_only);
 +   for (;;) {
 +      struct swgpu_tl_point p;
@@ -1965,6 +2340,7 @@ index 0000000..3fdea01
 +   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
 +
 +   simple_mtx_init(&dev->dmem_mutex, mtx_plain);
++   simple_mtx_init(&dev->chan_mutex, mtx_plain);
 +   list_inithead(&dev->dmems);
 +   /* re-read the switch for every device (DWM keeps this DLL loaded between tests) */
 +   swgpu_diag_state = 0;
@@ -1983,6 +2359,19 @@ index 0000000..3fdea01
 +
 +/* ---- VM_BIND ------------------------------------------------------------- */
 +
++/* W8b3 flicker test: NVK_SWR_VOL=1 maps everything of this process volatile
++ * (GPU L2 uncached). Older drivers mask the bit off. */
++static bool
++swgpu_l2_volatile(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = getenv("NVK_SWR_VOL");
++      v = e != NULL && e[0] == '1';
++   }
++   return v;
++}
++
 +static VkResult
 +swgpu_vm_bind(struct nvkmd_swgpu_dev *dev, struct vk_object_base *log_obj,
 +              uint32_t op, uint32_t mem_handle, uint64_t va, uint64_t size,
@@ -1995,7 +2384,8 @@ index 0000000..3fdea01
 +   b->count = 1;
 +   b->ops[0] = (struct swgpu_h3_bind_op) {
 +      .op = op, .mem_handle = mem_handle, .va = va, .size = size,
-+      .mem_offset = mem_offset, .pte_kind = kind,
++      .mem_offset = mem_offset,
++      .pte_kind = kind | (swgpu_l2_volatile() ? SWGPU_H3_PTE_VOLATILE : 0),
 +   };
 +   bool ok = false;
 +   DWORD err = 0;
@@ -2015,10 +2405,13 @@ index 0000000..3fdea01
 +   free(b);
 +   swgpu_diag_bind_add(op, mem_handle, va, size, mem_offset, kind, result);
 +   if (result != 0 || op != SWGPU_H3_BIND_MAP)
-+      swgpu_trace("VM_BIND op %u mem %u va 0x%llx size 0x%llx off 0x%llx kind %u -> 0x%08x (err %lu)", op, mem_handle,
++      swgpu_trace_hot("VM_BIND op %u mem %u va 0x%llx size 0x%llx off 0x%llx kind %u -> 0x%08x (err %lu)", op, mem_handle,
 +                  (unsigned long long)va, (unsigned long long)size, (unsigned long long)mem_offset, kind, result, err);
-+   if (result != 0)
++   if (result != 0) {
++      swgpu_trace("VM_BIND FAILED op %u mem %u va 0x%llx size 0x%llx -> 0x%08x (err %lu)", op, mem_handle,
++                  (unsigned long long)va, (unsigned long long)size, result, err);
 +      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "switchgpu VM_BIND failed (0x%08x)", result);
++   }
 +   return VK_SUCCESS;
 +}
 +
@@ -2410,7 +2803,7 @@ index 0000000..3fdea01
 +   }
 +   ctx->last_fence = ctx->req.fence;
 +   swgpu_diag_exec_add(ctx->chid, ctx->req.count, ctx->req.fence, 0);
-+   swgpu_trace("EXEC ch%u n%u -> fence %llu", ctx->chid, ctx->req.count, (unsigned long long)ctx->req.fence);
++   swgpu_trace_hot("EXEC ch%u n%u -> fence %llu", ctx->chid, ctx->req.count, (unsigned long long)ctx->req.fence);
 +   if (fence_out != NULL)
 +      *fence_out = ctx->req.fence;
 +   ctx->req.count = 0;
@@ -2427,8 +2820,22 @@ index 0000000..3fdea01
 +nvkmd_swgpu_exec_ctx_destroy(struct nvkmd_ctx *_ctx)
 +{
 +   struct nvkmd_swgpu_exec_ctx *ctx = nvkmd_swgpu_exec_ctx(_ctx);
-+   struct swgpu_h3_ctx_destroy d = { .version = SWGPU_UAPI_VERSION, .ctx = ctx->chid };
-+   (void)nvkmd_swgpu_ioctl(ctx->h, SWGPU_IOCTL_H3_CTX_DESTROY, &d, sizeof(d), 0);
++   struct nvkmd_swgpu_dev *dev = nvkmd_swgpu_dev(_ctx->dev);
++   bool last = true;
++   if (ctx->shared) {
++      simple_mtx_lock(&dev->chan_mutex);
++      last = --dev->chan_refs == 0;
++      if (last)
++         dev->chan_chid = 0;
++      simple_mtx_unlock(&dev->chan_mutex);
++   }
++   if (last) {
++      struct swgpu_h3_ctx_destroy d = { .version = SWGPU_UAPI_VERSION, .ctx = ctx->chid };
++      (void)nvkmd_swgpu_ioctl(ctx->h, SWGPU_IOCTL_H3_CTX_DESTROY, &d, sizeof(d), 0);
++      swgpu_trace("CTX_DESTROY ch%u", ctx->chid);
++   } else {
++      swgpu_trace("CTX_RELEASE ch%u (still shared)", ctx->chid);
++   }
 +   FREE(ctx);
 +}
 +
@@ -2441,7 +2848,7 @@ index 0000000..3fdea01
 +   for (uint32_t i = 0; i < wait_count; i++) {
 +      struct vk_sync *sync = waits[i].sync;
 +      VkResult r;
-+      swgpu_trace("CTXWAIT ch%u on %p (%s) value %llu", chid, (void *)sync,
++      swgpu_trace_hot("CTXWAIT ch%u on %p (%s) value %llu", chid, (void *)sync,
 +                  nvkmd_swgpu_is_timeline(sync) ? "tl" : nvkmd_swgpu_is_sync(sync) ? "bin" : "other",
 +                  (unsigned long long)waits[i].wait_value);
 +      if (nvkmd_swgpu_is_timeline(sync)) {
@@ -2518,7 +2925,7 @@ index 0000000..3fdea01
 +   VkResult r = swgpu_exec_ctx_flush_get_fence(ctx, log_obj, true, &fence);
 +   if (r != VK_SUCCESS)
 +      return r;
-+   swgpu_trace("SIGNALS ch%u fence %llu count %u", ctx->chid, (unsigned long long)fence, signal_count);
++   swgpu_trace_hot("SIGNALS ch%u fence %llu count %u", ctx->chid, (unsigned long long)fence, signal_count);
 +   for (uint32_t i = 0; i < signal_count; i++) {
 +      if (nvkmd_swgpu_is_timeline(signals[i].sync))
 +         nvkmd_swgpu_tl_add_point(signals[i].sync, signals[i].signal_value, ctx->h, ctx->chid, fence);
@@ -2634,9 +3041,35 @@ index 0000000..3fdea01
 +   struct nvkmd_swgpu_exec_ctx *ctx = CALLOC_STRUCT(nvkmd_swgpu_exec_ctx);
 +   if (ctx == NULL)
 +      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   ctx->base.ops = &nvkmd_swgpu_exec_ctx_ops;
++   ctx->base.dev = &dev->base;
++   ctx->h = dev->h;
++   /* 0.30: switchgpu has only 11 channels for every process. NVK wants one
++    * per queue plus one for its upload queue, so the contexts of a device
++    * share one channel (work on it runs in order). SWGPU_SHARE_CHANNEL=0
++    * gives each context its own channel again. */
++   static int share = -1;
++   if (share < 0) {
++      const char *e = getenv("SWGPU_SHARE_CHANNEL");
++      share = !(e && e[0] == '0');
++   }
++   if (share) {
++      simple_mtx_lock(&dev->chan_mutex);
++      if (dev->chan_refs > 0) {
++         dev->chan_refs++;
++         ctx->chid = dev->chan_chid;
++         ctx->shared = true;
++         simple_mtx_unlock(&dev->chan_mutex);
++         swgpu_trace("CTX_CREATE engines 0x%x -> shared ch%u (refs %u)", (unsigned)engines, ctx->chid, dev->chan_refs);
++         *ctx_out = &ctx->base;
++         return VK_SUCCESS;
++      }
++   }
 +   struct swgpu_h3_ctx_create c = { .version = SWGPU_UAPI_VERSION, .engines = engines };
 +   for (int tries = 0; ; tries++) {
 +      if (!nvkmd_swgpu_ioctl(dev->h, SWGPU_IOCTL_H3_CTX_CREATE, &c, sizeof(c), sizeof(c))) {
++         if (share)
++            simple_mtx_unlock(&dev->chan_mutex);
 +         FREE(ctx);
 +         return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED, "switchgpu CTX_CREATE failed (%lu)", GetLastError());
 +      }
@@ -2647,23 +3080,30 @@ index 0000000..3fdea01
 +      break;
 +   }
 +   if (c.result != 0) {
++      if (share)
++         simple_mtx_unlock(&dev->chan_mutex);
 +      FREE(ctx);
++      swgpu_trace("CTX_CREATE engines 0x%x FAILED result 0x%08x", (unsigned)engines, c.result);
 +      return vk_errorf(log_obj, c.result == 0xC000009Au ? VK_ERROR_TOO_MANY_OBJECTS : VK_ERROR_INITIALIZATION_FAILED,
 +                       "switchgpu CTX_CREATE result 0x%08x", c.result);
 +   }
-+   ctx->base.ops = &nvkmd_swgpu_exec_ctx_ops;
-+   ctx->base.dev = &dev->base;
-+   ctx->h = dev->h;
 +   ctx->chid = c.ctx;
++   if (share) {
++      ctx->shared = true;
++      dev->chan_chid = c.ctx;
++      dev->chan_refs = 1;
++      simple_mtx_unlock(&dev->chan_mutex);
++   }
++   swgpu_trace("CTX_CREATE engines 0x%x -> ch%u%s", (unsigned)engines, ctx->chid, share ? " (shared)" : "");
 +   *ctx_out = &ctx->base;
 +   return VK_SUCCESS;
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.h b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.h
 new file mode 100644
-index 0000000..13082ce
+index 0000000..5329e32
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,129 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -2709,6 +3149,10 @@ index 0000000..13082ce
 +   /* W8b3 fault diag: live memory objects by VA (only filled when diag is on) */
 +   simple_mtx_t dmem_mutex;
 +   struct list_head dmems;
++   /* 0.30: exec contexts of one device share one GPU channel (switchgpu has 11) */
++   simple_mtx_t chan_mutex;
++   uint32_t chan_chid;
++   uint32_t chan_refs;
 +};
 +NVKMD_DECL_SUBCLASS(dev, swgpu);
 +
@@ -2735,6 +3179,7 @@ index 0000000..13082ce
 +   HANDLE h;
 +   uint32_t chid;
 +   uint64_t last_fence;
++   bool shared;   /* channel counted in nvkmd_swgpu_dev::chan_refs */
 +   struct swgpu_h3_exec req;
 +};
 +NVKMD_DECL_SUBCLASS(ctx, swgpu_exec);
@@ -2788,12 +3233,608 @@ index 0000000..13082ce
 +VkResult nvkmd_swgpu_wait_fence(HANDLE h, uint32_t chid, uint64_t fence, uint32_t timeout_ms, bool *done);
 +
 +#endif
+diff --git a/src/nouveau/vulkan/nvkmd/swgpu/swgpu_alog.h b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_alog.h
+new file mode 100644
+index 0000000..da44856
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_alog.h
+@@ -0,0 +1,117 @@
++/*
++ * Log lines that never make the caller wait for the disk.
++ * SPDX-License-Identifier: MIT
++ *
++ * Measured 2026-12-20 on the Switch: while another program read the SD card at full
++ * speed, writing one log line took 8.3 s. It was a thread of the frame path in dwm.exe,
++ * so the desktop stood still. Lines now go into memory and a thread pool callback
++ * writes them. When the memory is full, lines are dropped and counted.
++ *
++ * The same file is in swrumd (drivers/SwitchRender/umd) and in NVK (nvkmd/swgpu).
++ */
++#ifndef SWR_ALOG_H
++#define SWR_ALOG_H
++
++#include <windows.h>
++#include <stdio.h>
++#include <string.h>
++
++#define ALOG_SIZE (128u * 1024u)
++
++struct alog {
++   SRWLOCK lock;
++   void (*write)(const char *data, DWORD size);   /* called by one thread at a time */
++   BOOL busy;                                     /* a callback is queued or running */
++   unsigned cur, len, dropped;
++   char (*buf)[ALOG_SIZE];                        /* two, apart so they take no room in the DLL */
++};
++
++/* Takes the pending lines; the lock is held. */
++static unsigned alog_take(struct alog *a, char **p)
++{
++   unsigned n = a->len;
++   *p = a->buf[a->cur];
++   a->cur ^= 1;
++   a->len = 0;
++   if (a->dropped && n) {
++      /* alog_put keeps 64 bytes free for this */
++      int k = snprintf(*p + n, 64, "(%u log lines dropped)\r\n", a->dropped);
++      if (k > 0 && k < 64) n += (unsigned)k;
++      a->dropped = 0;
++   }
++   return n;
++}
++
++static VOID CALLBACK alog_cb(PTP_CALLBACK_INSTANCE instance, PVOID param)
++{
++   struct alog *a = (struct alog *)param;
++   CallbackMayRunLong(instance);
++   for (;;) {
++      char *p;
++      unsigned n;
++      AcquireSRWLockExclusive(&a->lock);
++      n = alog_take(a, &p);
++      if (n == 0) a->busy = FALSE;
++      ReleaseSRWLockExclusive(&a->lock);
++      if (n == 0) return;
++      a->write(p, n);
++   }
++}
++
++static void alog_put(struct alog *a, const char *line, unsigned n)
++{
++   BOOL start = FALSE;
++   AcquireSRWLockExclusive(&a->lock);
++   if (a->len + n + 64 > ALOG_SIZE) {
++      a->dropped++;
++   } else {
++      memcpy(a->buf[a->cur] + a->len, line, n);
++      a->len += n;
++   }
++   if (!a->busy) a->busy = start = TRUE;
++   ReleaseSRWLockExclusive(&a->lock);
++   if (start) {
++      TP_CALLBACK_ENVIRON env;
++      HMODULE mod = NULL;
++      InitializeThreadpoolEnvironment(&env);
++      /* the DLL stays loaded until the callback has returned */
++      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                             (LPCSTR)(ULONG_PTR)alog_cb, &mod))
++         SetThreadpoolCallbackLibrary(&env, mod);
++      if (!TrySubmitThreadpoolCallback(alog_cb, a, &env)) {
++         AcquireSRWLockExclusive(&a->lock);
++         a->busy = FALSE;                         /* the next line tries again */
++         ReleaseSRWLockExclusive(&a->lock);
++      }
++      DestroyThreadpoolEnvironment(&env);
++   }
++}
++
++/* Before a crash report: waits until everything is written, at most ms. */
++static inline void alog_wait(struct alog *a, unsigned ms)
++{
++   ULONGLONG end = GetTickCount64() + ms;
++   for (;;) {
++      BOOL busy = TRUE;
++      if (TryAcquireSRWLockExclusive(&a->lock)) {
++         busy = a->busy;
++         ReleaseSRWLockExclusive(&a->lock);
++      }
++      if (!busy || GetTickCount64() >= end) return;
++      Sleep(5);
++   }
++}
++
++/* In DLL_PROCESS_DETACH: the other threads are gone, so write what is left here. */
++static inline void alog_exit(struct alog *a)
++{
++   char *p;
++   unsigned n;
++   if (!TryAcquireSRWLockExclusive(&a->lock)) return;
++   n = alog_take(a, &p);
++   a->busy = TRUE;
++   ReleaseSRWLockExclusive(&a->lock);
++   if (n) a->write(p, n);
++}
++
++#endif
+diff --git a/src/nouveau/vulkan/nvkmd/swgpu/swgpu_shader_store.c b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_shader_store.c
+new file mode 100644
+index 0000000..dcb84b1
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_shader_store.c
+@@ -0,0 +1,437 @@
++/*
++ * Shader store for the Windows build: compiled shaders are kept in one file per
++ * program, because Mesa's disk cache does not support Windows. Without it every
++ * shader is compiled again after each sign-in (dwm.exe stopped for seconds).
++ *
++ * File: header, then records (head + key + data), only ever appended. Each record
++ * carries a hash; a torn tail is cut off at the next start.
++ *
++ * Trust: dwm.exe reads its own file, so a file is used only if this user owns it,
++ * and it is created with a protected DACL. Elevated programs use no store, since
++ * the not elevated user could write theirs.
++ *
++ * Off switch: C:\Users\Public\swrumd-shaderstore-off.txt
++ * SPDX-License-Identifier: MIT
++ */
++#include "swgpu_shader_store.h"
++
++#include "vk_pipeline_cache.h"
++#include "util/hash_table.h"
++#include "util/mesa-blake3.h"
++
++#include <aclapi.h>
++#include <sddl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <windows.h>
++
++#define STORE_MAGIC     0x31535753u          /* "SWS1" */
++#define RECORD_MAGIC    0x43455253u          /* "SREC" */
++#define STORE_MAX       (64u << 20)
++#define RECORD_MAX      (4u << 20)
++#define KEY_MAX_SIZE    256u
++
++struct store_header {
++   uint32_t magic, size;
++   uint8_t id[32];
++};
++
++struct record_head {
++   uint32_t magic, key_size, data_size, pad;
++   uint8_t hash[32];                         /* of key + data */
++};
++
++struct store_key {
++   uint32_t size;
++   const uint8_t *data;
++};
++
++struct store_entry {
++   struct store_key key;
++   const uint8_t *data;
++   uint32_t data_size;
++};
++
++static struct {
++   SRWLOCK lock;
++   INIT_ONCE once;
++   HANDLE file;
++   struct hash_table *index;
++   uint64_t bytes;
++   uint32_t loaded;
++   volatile LONG hits, misses, puts;
++} store = { .lock = SRWLOCK_INIT, .once = INIT_ONCE_STATIC_INIT, .file = INVALID_HANDLE_VALUE };
++
++static uint32_t
++key_hash(const void *k)
++{
++   const struct store_key *key = k;
++   return _mesa_hash_data(key->data, key->size);
++}
++
++static bool
++key_equal(const void *a, const void *b)
++{
++   const struct store_key *x = a, *y = b;
++   return x->size == y->size && !memcmp(x->data, y->data, x->size);
++}
++
++static void
++record_hash(const void *key, uint32_t key_size, const void *data, uint32_t data_size, uint8_t out[32])
++{
++   blake3_hasher ctx;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, key, key_size);
++   _mesa_blake3_update(&ctx, data, data_size);
++   _mesa_blake3_final(&ctx, out);
++}
++
++/* The store id changes with every build of this DLL and with the pipeline cache UUID. */
++static bool
++store_id(const uint8_t *uuid, size_t uuid_size, uint8_t out[32])
++{
++   HMODULE mod = NULL;
++   WCHAR path[MAX_PATH];
++   WIN32_FILE_ATTRIBUTE_DATA fa;
++   /* Pinned: the writes below run on the thread pool. */
++   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                           (LPCWSTR)(uintptr_t)store_id, &mod))
++      return false;
++   DWORD n = GetModuleFileNameW(mod, path, MAX_PATH);
++   if (n == 0 || n >= MAX_PATH || !GetFileAttributesExW(path, GetFileExInfoStandard, &fa))
++      return false;
++   const IMAGE_DOS_HEADER *dos = (const void *)mod;
++   const IMAGE_NT_HEADERS *nt = (const void *)((const uint8_t *)mod + dos->e_lfanew);
++   blake3_hasher ctx;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, uuid, uuid_size);
++   _mesa_blake3_update(&ctx, &nt->FileHeader, sizeof(nt->FileHeader));
++   _mesa_blake3_update(&ctx, &nt->OptionalHeader.SizeOfImage, sizeof(DWORD));
++   _mesa_blake3_update(&ctx, &nt->OptionalHeader.CheckSum, sizeof(DWORD));
++   _mesa_blake3_update(&ctx, &fa.nFileSizeLow, sizeof(DWORD));
++   _mesa_blake3_update(&ctx, &fa.ftLastWriteTime, sizeof(FILETIME));
++   _mesa_blake3_final(&ctx, out);
++   return true;
++}
++
++static bool
++token_info(HANDLE token, WCHAR **sid, bool *elevated)
++{
++   BYTE buf[256];
++   DWORD n = 0;
++   TOKEN_ELEVATION el = { 0 };
++   if (!GetTokenInformation(token, TokenUser, buf, sizeof(buf), &n) ||
++       !ConvertSidToStringSidW(((TOKEN_USER *)buf)->User.Sid, sid))
++      return false;
++   *elevated = !GetTokenInformation(token, TokenElevation, &el, sizeof(el), &n) || el.TokenIsElevated;
++   return true;
++}
++
++static bool
++owned_by(HANDLE h, const WCHAR *sid)
++{
++   PSECURITY_DESCRIPTOR sd = NULL;
++   PSID owner = NULL;
++   WCHAR *s = NULL;
++   bool ok = false;
++   if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, NULL, NULL, NULL, &sd) != ERROR_SUCCESS)
++      return false;
++   if (owner && ConvertSidToStringSidW(owner, &s)) {
++      ok = !wcscmp(s, sid);
++      LocalFree(s);
++   }
++   LocalFree(sd);
++   return ok;
++}
++
++static bool
++read_all(HANDLE h, uint8_t *buf, uint32_t size)
++{
++   LARGE_INTEGER zero = { 0 };
++   if (!SetFilePointerEx(h, zero, NULL, FILE_BEGIN))
++      return false;
++   while (size) {
++      DWORD n = 0;
++      if (!ReadFile(h, buf, size, &n, NULL) || n == 0)
++         return false;
++      buf += n;
++      size -= n;
++   }
++   return true;
++}
++
++static void
++index_add(const uint8_t *key, uint32_t key_size, const uint8_t *data, uint32_t data_size)
++{
++   struct store_entry *e = malloc(sizeof(*e));
++   if (!e)
++      return;
++   *e = (struct store_entry) { .key = { key_size, key }, .data = data, .data_size = data_size };
++   if (_mesa_hash_table_search(store.index, &e->key))
++      free(e);
++   else
++      _mesa_hash_table_insert(store.index, &e->key, e);
++}
++
++/* Returns the length of the valid part; 0 if the header is not ours. */
++static uint32_t
++parse(const uint8_t *buf, uint32_t size, const struct store_header *want)
++{
++   uint32_t at = sizeof(*want);
++   if (size < at || memcmp(buf, want, at))
++      return 0;
++   while (size - at >= sizeof(struct record_head)) {
++      struct record_head r;
++      uint8_t hash[32];
++      memcpy(&r, buf + at, sizeof(r));
++      if (r.magic != RECORD_MAGIC || r.key_size == 0 || r.key_size > KEY_MAX_SIZE ||
++          r.data_size == 0 || r.data_size > RECORD_MAX ||
++          size - at - sizeof(r) < r.key_size + r.data_size)
++         break;
++      const uint8_t *key = buf + at + sizeof(r), *data = key + r.key_size;
++      record_hash(key, r.key_size, data, r.data_size, hash);
++      if (memcmp(hash, r.hash, sizeof(hash)))
++         break;
++      index_add(key, r.key_size, data, r.data_size);
++      store.loaded++;
++      at += sizeof(r) + r.key_size + r.data_size;
++   }
++   return at;
++}
++
++static bool
++store_path(const WCHAR *sid, bool dwm, WCHAR *path, size_t len)
++{
++   WCHAR base[MAX_PATH], exe[MAX_PATH];
++   DWORD n = GetEnvironmentVariableW(dwm ? L"ProgramData" : L"LOCALAPPDATA", base, MAX_PATH);
++   if (n == 0 || n >= MAX_PATH)
++      return false;
++   n = GetModuleFileNameW(NULL, exe, MAX_PATH);
++   if (n == 0 || n >= MAX_PATH)
++      return false;
++   const WCHAR *name = wcsrchr(exe, L'\\');
++   name = name ? name + 1 : exe;
++   if (_snwprintf(path, len, L"%ls\\SwitchVk", base) < 0)
++      return false;
++   CreateDirectoryW(path, NULL);
++   int r = _snwprintf(path, len, L"%ls\\SwitchVk\\%ls-%u%ls%ls.shaders", base, name,
++                      (unsigned)(sizeof(void *) * 8), dwm ? L"-" : L"", dwm ? sid : L"");
++   return r > 0 && (size_t)r < len;
++}
++
++static BOOL CALLBACK
++store_open(PINIT_ONCE once, PVOID param, PVOID *ctx)
++{
++   const struct swgpu_store_uuid *uuid = param;
++   struct store_header want = { .magic = STORE_MAGIC, .size = sizeof(want) };
++   WCHAR *sid = NULL, path[MAX_PATH * 2], sddl[512];
++   bool elevated = true;
++   LARGE_INTEGER size;
++   uint64_t t0 = GetTickCount64();
++
++   if (GetFileAttributesA("C:\\Users\\Public\\swrumd-shaderstore-off.txt") != INVALID_FILE_ATTRIBUTES) {
++      nvkmd_swgpu_note("shader store: off (flag file)");
++      return TRUE;
++   }
++   if (!token_info(GetCurrentProcessToken(), &sid, &elevated))
++      return TRUE;
++   const bool dwm = !wcsncmp(sid, L"S-1-5-90-", 9);
++   if ((elevated && !dwm) || !store_id(uuid->data, uuid->size, want.id) ||
++       !store_path(sid, dwm, path, ARRAY_SIZE(path))) {
++      nvkmd_swgpu_note("shader store: not used (elevated %d)", elevated);
++      LocalFree(sid);
++      return TRUE;
++   }
++
++   SECURITY_ATTRIBUTES sa = { .nLength = sizeof(sa) };
++   _snwprintf(sddl, ARRAY_SIZE(sddl), L"O:%lsD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%ls)", sid, sid);
++   sddl[ARRAY_SIZE(sddl) - 1] = 0;
++   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL)) {
++      LocalFree(sid);
++      return TRUE;
++   }
++
++   /* Alone with the file: it may be reset and a torn tail cut off. Otherwise only read and append. */
++   bool alone = true;
++   HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++   if (h == INVALID_HANDLE_VALUE) {
++      alone = false;
++      h = CreateFileW(path, GENERIC_READ | FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
++                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++   }
++   DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
++   LocalFree(sa.lpSecurityDescriptor);
++   if (h == INVALID_HANDLE_VALUE || !owned_by(h, sid) || !GetFileSizeEx(h, &size)) {
++      nvkmd_swgpu_note("shader store: cannot use %ls (error %lu)", path, err);
++      goto fail;
++   }
++
++   store.index = _mesa_hash_table_create(NULL, key_hash, key_equal);
++   if (!store.index)
++      goto fail;
++   uint32_t valid = 0, total = size.QuadPart > STORE_MAX ? 0 : (uint32_t)size.QuadPart;
++   if (total) {
++      uint8_t *buf = malloc(total);            /* kept: the index points into it */
++      if (buf && read_all(h, buf, total))
++         valid = parse(buf, total, &want);
++   }
++   if (alone && (valid == 0 || valid != total)) {
++      LARGE_INTEGER at = { .QuadPart = valid };
++      DWORD n = 0;
++      if (!SetFilePointerEx(h, at, NULL, FILE_BEGIN) || !SetEndOfFile(h) ||
++          (valid == 0 && (!WriteFile(h, &want, sizeof(want), &n, NULL) || n != sizeof(want))))
++         goto fail;
++      if (valid == 0)
++         valid = sizeof(want);
++   } else if (valid == 0) {
++      goto fail;                               /* another build's file, still in use */
++   }
++   store.bytes = valid;
++   if (alone) {
++      CloseHandle(h);
++      h = CreateFileW(path, GENERIC_READ | FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
++                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++      if (h == INVALID_HANDLE_VALUE || !owned_by(h, sid))
++         goto fail;
++   }
++   store.file = h;
++   nvkmd_swgpu_note("shader store: %ls: %u shaders, %u KB of %u KB valid, %llu ms", path, store.loaded, valid >> 10,
++                    total >> 10, (unsigned long long)(GetTickCount64() - t0));
++   LocalFree(sid);
++   return TRUE;
++
++fail:
++   if (h != INVALID_HANDLE_VALUE)
++      CloseHandle(h);
++   LocalFree(sid);
++   return TRUE;
++}
++
++static void *
++store_get(const void *key, size_t key_size, size_t *size)
++{
++   const struct store_key k = { (uint32_t)key_size, key };
++   void *out = NULL;
++   AcquireSRWLockShared(&store.lock);
++   struct hash_entry *he = _mesa_hash_table_search(store.index, &k);
++   if (he) {
++      const struct store_entry *e = he->data;
++      out = malloc(e->data_size);
++      if (out) {
++         memcpy(out, e->data, e->data_size);
++         *size = e->data_size;
++      }
++   }
++   ReleaseSRWLockShared(&store.lock);
++   InterlockedIncrement(out ? &store.hits : &store.misses);
++   return out;
++}
++
++struct store_write {
++   uint32_t size;
++   uint8_t bytes[];
++};
++
++static VOID CALLBACK
++store_write_cb(PTP_CALLBACK_INSTANCE instance, PVOID param)
++{
++   struct store_write *w = param;
++   DWORD n;
++   /* FILE_APPEND_DATA: one call is one append, also with other processes. w stays: the index points into it. */
++   if (!WriteFile(store.file, w->bytes, w->size, &n, NULL) || n != w->size)
++      nvkmd_swgpu_note("shader store: write failed (%lu)", GetLastError());
++}
++
++static void
++store_put(const void *key, size_t key_size, const void *data, size_t data_size)
++{
++   const struct store_key k = { (uint32_t)key_size, key };
++   if (key_size == 0 || key_size > KEY_MAX_SIZE || data_size == 0 || data_size > RECORD_MAX)
++      return;
++   const uint32_t total = sizeof(struct record_head) + (uint32_t)key_size + (uint32_t)data_size;
++   struct store_write *w = malloc(sizeof(*w) + total);
++   if (!w)
++      return;
++   struct record_head r = { .magic = RECORD_MAGIC, .key_size = (uint32_t)key_size, .data_size = (uint32_t)data_size };
++   record_hash(key, r.key_size, data, r.data_size, r.hash);
++   w->size = total;
++   memcpy(w->bytes, &r, sizeof(r));
++   memcpy(w->bytes + sizeof(r), key, key_size);
++   memcpy(w->bytes + sizeof(r) + key_size, data, data_size);
++
++   AcquireSRWLockExclusive(&store.lock);
++   const bool add = store.bytes + total <= STORE_MAX && !_mesa_hash_table_search(store.index, &k);
++   if (add) {
++      index_add(w->bytes + sizeof(r), r.key_size, w->bytes + sizeof(r) + key_size, r.data_size);
++      store.bytes += total;
++   }
++   ReleaseSRWLockExclusive(&store.lock);
++   if (!add) {
++      free(w);
++      return;
++   }
++   InterlockedIncrement(&store.puts);
++   TrySubmitThreadpoolCallback(store_write_cb, w, NULL);
++}
++
++static const struct vk_pipeline_cache_store store_ops = { .get = store_get, .put = store_put };
++
++void
++swgpu_shader_store_init(const uint8_t *uuid, size_t size)
++{
++   struct swgpu_store_uuid u = { uuid, size };
++   InitOnceExecuteOnce(&store.once, store_open, &u, NULL);
++   if (store.file != INVALID_HANDLE_VALUE)
++      vk_pipeline_cache_external_store = &store_ops;
++}
++
++void
++swgpu_shader_store_counts(long *hits, long *misses, long *puts)
++{
++   *hits = store.hits;
++   *misses = store.misses;
++   *puts = store.puts;
++}
++
++/* ---- time spent compiling ------------------------------------------------ */
++
++static uint64_t
++thread_cpu_100ns(void)
++{
++   FILETIME c, e, k, u;
++   if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u))
++      return 0;
++   return (((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime) +
++          (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime);
++}
++
++struct swgpu_timer
++swgpu_timer_start(void)
++{
++   struct swgpu_timer t;
++   LARGE_INTEGER q;
++   QueryPerformanceCounter(&q);
++   t.qpc = q.QuadPart;
++   t.cpu = thread_cpu_100ns();
++   return t;
++}
++
++void
++swgpu_timer_note(const struct swgpu_timer *t, const char *what, unsigned a, unsigned long long b)
++{
++   LARGE_INTEGER q, f;
++   QueryPerformanceCounter(&q);
++   QueryPerformanceFrequency(&f);
++   const double ms = (double)(q.QuadPart - t->qpc) * 1000.0 / (double)f.QuadPart;
++   if (ms < 20.0)
++      return;
++   long h, m, p;
++   SYSTEMTIME now;
++   GetLocalTime(&now);
++   swgpu_shader_store_counts(&h, &m, &p);
++   nvkmd_swgpu_note("SLOW %s %u 0x%llx: %.1f ms (cpu %.1f, prio %d) at %02u:%02u:%02u.%03u, store hits %ld misses %ld puts %ld",
++                    what, a, b, ms, (double)(thread_cpu_100ns() - t->cpu) / 10000.0,
++                    GetThreadPriority(GetCurrentThread()), now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
++                    h, m, p);
++}
+diff --git a/src/nouveau/vulkan/nvkmd/swgpu/swgpu_shader_store.h b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_shader_store.h
+new file mode 100644
+index 0000000..320db0d
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_shader_store.h
+@@ -0,0 +1,24 @@
++/* Shader store and compile times of the Windows build. SPDX-License-Identifier: MIT */
++#ifndef SWGPU_SHADER_STORE_H
++#define SWGPU_SHADER_STORE_H 1
++
++#include <stddef.h>
++#include <stdint.h>
++
++struct swgpu_store_uuid {
++   const uint8_t *data;
++   size_t size;
++};
++
++struct swgpu_timer {
++   int64_t qpc;
++   uint64_t cpu;
++};
++
++void swgpu_shader_store_init(const uint8_t *uuid, size_t size);
++void swgpu_shader_store_counts(long *hits, long *misses, long *puts);
++struct swgpu_timer swgpu_timer_start(void);
++void swgpu_timer_note(const struct swgpu_timer *t, const char *what, unsigned a, unsigned long long b);
++void nvkmd_swgpu_note(const char *fmt, ...);   /* a line in the SWGPU_TRACE file */
++
++#endif
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h
 new file mode 100644
-index 0000000..291bb94
+index 0000000..c6882fb
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,186 @@
 +/* switchgpu user interface for H3 (0.19.0): the GM20B "kernel mode driver"
 + * calls that Mesa NVK's nvkmd backend (nvkmd/swgpu) needs.
 + *
@@ -2888,7 +3929,8 @@ index 0000000..291bb94
 +   uint64_t va;                    /* page aligned */
 +   uint64_t size;                  /* page aligned */
 +   uint64_t mem_offset;            /* MAP only, page aligned */
-+   uint32_t pte_kind;              /* MAP only: 0 pitch, 0xFE generic 16Bx2, ... */
++   uint32_t pte_kind;              /* MAP only: 0 pitch, 0xFE generic 16Bx2, ... Bits 0-7 = kind */
++#define SWGPU_H3_PTE_VOLATILE 0x100u  /* driver 0.23.9+: the GPU L2 does not cache the mapping */
 +   uint32_t pad;
 +};
 +struct swgpu_h3_vm_bind {          /* in; out: result, done */
@@ -3023,6 +4065,73 @@ index 4518281..5417902 100644
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 225ba3a..4b14ad8 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -41,6 +41,8 @@
+    if (cache->base.client_visible)                                             \
+       vk_logw(VK_LOG_OBJS(cache), __VA_ARGS__)
+ 
++const struct vk_pipeline_cache_store *vk_pipeline_cache_external_store = NULL;
++
+ static struct disk_cache *
+ get_disk_cache(const struct vk_pipeline_cache *cache)
+ {
+@@ -389,6 +391,19 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
+          }
+       }
+ 
++      const struct vk_pipeline_cache_store *ext = vk_pipeline_cache_external_store;
++      if (ext != NULL && cache->object_cache) {
++         size_t data_size = 0;
++         void *data = ext->get(key_data, key_size, &data_size);
++         if (data) {
++            object = vk_pipeline_cache_object_deserialize(cache, key_data, key_size,
++                                                          data, data_size, ops);
++            free(data);
++            if (object != NULL)
++               return vk_pipeline_cache_insert_object(cache, object);
++         }
++      }
++
+       /* No disk cache or not found in the disk cache */
+       return NULL;
+    }
+@@ -454,6 +469,15 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
+ 
+          blob_finish(&blob);
+       }
++
++      const struct vk_pipeline_cache_store *ext = vk_pipeline_cache_external_store;
++      if (ext != NULL && object->ops->serialize) {
++         struct blob blob;
++         blob_init(&blob);
++         if (object->ops->serialize(object, &blob) && !blob.out_of_memory)
++            ext->put(object->key_data, object->key_size, blob.data, blob.size);
++         blob_finish(&blob);
++      }
+    }
+ 
+    return inserted;
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+index 05f778b..81461ec 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -168,6 +168,13 @@ struct vk_pipeline_cache {
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,
+                                VK_OBJECT_TYPE_PIPELINE_CACHE)
+ 
++/* Windows: a store for compiled objects in place of disk_cache, set by the driver. */
++struct vk_pipeline_cache_store {
++   void *(*get)(const void *key, size_t key_size, size_t *size);   /* malloc()ed */
++   void (*put)(const void *key, size_t key_size, const void *data, size_t data_size);
++};
++extern const struct vk_pipeline_cache_store *vk_pipeline_cache_external_store;
++
+ struct vk_pipeline_cache_create_info {
+    /* The pCreateInfo for this pipeline cache, if any.
+     *
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 index f40f078..cbb5e9e 100644
 --- a/src/vulkan/wsi/wsi_common.c

@@ -517,6 +517,9 @@ static NTSTATUS H1Submit(PSWGPU_DEVICE Dev, ULONG SrcVa, ULONG DstVa, ULONG Line
         polls += l2Polls + 1u;
         KeMemoryBarrier();
         if (sem[0] == 0xB1000001u && sem[4] == 0xB1000002u && Rd(Dev->Bar1Cpu, getOffset) == next) {
+            /* 0.23.8: flush once more (the copy may have ended after the flush above) */
+            if (!F2L2(Dev, writes, &l2Polls)) { polls += l2Polls; status = STATUS_DEVICE_HARDWARE_ERROR; break; }
+            polls += l2Polls;
             Run->Issued = FALSE;
             status = STATUS_SUCCESS;
             break;

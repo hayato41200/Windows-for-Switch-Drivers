@@ -19,11 +19,13 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
   - 調査用: `SWGPU_TRACE=<file>` で nvkmd/swgpu の投入・待ち・同期・メモリー確保・VM_BIND を記録し、例外が起きたらモジュールとオフセットを残す。このとき `vk_error*()` のメッセージも stderr に出す。
   - 調査用（W8b3、キット 0.26.4）: `C:\Users\Public\swidd\swgpu-diag.txt` があるとき、直前の命令列 64 個・VM_BIND 256 回・投入とフェンスの対応を覚えておく。ドライバーがコンテキストを失ったと伝えたら、`C:\Users\Public\swidd\fault-<exe>-<pid>-<n>.txt` に書き出す（命令列は `vk_push_print` で読める形にする）。
   - `nvkmd_swgpu.c`: 長さ 0 の投入は飛ばす。ドライバーが「使用中」や「掃除の時間切れ」を返したら、VM_BIND と EXEC をやり直す。
+  - シェーダーの保存（`swgpu_shader_store.c`、switchdisplay 1.13.39 から）: Mesa 標準のディスクキャッシュは Windows に無いので、コンパイル済みのシェーダーをプログラムごとに保存する（上限 64 MB）。`vulkan_nouveau.dll` が変わると作り直す。止めるときは `C:\Users\Public\swrumd-shaderstore-off.txt` を置く。
+  - 記録の書き込み（`swgpu_alog.h`、1.13.40 から）: 記録はメモリーにため、別のスレッドがファイルに書く。SD カードが混んでいるときに、描画が書き込みを待って数秒止まるのを防ぐ。`drivers/SwitchRender/umd/alog.h` と同じ内容なので、直すときは両方を直す。投入ごとの細かい記録は、swrumd から使うときは出さない（`SWGPU_TRACE_QUIET=1`）。出すには `C:\Users\Public\swrumd-nvktrace.txt` を置く。
 - `buildenv/` … ビルド環境の設定。
   - `env.ps1` … dot-source して使う（PATH、Rust、`PYTHONUTF8=1` など）。
   - `cross-arm64.ini` / `native.ini` … meson のクロス設定（llvm-mingw、aarch64-w64-mingw32、`-mno-ms-bitfields`）。
   - `build-host.sh` … MSYS2 mingw64 でホスト用の `mesa_clc` / `vtn_bindgen2` を作る。
-  - `deps/` … `sys/ioccom.h` の互換ヘッダー、bindgen 用の `endian.h`、libelf の `.pc`。
+  - `deps/` … `sys/ioccom.h` の互換ヘッダー、bindgen 用の `endian.h`。
   - `build-vk.sh` は、キット用のローダー（管理者でも `VK_DRIVER_FILES` が効く版）と、`System32` に入れる標準のローダー（`b-loader-sys`）の 2 つを作る。
   - `build-vk.sh` / `build-cube.sh` … Khronos の Vulkan ローダー・vulkaninfo・vkcube を ARM64 向けにビルドする（`toolchain-arm64.cmake`）。
   - `package.ps1` … 出来上がった `vulkan_nouveau.dll`、Khronos の `vulkan-1.dll`、`vulkaninfo.exe`、`vkcube.exe`、H4 の `vkh4.exe` を `build\Vulkan-arm64` に集める。`drivers\SwitchGpu\build.ps1` は、このフォルダーがあればキットの `vulkan` フォルダーに入れる。
@@ -32,11 +34,11 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 
 1. 道具（すべて `D:\Codex\h3` の中。システムの PATH は変えない）
    - llvm-mingw 20261117（ucrt-x86_64）、Rust 1.100（ホスト `x86_64-pc-windows-gnullvm`、ターゲット `aarch64-pc-windows-gnullvm`、`--no-modify-path`）、`cargo install bindgen-cli cbindgen`、`rustup component add rustfmt`、Python の venv（meson、ninja、mako、pyyaml、packaging）。
-   - MSYS2: mingw64 の llvm/clang 22、libclc、spirv-llvm-translator、spirv-tools、cmake、pkgconf、msys の bison/flex、clangarm64 の libelf（`deps\libelf` にコピーして使う）。
+   - MSYS2: mingw64 の llvm/clang 22、libclc、spirv-llvm-translator、spirv-tools、cmake、pkgconf、msys の bison/flex。
 2. Mesa の取得とパッチ: `git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git` → `git apply <このフォルダー>\patches\*.patch`
 3. ホスト用の道具: `bash build-host.sh`（MSYS2 の bash で）。できた exe の横に、MSYS2 mingw64 の DLL をコピーする（`ldd` で調べる）。
 4. ARM64 の NVK: `. env.ps1` のあと `meson setup ..\build-arm64 --cross-file cross-arm64.ini --native-file native.ini -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dplatforms=windows -Dbuildtype=release -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dzstd=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dbuild-tests=false` → `ninja`。結果は `src\nouveau\vulkan\vulkan_nouveau.dll`。
-5. Khronos の loader と vulkaninfo: `vulkan-sdk-1.4.363.0` の Vulkan-Headers / Vulkan-Loader / Vulkan-Tools を、同じ llvm-mingw の CMake ツールチェーンでビルドする。
+5. Khronos の loader と vulkaninfo: `vulkan-sdk-1.4.363.0` の Vulkan-Headers / Vulkan-Loader / Vulkan-Tools を、同じ llvm-mingw の CMake ツールチェーンでビルドする。Vulkan-Tools には先に `patches\vulkan-tools\vulkaninfo-mingw.patch` を当てる（MinGW でビルドした vulkaninfo が、ウィンドウを作るところで落ちるのを直す）。
 6. `package.ps1` → `drivers\SwitchGpu\build.ps1` → `publish-share.ps1`。
 
 ## はまったところ
@@ -44,7 +46,7 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 - **日本語のコードページ（cp932）**: Mesa の生成スクリプトが © を rustfmt に渡すところで失敗し、rustfmt が入力待ちのまま止まる。`PYTHONUTF8=1` で直る。
 - **rustup の中継プログラム**が、ninja から同時に 10 個起動されると固まる。ツールチェーンの rustc / rustfmt を直接 PATH に置く。
 - meson の `--reconfigure` では、クロスファイルの `c_args` は読み直されない。クロスファイルを変えたら `--wipe` する。
-- MSYS2 clangarm64 の include を丸ごと入れると、llvm-mingw の Windows ヘッダーとぶつかる（pragma pack のエラー）。libelf だけを別のフォルダーに置く。
+- libelf（LGPL）は使わない（2026-12-20 から）。NVK では CUDA のバイナリの読み込み（`VK_NVX_binary_import`）だけが使うので、Windows のビルドではその機能ごと外した。
 - NVK はそのままでは Tegra を断る。Switch では `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1` が必要（`Vk.cmd` が設定する）。
 
 ## ライセンス
@@ -80,7 +82,6 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 ## x64 版のビルド（★B）
 
 - NVK: `cross-x64.ini`（`cross-arm64.ini` の aarch64 を x86_64 に変え、bindgen に `-resource-dir=C:/Program Files/LLVM/lib/clang/23` を足したもの）で `build-x64` を作る。オプションは ARM64 と同じ。PATH に `build-host` の `mesa_clc` / `vtn_bindgen2` と `C:\msys64\mingw64in` を足す。
-- libelf: MSYS2 の `mingw-w64-clang-x86_64-libelf` を `deps\libelf-x64` に置く（NVK には必須）。
 - Vulkan ローダーと vkcube: `vk	oolchain-x64.cmake` で `b-loader-x64` / `b-cube-x64`。
 - DXVK: `dxvkuild-winx64-llvm.txt`（llvm-mingw）で `build-dxvk-x64`。
 - 試験アプリ: `x86_64-w64-mingw32-clang` で vkh5 / d3dh6 / d3dh6w を `buildktest-x64` に。

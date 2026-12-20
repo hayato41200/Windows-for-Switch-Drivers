@@ -9,7 +9,7 @@
 //   brcmfmac4356(A3)-pcie.txt    Windows\System32\drivers\switchwifi\...txt   switchwlan (NVRAM)
 //   BCM4356A3.hcd                Windows\System32\drivers\SwitchWOA\          switchbt (Bluetooth patch)
 //   wifi-mac.txt                 Services\switchwlan\Parameters\MacAddress    switchwlan (the console's MAC)
-//   nvidia\gm20b\(acr,gr,pmu)    SwitchWOA\firmware\nvidia\gm20b\             the GPU kit (Gpu.ps1 Install imports it)
+//   nvidia\gm20b\(acr,gr,pmu)    SwitchWOA\firmware\nvidia\gm20b\             switchgpu (the control center imports it when the GPU is turned on)
 //
 // In Switchroot the files are in /lib/firmware (tegra21x_xusb_firmware) and
 // /lib/firmware/brcm (the Broadcom ones). The user copies them into one folder;
@@ -130,7 +130,7 @@ namespace SwitchCenter
                     Directory.CreateDirectory(Path.GetDirectoryName(to));
                     File.Copy(Path.Combine(f.Gpu, n), to, true);
                 }
-                log(T($"GPU のファームウェアを {dir} に入れました（GPU キットのインストールで読み込みます）。", $"Put the GPU firmware in {dir} (the GPU kit's Install reads it)."));
+                log(T($"GPU のファームウェアを {dir} に入れました（コントロールセンターで「GPU で画面を描く」をオンにすると読み込みます）。", $"Put the GPU firmware in {dir} (read when you turn on \"Draw the screen with the GPU\" in the control center)."));
             }
         }
 

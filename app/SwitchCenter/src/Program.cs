@@ -15,6 +15,7 @@ namespace SwitchCenter
         /// --update-uefi &lt;tag&gt;: the elevated UEFI (bl33.bin) update for the hekate chain.
         /// --update-sd-loader &lt;tag&gt;: the elevated SD loader (EFI\Boot\bootaa64.efi) update.
         /// --gpu on|off: the elevated GPU drawing switch (applies at the next restart).
+        /// --gpu-desktop on|off: the elevated GPU mode switch (switchdisplay FullWanted, 0.15.0).
         /// --restart-to windows|menu: the elevated choice of where hekate goes after a restart.</param>
         [STAThread]
         static void Main(string[] args)
@@ -69,6 +70,15 @@ namespace SwitchCenter
                 Application.SetHighDpiMode(HighDpiMode.SystemAware);
                 Lang.Load();
                 Environment.ExitCode = GpuAccel.Apply(args[1] == "on");
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--gpu-desktop" && (args[1] == "on" || args[1] == "off"))
+            {
+                // Elevated GPU desktop switch (GpuDesktop.RunElevatedAsync).
+                Application.EnableVisualStyles();
+                Application.SetHighDpiMode(HighDpiMode.SystemAware);
+                Lang.Load();
+                Environment.ExitCode = GpuDesktop.Apply(args[1] == "on");
                 return;
             }
             if (args.Length == 2 && args[0] == "--restart-to" && (args[1] == "windows" || args[1] == "menu"))

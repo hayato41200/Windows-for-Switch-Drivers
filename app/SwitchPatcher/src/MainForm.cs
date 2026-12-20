@@ -138,6 +138,8 @@ namespace SwitchPatcher
                 "1. Switchroot の Linux（Ubuntu など）をダウンロードして、PC で展開します（SD に入れる前のファイルでかまいません）。\n" +
                 "2. 「インストールファイルから取り出す」で、展開したフォルダーの switchroot\\install\\l4t.00 を選びます（展開したフォルダーをドラッグしても大丈夫です）。l4t.00、l4t.01… がすべてそろっている必要があります。\n" +
                 "3. USB・Wi-Fi・Bluetooth・GPU のファイルを取り出して使います。本体の MAC アドレスは入っていないので、なしで使うか、下の方法で wifi-mac.txt を用意します。\n" +
+                "\nGPU について:\n" +
+                "GPU は最初はオフです。Switch で起動したあと、コントロールセンターの「画面」ページで「GPU で画面を描く」と「GPU モード（実験的）」をオンにして再起動します。\n" +
                 "\n■ 自分で集めたフォルダーから\n" +
                 "1. Switchroot Linux を起動して、/lib/firmware の次のファイルを 1 つのフォルダーにコピーします。\n" +
                 "    ・tegra21x_xusb_firmware（USB）\n" +
@@ -145,11 +147,13 @@ namespace SwitchPatcher
                 "    ・GPU を使うなら nvidia/gm20b フォルダー（nvidia フォルダーごと。.zst のままでは使えないので、展開したもの）\n" +
                 "2. 本体の MAC アドレスを使うなら、Switchroot で見た Wi-Fi の MAC アドレス（xx:xx:xx:xx:xx:xx）を 1 行だけ書いた wifi-mac.txt を、同じフォルダーに置きます。\n" +
                 "3. そのフォルダーを PC に持ってきて選びます。firmware、brcm、lib/firmware などのサブフォルダーに入ったままでも見つけます。\n" +
-                "\n足りないものは、あとからでも入れられます（Wi-Fi と Bluetooth は、コントロールセンターの「ドライバー」ページからも入れられます）。",
+                "\n足りないものは、あとからでも入れられます（Wi-Fi・Bluetooth・GPU は、コントロールセンターの「ドライバー」ページからも入れられます）。",
                 "■ From the install files (recommended)\n" +
                 "1. Download Switchroot Linux (Ubuntu and others) and unpack it on the PC (the files before they go on the SD).\n" +
                 "2. Press \"Take from the install files\" and choose switchroot\\install\\l4t.00 in the unpacked folder (or drag the unpacked folder here). All of l4t.00, l4t.01, ... must be there.\n" +
                 "3. The USB, Wi-Fi, Bluetooth and GPU files are taken out and used. The console's MAC address is not in them: go without it, or add a wifi-mac.txt as below.\n" +
+                "\nAbout the GPU:\n" +
+                "It is off at first. On the Switch, turn on \"Draw the screen with the GPU\" and \"GPU mode (experimental)\" on the control center's Display page, then restart.\n" +
                 "\n■ From a folder you collected\n" +
                 "1. Start Switchroot Linux and copy these files from /lib/firmware into one folder:\n" +
                 "    - tegra21x_xusb_firmware (USB)\n" +
@@ -157,7 +161,7 @@ namespace SwitchPatcher
                 "    - for the GPU, the nvidia/gm20b folder (the whole nvidia folder, unpacked: .zst files cannot be used)\n" +
                 "2. For the console's own MAC address, put a wifi-mac.txt in the same folder with one line: the Wi-Fi MAC address shown in Switchroot (xx:xx:xx:xx:xx:xx).\n" +
                 "3. Bring the folder to this PC and choose it. Files inside sub-folders such as firmware, brcm or lib/firmware are found too.\n" +
-                "\nAnything missing can be added later (Wi-Fi and Bluetooth also from the control center's Drivers page).");
+                "\nAnything missing can be added later (Wi-Fi, Bluetooth and the GPU also from the control center's Drivers page).");
             hekateBoot.Text = T("hekate から起動できるようにする", "Boot from hekate");
             hekateBoot.Description = T("UEFI と hekate の起動項目を ESP に置きます。", "Puts the UEFI and a hekate menu entry on the ESP.");
             hekateInstall.Text = T("hekate も入れる・新しくする（公式の最新リリースから）", "Also add or update hekate (latest official release)");
@@ -327,7 +331,7 @@ namespace SwitchPatcher
             UpdateEnabled();
             if (state == null && LastFirmwareFolder is string last && Directory.Exists(last) && SwitchFirmware.Find(last).Any) SetFirmware(last, false);
             else if (state == null) SetFirmware(null, false);
-            Go(state?.Step ?? (NoticeAccepted ? StepSd : StepNotice));
+            Go(state?.Step ?? StepNotice);   // 0.7.2: always starts with the notice; the agreement stays remembered
             Shown += async (_, _) => await LoadDisks();
             FormClosing += (_, e) =>
             {

@@ -3,7 +3,6 @@
   Build every driver and the control center, then make the files for one
   GitHub release:
     out\<Version>\SwitchDrivers-<Version>.zip      kits\Switch-* with the built .sys/.cat/.inf
-    out\<Version>\SwitchGpu-Vulkan-<Version>.zip   Vulkan/Direct3D/OpenGL files for the GPU kit (when built)
     out\<Version>\SwitchCenter-<app>-arm64.zip     the control center (self-contained, win-arm64)
     out\<Version>\SwitchPatcher-<app>-x64.zip     the PC tool that patches a Switch SD (self-contained, win-x64)
     out\<Version>\manifest.json                    versions, hardware IDs, minimum UEFI, SHA-256
@@ -48,6 +47,7 @@ function Publish-Release([string]$dir) {
   $m = Get-Content (Join-Path $dir 'manifest.json') -Raw | ConvertFrom-Json
   # One channel only (no beta / pre-releases since 2026-11-20): every release is the one the
   # control center and SwitchPatcher offer, so say in the notes what was tested on hardware.
+  if ((Get-ChangeNotes) -match '@@') { throw "release\notes\$Version.md still has an open place (@@...): write what was tested first." }
   $title = "Drivers $Version"
   $notes = @($title, '', (Get-ChangeNotes), '')
   $notes += '| Driver | Version | Device | Needs UEFI |', '|---|---|---|---|'
@@ -56,8 +56,8 @@ function Publish-Release([string]$dir) {
   if ($m.patcher) { $notes += "SwitchPatcher (PC): $($m.patcher.version) ($($m.patcher.file))" }
   if ($m.uefi) { $notes += "UEFI for the hekate boot chain: $($m.uefi.version) ($($m.uefi.bl33.file)). SwitchPatcher puts it on the SD; bl31.bin is not included (use your own)." }
   $notes += '', 'SHA-256 values are in manifest.json.'
-  $notes += '', 'Firmware is not included: USB (tegra21x_xusb_firmware), Wi-Fi (brcmfmac4356A3-pcie.bin/.txt) and Bluetooth (BCM4356A3.hcd) come from your own Switchroot Linux install (/lib/firmware, /lib/firmware/brcm). Add them with SwitchPatcher (Firmware folder) or, for Wi-Fi and Bluetooth, the control center (Drivers > Firmware).'
-  $notes += 'ファームウェアは入っていません。USB（tegra21x_xusb_firmware）、Wi-Fi（brcmfmac4356A3-pcie.bin/.txt）、Bluetooth（BCM4356A3.hcd）は、自分の Switchroot Linux のインストールファイル（/lib/firmware、/lib/firmware/brcm）から取り出して、SwitchPatcher の「ファームウェア」か、コントロールセンターの「ドライバー」タブ（Wi-Fi・BT）で入れてください。' 
+  $notes += '', 'Firmware is not included: USB (tegra21x_xusb_firmware), Wi-Fi (brcmfmac4356A3-pcie.bin/.txt), Bluetooth (BCM4356A3.hcd) and the GPU (nvidia/gm20b, only for GPU drawing) come from your own Switchroot Linux install (/lib/firmware, /lib/firmware/brcm). Add them with SwitchPatcher (Firmware folder) or, for Wi-Fi, Bluetooth and the GPU, the control center (Drivers > Firmware).'
+  $notes += 'ファームウェアは入っていません。USB（tegra21x_xusb_firmware）、Wi-Fi（brcmfmac4356A3-pcie.bin/.txt）、Bluetooth（BCM4356A3.hcd）、GPU（nvidia/gm20b。GPU で描くときだけ）は、自分の Switchroot Linux のインストールファイル（/lib/firmware、/lib/firmware/brcm）から取り出して、SwitchPatcher の「ファームウェア」か、コントロールセンターの「ドライバー」タブ（Wi-Fi・BT・GPU）で入れてください。' 
   $notesFile = Join-Path $dir 'release-notes.md'
   $notes -join "`n" | Set-Content $notesFile -Encoding utf8
   $files = Get-ChildItem $dir -File | Where-Object { $_.Name -ne 'release-notes.md' } | ForEach-Object FullName
@@ -101,10 +101,11 @@ $Drivers = @(
   @{ Dir = 'SwitchWlan';        Name = 'switchwlan';    Build = 'drivers\SwitchWlan\build.ps1';                                      Kit = 'Switch-Wlan';        Hwid = 'ACPI\SWOA0D01'; MinUefi = 'R405'; Ja = 'Wi-Fi'; En = 'Wi-Fi'; Boot = $false }
   # Display: WDDM display-only driver against the 10.0.26100 WDK, own build script. Replaced at the next
   # boot like GPIO/I2C: swapping the display driver live can leave the screen black until a restart.
-  @{ Dir = 'SwitchDisplay';     Name = 'switchdisplay'; Build = 'drivers\SwitchDisplay\build.ps1';                                Kit = 'Switch-Display';     Hwid = 'ACPI\SWOA0E01'; MinUefi = 'R408'; Ja = '画面（表示専用ドライバー）'; En = 'Display (display-only)'; Boot = $true }
+  # Since 1.13.43 it carries the GPU mode parts (off by default) with their licence texts.
+  @{ Dir = 'SwitchDisplay';     Name = 'switchdisplay'; Licenses = 'mesa\licenses'; Build = 'drivers\SwitchDisplay\build.ps1';                                Kit = 'Switch-Display';     Hwid = 'ACPI\SWOA0E01'; MinUefi = 'R408'; Ja = '画面'; En = 'Display'; Boot = $true }
   # GPU: idle unless the control center turns GPU drawing on (needs the user's own nvidia\gm20b firmware;
-  # no NVIDIA file is in the release). The kit keeps the test .cmd files of kits\Switch-Gpu.
-  @{ Dir = 'SwitchGpu';         Name = 'switchgpu';     Src = 'switchgpu.c';     Libs = @();                             Inc = $Spb; Kit = 'Switch-Gpu';         Hwid = 'ACPI\SWOA0F01'; MinUefi = 'R447'; Ja = 'GPU（実験的）'; En = 'GPU (experimental)'; Boot = $false }
+  # no NVIDIA file is in the release). Replaced at the next boot: in GPU mode DWM has it open all the time. The kit keeps the test .cmd files of kits\Switch-Gpu.
+  @{ Dir = 'SwitchGpu';         Name = 'switchgpu';     Src = 'switchgpu.c';     Libs = @();                             Inc = $Spb; Kit = 'Switch-Gpu';         Hwid = 'ACPI\SWOA0F01'; MinUefi = 'R447'; Ja = 'GPU（実験的）'; En = 'GPU (experimental)'; Boot = $true }
   @{ Dir = 'SwoaDiag';          Name = 'swoadiag';      Src = 'swoadiag.c';      Libs = @();                             Inc = @();  Kit = 'Switch-UsbDiag';     Hwid = '';              MinUefi = '' }
   @{ Dir = 'SwoaHello';         Name = 'SwoaHello';     Src = 'hello.c';         Libs = @();                             Inc = @();  Kit = 'Switch-Stage0';      Hwid = '';              MinUefi = '' }
 )
@@ -130,10 +131,25 @@ foreach ($d in $Drivers) {
   $kit = Join-Path $DriverStage $d.Kit
   New-Item -ItemType Directory -Force $kit | Out-Null
   Copy-Item (Join-Path $Root "kits\$($d.Kit)\*") $kit -Recurse
+  Remove-Item (Join-Path $kit 'GetKit*') -ErrorAction SilentlyContinue   # fetches test kits from the developer's own PC share
   foreach ($ext in 'sys', 'cat', 'inf') {
     $f = Join-Path $build "$($d.Name).$ext"
     if (Test-Path $f) { Copy-Item $f $kit }
   }
+  # Everything else the INF copies (switchdisplay: swrumd, DXVK, NVK, the Vulkan loaders)
+  if (Test-Path $inf) {
+    $part = ''
+    foreach ($line in Get-Content $inf) {
+      if ($line -match '^\s*\[(.+)\]') { $part = $Matches[1]; continue }
+      if ($part -ne 'SourceDisksFiles' -or $line -notmatch '^\s*([^;=\s]+)\s*=') { continue }
+      $name = $Matches[1]
+      if (Test-Path (Join-Path $kit $name)) { continue }
+      $f = Join-Path $build $name
+      if (-not (Test-Path $f)) { throw "$($d.Name).inf needs $name, but it is not in $build" }
+      Copy-Item $f $kit
+    }
+  }
+  if ($d.Licenses) { Copy-Item (Join-Path $Root $d.Licenses) (Join-Path $kit 'licenses') -Recurse }
   if ($d.Hwid) {
     $ver = (Select-String -Path $inf -Pattern '^\s*DriverVer\s*=\s*[^,]+,\s*(\S+)').Matches[0].Groups[1].Value
     $manifestDrivers += [ordered]@{
@@ -165,21 +181,6 @@ $manifestSd = [ordered]@{
 Copy-Item (Join-Path $Root 'tools\cert\SwitchWOA-Test.cer') $DriverStage
 $driversZip = Join-Path $Out "SwitchDrivers-$Version.zip"
 Compress-Archive -Path (Join-Path $DriverStage '*') -DestinationPath $driversZip -CompressionLevel Optimal
-# GPU apps (2026.12.5): the Vulkan, Direct3D (DXVK) and OpenGL files for the GPU kit
-# (mesa\buildenv\package.ps1 -> build\Vulkan-arm64, build\Vulkan-x64) go into their own
-# zip so the drivers zip that the control center downloads stays small. Unpack it into
-# the Switch-Gpu kit folder (it holds vulkan\ and vulkan-x64\).
-$vkArm = Join-Path $Root 'build\Vulkan-arm64'
-if (Test-Path (Join-Path $vkArm 'vulkan_nouveau.dll')) {
-  $vkStage = Join-Path $Stage 'gpu-vulkan'
-  New-Item -ItemType Directory -Force $vkStage | Out-Null
-  Copy-Item $vkArm (Join-Path $vkStage 'vulkan') -Recurse
-  $vkX64 = Join-Path $Root 'build\Vulkan-x64'
-  if (Test-Path (Join-Path $vkX64 'vulkan_nouveau.dll')) { Copy-Item $vkX64 (Join-Path $vkStage 'vulkan-x64') -Recurse }
-  Compress-Archive -Path (Join-Path $vkStage '*') -DestinationPath (Join-Path $Out "SwitchGpu-Vulkan-$Version.zip") -CompressionLevel Optimal
-}
-
-
 # ------------------------------------------------------- control center
 $csproj = Join-Path $Root 'app\SwitchCenter\src\SwitchCenter.csproj'
 $appVersion = ([xml](Get-Content $csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1

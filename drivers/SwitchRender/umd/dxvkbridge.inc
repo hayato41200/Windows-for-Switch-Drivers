@@ -1,4 +1,31 @@
 static void ProfNote(void);   /* presentbridge.inc (0.26.0 sampler) */
+static void SpForget(ID3D11Resource *res);   /* srcprobe.inc (0.38.0) */
+struct SWR_DEV;
+static void WaitDxvkIdle(struct SWR_DEV *d, LONG n);   /* presentbridge.inc */
+static BOOL FtOn(void);
+static BOOL ApFlush(struct SWR_DEV *d);      /* mergedpanel.inc (0.57.0) */
+static void ApDestroy(void *dev);
+static void MpTouch(void *res);   /* mergedpanel.inc (0.53.1): res was drawn into; NULL = maybe any */
+static void FtAdd(char op, void *res, void *src, LONG l, LONG t, LONG r, LONG b, UINT n);   /* 0.46.3 */   /* dwmtrace.inc (0.45.0) */
+static volatile LONG g_stSync, g_stSyncUs;
+static volatile LONG g_stTexMap[6], g_stMapSync;   /* 0.31.0: texture Map by type; dwm waits before Map */
+static int g_dwmMapSync = -1;
+static volatile LONG g_stUpd, g_stUpdKB, g_stUpdFlags[4], g_stCopy, g_stCopyRgn;   /* 0.32.0: upload / copy counters */
+static int g_appSync = -1;
+static BOOL AppSyncOn(void)
+{
+    if (g_appSync < 0) {
+        /* 0.30.0 (W8b3 flicker): dwm.exe waits too while swrumd-dwmsync.txt exists */
+        if (lstrcmpiA(g_exe, "dwm.exe") == 0) {
+            g_appSync = TestFile("C:\\Users\\Public\\swrumd-dwmsync.txt") != INVALID_FILE_ATTRIBUTES;
+            Log("dwm sync at Flush: %s (swrumd-dwmsync.txt)", g_appSync ? "on" : "off");
+        } else {
+            g_appSync = lstrcmpiA(g_exe, "WUDFHost.exe") != 0 &&
+                        TestFile("C:\\Users\\Public\\swrumd-appsync-off.txt") == INVALID_FILE_ATTRIBUTES;
+        }
+    }
+    return g_appSync == 1;
+}
 /* dxvkbridge.inc - W6d (swrumd 0.9.0): the D3D11 DDI calls go to DXVK.
  *
  * DXVK (d3d11 + dxgi, renamed swr_d3d11.dll / swr_dxgi.dll so they never clash
@@ -13,6 +40,7 @@ static void ProfNote(void);   /* presentbridge.inc (0.26.0 sampler) */
 
 #define COBJMACROS
 #include <d3d11.h>
+#include <d3d11_1.h>   /* 0.43.0: constant buffer offsets */
 #include <dxgi.h>
 
 typedef HRESULT(WINAPI *PFN_CREATEDXGIFACTORY1)(REFIID, void **);
@@ -56,7 +84,10 @@ static HRESULT DxInit(void)
     SetEnvironmentVariableA("LOADER_USE_UNSAFE_FILE_SEARCH", "1");   /* the loader ignores VK_DRIVER_FILES when elevated otherwise */
     /* 0.20.1 (W8b1): dwm.exe and the IDD host log into C:\Users\Public\swidd (the kit
      * makes it writable for them), one NVK trace per process. */
-    {
+    if (!SwrDebug()) {   /* 0.59.0: no files on a user's machine */
+        SetEnvironmentVariableA("DXVK_LOG_PATH", "none");
+        SetEnvironmentVariableA("DXVK_LOG_LEVEL", "none");
+    } else {
         BOOL idd = lstrcmpiA(g_exe, "dwm.exe") == 0 || lstrcmpiA(g_exe, "WUDFHost.exe") == 0;
         char tr[MAX_PATH];
         const char *dir = idd ? "C:\\Users\\Public\\swidd" : "C:\\Users\\Public";
@@ -69,13 +100,69 @@ static HRESULT DxInit(void)
     }
     /* NVK reads these with the CRT getenv(), which does not see SetEnvironmentVariable
      * (0.9.2 got no trace): _putenv_s updates the shared UCRT table and the process. */
-    if (!getenv("SWGPU_TRACE"))
+    if (SwrDebug() && !getenv("SWGPU_TRACE"))
         _putenv_s("SWGPU_TRACE", "C:\\Users\\Public\\swgpu-trace-umd.txt");   /* NVK bring-up trace + vk_error messages */
+    /* 0.58.0: without swrumd-nvktrace.txt no lines for each submit, wait and bind (~400 lines/s in dwm.exe). */
+    if (TestFile("C:\\Users\\Public\\swrumd-nvktrace.txt") == INVALID_FILE_ATTRIBUTES)
+        _putenv_s("SWGPU_TRACE_QUIET", "1");
     /* W7e: NVK caches HOST_CACHED (non-coherent) mappings only with this; DXVK
      * never uses that type, only vkreadback.inc does. */
     _putenv_s("SWGPU_CACHED", "all");
-    _putenv_s("MESA_LOG", "file");
-    _putenv_s("MESA_LOG_FILE", "C:\\Users\\Public\\swgpu-mesa-umd.txt");
+    /* 0.48.6 (test): the same WFI before each draw in every other process. With it only in dwm.exe the
+     * apps' own text was still wrong (menu text bolder on hover, Start menu text missing until hover).
+     * swrumd-appwfi-off.txt turns it off. */
+    if (lstrcmpiA(g_exe, "dwm.exe") != 0) {
+        BOOL awfi = TestFile("C:\\Users\\Public\\swrumd-appwfi-off.txt") == INVALID_FILE_ATTRIBUTES;
+        /* 0.48.7 (test): swrumd-appinv.txt = also invalidate the texture/data/constant caches
+         * (NVK_SWR_TC=4). It did not help the garbled text (0.48.8 fixed that), so off by default. */
+        BOOL ainv = TestFile("C:\\Users\\Public\\swrumd-appinv.txt") != INVALID_FILE_ATTRIBUTES;
+        _putenv_s("NVK_SWR_TC", !awfi ? "0" : ainv ? "4" : "3");
+        Log("bridge: app WFI before each draw: %s%s", awfi ? "on" : "off", awfi && ainv ? " + cache invalidate" : "");
+    }
+    /* 0.48.3 (W8b3 flicker): swrumd-dwmtc1/2/3.txt = NVK_SWR_TC for dwm.exe only */
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0) {
+        char tf[64]; int tm;
+        /* 0.48.5: the default for dwm.exe is a WFI before each draw (NVK_SWR_TC=3). Without it the
+         * Paint menu fell back to older content 23-31 times a run, with it once (tc-0402). The
+         * missing dependency is not identified yet. swrumd-dwmwfi-off.txt turns it off. */
+        BOOL wfi = TestFile("C:\\Users\\Public\\swrumd-dwmwfi-off.txt") == INVALID_FILE_ATTRIBUTES;
+        _putenv_s("NVK_SWR_TC", wfi ? "3" : "0");
+        Log("bridge: dwm.exe WFI before each draw: %s", wfi ? "on" : "off");
+        for (tm = 1; tm <= 3; ++tm) {
+            wsprintfA(tf, "C:\\Users\\Public\\swrumd-dwmtc%d.txt", tm);
+            if (TestFile(tf) == INVALID_FILE_ATTRIBUTES) continue;
+            wsprintfA(tf, "%d", tm);
+            _putenv_s("NVK_SWR_TC", tf);
+            Log("bridge: NVK_SWR_TC=%d (tiled cache test)", tm);
+            break;
+        }
+    }
+    /* 0.49.0: swrumd-tcN.txt (N 1..7) = NVK_SWR_TC in every process, wins over the flags above.
+     * 5 = WFI only before draws with a new constant buffer binding, 6 = only before the first draw
+     * of a render pass, 7 = constant cache invalidate without WFI (nvk_cmd_draw.c). */
+    {
+        char tf[64]; int tm;
+        for (tm = 1; tm <= 7; ++tm) {
+            wsprintfA(tf, "C:\\Users\\Public\\swrumd-tc%d.txt", tm);
+            if (TestFile(tf) == INVALID_FILE_ATTRIBUTES) continue;
+            wsprintfA(tf, "%d", tm);
+            _putenv_s("NVK_SWR_TC", tf);
+            Log("bridge: NVK_SWR_TC=%d (swrumd-tc%d.txt)", tm, tm);
+            break;
+        }
+    }
+    /* 0.48.4: swrumd-dwmvol.txt = NVK_SWR_VOL=1 (L2-uncached PTEs, needs switchgpu 0.23.9) for dwm.exe */
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0 &&
+        TestFile("C:\\Users\\Public\\swrumd-dwmvol.txt") != INVALID_FILE_ATTRIBUTES) {
+        _putenv_s("NVK_SWR_VOL", "1");
+        Log("bridge: NVK_SWR_VOL=1 (volatile PTE test)");
+    }
+    if (SwrDebug()) {
+        _putenv_s("MESA_LOG", "file");
+        _putenv_s("MESA_LOG_FILE", "C:\\Users\\Public\\swgpu-mesa-umd.txt");
+    } else {
+        _putenv_s("MESA_LOG", "null");
+    }
     if (!DxLoad("vulkan-1.dll")) return g_dxInitHr;                  /* DXVK's LoadLibrary("vulkan-1.dll") gets this one */
     hDxgi = DxLoad("swr_dxgi.dll");
     hD3d11 = DxLoad("swr_d3d11.dll");
@@ -120,7 +207,11 @@ typedef struct SWR_DEV {
     HANDLE KmCtx;                     /* switchrender context made with CreateContextCb, 0 = none yet */
     BOOL KmCtxFailed;
     ID3D11Query *PresQuery;           /* DXVK event query: GPU done before the kernel present */
+    HANDLE HrTimer;                   /* 0.49.0: high-resolution timer for WaitDxvkIdle, NULL = Sleep(1) */
+    int HrTried;
     struct SWR_KMA *Kma;              /* 0.23.0: present thread (presentbridge.inc) */
+    ID3D11DeviceContext1 *C1;         /* 0.43.0: constant buffer offsets (not referenced; lives with Ctx) */
+    int C1Tried;
 } SWR_DEV;
 _Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
 
@@ -130,6 +221,12 @@ typedef struct SWR_RES {
     UINT Samples;       /* W6f: >1 = multisampled (views pick the MS dimensions) */
     HANDLE RtRes;       /* W7c: runtime resource handle (for DeallocateCb) */
     D3DKMT_HANDLE KmRes, KmAlloc;   /* W7c: kernel resource / allocation, 0 = none */
+    ID3D11Resource *Pres;           /* 0.33.0: single draw buffer mode: the texture of KmAlloc
+                                       (Res is then DWM's one draw texture, copied here at present) */
+    const UCHAR *Cpu;   /* 0.45.0 dwm trace: CPU pointer of the last Map of a buffer (DXVK keeps it mapped) */
+    UINT CpuSize;       /* bytes of that buffer */
+    ULONG UpHash;       /* 0.45.0: hash of the last UpdateSubresourceUP of a buffer (Cpu = NULL then) */
+    UINT VidPn;         /* 0.52.0: a primary's VidPn source (0 panel or TV, 1 the other screen) */
 } SWR_RES;
 
 typedef struct SWR_RTV {
@@ -338,6 +435,7 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
     (void)hRt;
     memset(r, 0, sizeof(*r));
     r->Dim = (UINT)a->ResourceDimension;
+    if (a->pPrimaryDesc) r->VidPn = (UINT)a->pPrimaryDesc->VidPnSourceId;   /* 0.52.0 */
     if (a->pPrimaryDesc || (a->MiscFlags & ~(0x1u | 0x10u | 0x20u | 0x40u | 0x80u)))   /* W7a: swap chain / shared */
         Log("bridge: CreateResource dim %u misc 0x%X bind 0x%X primary %s (source %u, %ux%u)", (UINT)a->ResourceDimension,
             a->MiscFlags, a->BindFlags, a->pPrimaryDesc ? "yes" : "no", a->pPrimaryDesc ? (UINT)a->pPrimaryDesc->VidPnSourceId : 0,
@@ -449,7 +547,12 @@ static VOID APIENTRY BrDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOU
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RES *r = RES(hResource);
-    if (r->KmAlloc) ShareForget(r->Res);
+    if (r->Pres) {
+        if (r->KmAlloc) ShareForget(r->Pres);
+        ID3D11Resource_Release(r->Pres);
+        r->Pres = NULL;
+    } else if (r->KmAlloc) ShareForget(r->Res);
+    SpForget(r->Res);   /* 0.38.0 */
     if (r->Res) ID3D11Resource_Release(r->Res);
     r->Res = NULL;
     if (r->KmAlloc && d->Kt && d->Kt->pfnDeallocateCb) {
@@ -532,6 +635,8 @@ static VOID APIENTRY BrClearRenderTargetView(D3D10DDI_HDEVICE hDevice, D3D10DDI_
     SWR_DEV *d = DEV(hDevice);
     SWR_RTV *v = RTV(hView);
     RtvGet(v);
+    FtAdd('Q', NULL, NULL, 0, 0, 0, 0, 0);   /* 0.48.0 */
+    if (v->Res) MpTouch(v->Res->Res);
     if (v->Rtv) ID3D11DeviceContext_ClearRenderTargetView(d->Ctx, v->Rtv, c);
     Log("bridge: ClearRenderTargetView %.3f %.3f %.3f %.3f%s", c[0], c[1], c[2], c[3], v->Rtv ? "" : " (no view)");
 }
@@ -540,6 +645,8 @@ static VOID APIENTRY BrResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RES *dst = RES(hDst), *src = RES(hSrc);
+    InterlockedIncrement(&g_stCopy);
+    FtAdd('K', dst->Res, src->Res, 0, 0, 0, 0, 0);   /* 0.46.3 */
     if (dst->Res && src->Res) ID3D11DeviceContext_CopyResource(d->Ctx, dst->Res, src->Res);
     Log("bridge: ResourceCopy%s", dst->Res && src->Res ? "" : " (missing resource)");
 }
@@ -553,7 +660,31 @@ static VOID APIENTRY BrMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResourc
     HRESULT hr = E_INVALIDARG;
     memset(&m, 0, sizeof(m));
     ProfNote();
+    /* 0.31.0 (W8b3 flicker): the flicker frames show the Start menu's contents missing or
+     * from an older frame for one frame. WARP apps reach DWM through CPU uploads into
+     * textures (Map). swrumd-dwmmapsync.txt: dwm.exe waits until the GPU is idle before
+     * every texture Map (is DXVK handing out a buffer the GPU still reads, or an old one?). */
+    if (r->Dim == D3D10DDIRESOURCE_TEXTURE2D && (UINT)type < 6) InterlockedIncrement(&g_stTexMap[type]);
+    if (g_dwmMapSync < 0) {
+        g_dwmMapSync = lstrcmpiA(g_exe, "dwm.exe") == 0 &&
+                       TestFile("C:\\Users\\Public\\swrumd-dwmmapsync.txt") != INVALID_FILE_ATTRIBUTES;
+        if (lstrcmpiA(g_exe, "dwm.exe") == 0) Log("dwm wait before texture Map: %s (swrumd-dwmmapsync.txt)", g_dwmMapSync ? "on" : "off");
+    }
+    if (g_dwmMapSync == 1 && r->Dim == D3D10DDIRESOURCE_TEXTURE2D && r->Res) {
+        WaitDxvkIdle(d, 0x7FFFFFFF);
+        InterlockedIncrement(&g_stMapSync);
+    }
+    if (FtOn()) {   /* 0.48.0: M = Map (L type, Tp 1 buffer / 2 texture, R bytes) */
+        LONG sz = 0;
+        if (r->Dim == D3D10DDIRESOURCE_BUFFER && r->Res) { D3D11_BUFFER_DESC bd0; ID3D11Buffer_GetDesc((ID3D11Buffer *)r->Res, &bd0); sz = (LONG)bd0.ByteWidth; }
+        FtAdd('M', NULL, NULL, (LONG)type, r->Dim == D3D10DDIRESOURCE_BUFFER ? 1 : 2, sz, (LONG)((ULONG_PTR)r->Res & 0xFFFF), flags);
+    }
     if (r->Res) hr = ID3D11DeviceContext_Map(d->Ctx, r->Res, sub, (D3D11_MAP)type, flags, &m);
+    if (SUCCEEDED(hr) && r->Dim == D3D10DDIRESOURCE_BUFFER && type != D3D10_DDI_MAP_READ && FtOn()) {   /* 0.45.0 */
+        D3D11_BUFFER_DESC bd;
+        ID3D11Buffer_GetDesc((ID3D11Buffer *)r->Res, &bd);
+        r->Cpu = (const UCHAR *)m.pData; r->CpuSize = bd.ByteWidth;
+    }
     out->pData = m.pData;
     out->RowPitch = m.RowPitch;
     out->DepthPitch = m.DepthPitch;
@@ -574,7 +705,24 @@ static BOOL APIENTRY BrFlush(D3D10DDI_HDEVICE hDevice, UINT flags)
     SWR_DEV *d = DEV(hDevice);
     (void)flags;
     ProfNote();
-    ID3D11DeviceContext_Flush(d->Ctx);
+    FtAdd('F', NULL, NULL, 0, 0, 0, 0, 0);   /* 0.48.0 */
+    /* 0.29.0 (W8b3 blur): apps wait until the GPU has finished their work before Flush
+     * returns. DWM reads their shared textures on its own GPU queue and nothing in
+     * switchgpu / NVK orders the two (no implicit sync), so Paint's menu showed up empty
+     * (transparent) now and then. swrumd-appsync-off.txt turns it off. */
+    if (ApFlush(d)) {
+        /* 0.57.0: flushed, the GPU goes on by itself */
+    } else if (AppSyncOn()) {
+        LARGE_INTEGER f, t0, t1;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        WaitDxvkIdle(d, 0x7FFFFFFF);
+        QueryPerformanceCounter(&t1);
+        InterlockedIncrement(&g_stSync);
+        InterlockedExchangeAdd(&g_stSyncUs, (LONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
+    } else {
+        ID3D11DeviceContext_Flush(d->Ctx);
+    }
     { static volatile LONG q; if (LogQuota(&q, 300)) Log("bridge: Flush"); }
     return TRUE;
 }
@@ -590,8 +738,11 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     VkrbDestroy(d->Vk);
     d->Vk = NULL;
     KmaDestroy(d);
+    ApDestroy(d->Dev);   /* 0.57.0 */
     if (d->PresQuery) ID3D11Query_Release(d->PresQuery);
     d->PresQuery = NULL;
+    if (d->HrTimer) CloseHandle(d->HrTimer);
+    d->HrTimer = NULL;
     if (d->KmCtx && d->Kt && d->Kt->pfnDestroyContextCb) {
         D3DDDICB_DESTROYCONTEXT dc;
         dc.hContext = d->KmCtx;
@@ -607,8 +758,10 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     d->Dev = NULL;
 }
 
+#include "dwmtrace.inc"   /* 0.42.0 */
 #include "drawbridge.inc"   /* W6e: shaders, input layout, states, draws */
 #include "computebridge.inc"   /* W6g: compute, UAVs, tessellation, indirect */
+#include "srcprobe.inc"   /* 0.38.0: what DWM composed from */
 #include "presentbridge.inc"   /* W7a: DXGI present / blt (logging) */
 #include "stubbridge.inc"   /* W7g: OpenResource, ClearView, Discard, SO targets, offer/reclaim */
 

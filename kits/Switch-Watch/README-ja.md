@@ -22,3 +22,11 @@ Switch で `\DESKTOP-9Q9MN0V\D\SwitchShare\gpu\watch\WatchSetup.cmd` を実行�
 
 - `archive [名前]`: そのジョブが始まってから（または前回の archive から）共有フォルダーの `logs` に届いたファイルを、`runs\<ジョブ名>\<番号>-<名前>` に分けて保存します。Panel を何回も続けて流しても、前の回のログが消えません。
 - `update-watcher`: 共有フォルダーの `watch\Watch.ps1` で自分を置き換えて、起動し直します。これからは、見張り役の更新のために WatchSetup.cmd を実行し直す必要はありません。
+
+## 1.5.2（2026-12-14）
+
+- 見張り役の窓をクリックしても、止まらないようにしました（QuickEdit をオフ）。
+- 見張り役は、いま何をしているかを `C:\SwitchWOA-Watch\beat.txt` に書きます。
+- 新しいタスク `SwitchWOA-WatchDog` が 2 分ごとに（窓を出さずに）この記録を見ます。見張り役が 3 分以上（テストの手順の途中なら 40 分以上）止まっていたら、見張り役を起動し直して、止まっていた場所を `watch.log` に残します。
+- `watchinfo`: タスクの状態、Switch 側のログ、起動時のイベントを `gpu\ctl` に送ります。
+- 入れるには、WatchSetup.cmd をもう一度実行します。

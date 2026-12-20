@@ -1,5 +1,6 @@
 ;
-; switchdisplay.inf - Nintendo Switch built-in panel, WDDM display-only driver
+; switchdisplay.inf - Nintendo Switch built-in panel and TV: display-only, or with FullWanted = 1
+; (SwitchCenter's GPU mode, off by default) full WDDM display + render driver
 ; on the DSDT device DISP (ACPI\SWOA0E01, UEFI R408 or later)
 ;
 
@@ -9,17 +10,26 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = switchdisplay.cat
-DriverVer   = 12/10/2026,1.11.5.0
+DriverVer   = 12/20/2026,1.13.43.0
 PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 12
+SwDisp_UmdCopy = 11
+SwDisp_DxvkCopy = 11,swrdxvk
 
 [SourceDisksNames]
 1 = %DiskName%
 
 [SourceDisksFiles]
 switchdisplay.sys = 1
+swrumd.dll = 1
+swr_d3d11.dll = 1
+swr_dxgi.dll = 1
+vulkan-1.dll = 1
+vulkan-1-system.dll = 1
+vulkan_nouveau.dll = 1
+nouveau_icd.json = 1
 
 [Manufacturer]
 %Mfg% = Std, NTarm64
@@ -29,10 +39,23 @@ switchdisplay.sys = 1
 
 [SwDisp_Inst.NT]
 FeatureScore = F9
-CopyFiles = SwDisp_Copy
+CopyFiles = SwDisp_Copy, SwDisp_UmdCopy, SwDisp_DxvkCopy
 
 [SwDisp_Copy]
 switchdisplay.sys
+
+; 1.13.9 (step 2b): GPU mode (FullWanted = 1) needs the user-mode driver and DXVK + NVK.
+; switchdisplay.sys writes UserModeDriverName itself, only in GPU mode.
+[SwDisp_UmdCopy]
+swrumd.dll
+
+[SwDisp_DxvkCopy]
+swr_d3d11.dll
+swr_dxgi.dll
+vulkan-1.dll
+vulkan-1-system.dll
+vulkan_nouveau.dll
+nouveau_icd.json
 
 [SwDisp_Inst.NT.Services]
 AddService = switchdisplay, 0x00000002, SwDisp_Service
@@ -48,5 +71,5 @@ LoadOrderGroup = Video
 [Strings]
 Mfg         = "SwitchWOA"
 DiskName    = "SwitchWOA Display"
-DeviceDesc  = "Nintendo Switch Display (display-only)"
+DeviceDesc  = "Nintendo Switch Display"
 ServiceDesc = "Nintendo Switch Display"

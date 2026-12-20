@@ -1,0 +1,16 @@
+diff --git a/vulkaninfo/vulkaninfo.cpp b/vulkaninfo/vulkaninfo.cpp
+index df7ce02..05c141d 100644
+--- a/vulkaninfo/vulkaninfo.cpp
++++ b/vulkaninfo/vulkaninfo.cpp
+@@ -1499,6 +1499,11 @@ int main(int argc, char **argv) {
+         if (parse_data.output_category == OutputCategory::text && !parse_data.print_to_file) wait_for_console_destroy();
+         return 1;
+     }
++#elif defined(_WIN32)
++    // Windows for Switch: MinGW builds need the user32 functions too (null pointer crash otherwise).
++    User32Handles local_user32_handles;
++    user32_handles = &local_user32_handles;
++    if (!local_user32_handles.load()) return 1;
+ #endif
+ 
+     int return_code = 0;  // set in case of error

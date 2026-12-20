@@ -189,6 +189,7 @@ static VOID G2aRun(PSWD_CONTEXT Ctx)
     /* 2. Show the CPU-swizzled picture transposed, 4 direction variants. */
     if (!SwdFlipLock(&Ctx->FbLock)) { RegPutDword(L"G2aStep", 0xE3u); goto out; }
     locked = TRUE;
+    SwdFlipSettle(Ctx, FALSE);
     G2aSave(Ctx->DcVa, saved);
     RegPutDword(L"G2aSavedOptions", saved[12]);
     RegPutDword(L"G2aSavedSize", saved[1]);

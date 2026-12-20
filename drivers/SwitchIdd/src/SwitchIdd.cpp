@@ -25,7 +25,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-#define SWIDD_VERSION "0.1.16"
+#define SWIDD_VERSION "0.1.29"
 /* 0.1.12 (W8b3 speed): portrait=1 in config.txt makes the monitor 720x1280 like the
    Switch panel. The kit then turns it to landscape (DMDO_90/270), Windows composes
    the desktop already rotated, and switchdisplay copies frames without rotating. */
@@ -43,6 +43,11 @@ static int g_cfgSave = -1;
 /* 0.1.9 (W8b3a): config "panel=1" copies every frame to the Switch's own screen through
    switchdisplay 1.11.0 (escape 'SWDF'). */
 static int g_cfgPanel = 0;
+/* 0.1.29 (GPU desktop from SwitchCenter): "desktop=1 boot=<s>" in config.txt is written at sign-in
+   for this boot only (boot = UTC seconds since 1601 when Windows started). The root device stays
+   after a restart; with a config of an earlier boot no monitor is reported, so the sign-in screen
+   is never on a screen that nothing shows. Test configs (no desktop=1) are not checked. */
+static bool g_cfgStale = false;
 
 /* ---- log --------------------------------------------------------------- */
 
@@ -187,12 +192,22 @@ struct SWIDD_PANEL_BUF {
     SIZE_T Bytes;
     UINT W, H, Pitch;
 };
+#define PANEL_STG 3                        /* 0.1.28: was 2 */
 struct SWIDD_PANEL {
     D3DKMT_HANDLE Adapter;
     ULONG Version;
-    ID3D11Texture2D *Stg[2];               /* 0.1.14: GPU copies of DWM frames, read by CopyThread */
-    LARGE_INTEGER StgT0[2];
-    int StgReady, StgBusy;                 /* staging index or -1 (under Lock) */
+    ID3D11Texture2D *Stg[PANEL_STG];               /* 0.1.14: GPU copies of DWM frames, read by CopyThread */
+    ID3D11Query *Done;                     /* 0.1.17: copy finished before DWM gets the buffer back */
+    ULONGLONG CopyWaitUs, CopyWaits, CopyWaitTimeouts;
+    ID3D11Texture2D *Chk;                  /* 0.1.18: race check copy (racecheck.txt) */
+    ULONGLONG ChkFrames, ChkDiff, ChkRows, ChkSkip;
+    LARGE_INTEGER StgT0[PANEL_STG];
+    int StgBusy;                           /* staging index being sent or -1 (under Lock) */
+    /* 0.1.28: finished copies waiting for the panel, oldest first (under Lock). One copy is
+       busy for most of a panel refresh (the flip wait), so with two textures a second DWM frame
+       in the same refresh overwrote the waiting one (~5 frames/s lost). Two may wait now. */
+    int StgQ[PANEL_STG], StgQn, StgQmax;
+    ULONGLONG QWaited;                     /* frames that found another one waiting */
     ID3D11DeviceContext *Ctx;
     HANDLE CopyThread, CopyWake;
     UINT W, H;
@@ -208,6 +223,22 @@ struct SWIDD_PANEL {
     volatile ULONGLONG LastEscape;         /* GetTickCount64 of the last escape */
 };
 static SWIDD_PANEL g_panel;
+#define FL_TILE 64
+#define FL_MAXT 512
+#define FL_HIST 16
+static struct {
+    int On;
+    UINT W, H, Tx, Ty;
+    ULONG Hash[FL_HIST][FL_MAXT];         /* ring: frame n % FL_HIST (0.1.23: 16 frames, was 3) */
+    ULONGLONG Old, Later, Unique;         /* 0.1.23: odd frame = an older frame / shown again later / never seen */
+    ULONGLONG PendFrame, PendId;          /* 0.1.23: odd frame waiting to be seen again (0 = none) */
+    UINT PendN;
+    USHORT PendT[FL_MAXT];
+    ULONG PendH[FL_MAXT];
+    UCHAR *Prev;                          /* pixels of frame n-1, tight rows */
+    ULONGLONG Frames, Flashes, Saved, T0;
+    ULONGLONG Reverts, RevSaved, RevK[8];   /* 0.1.25: short excursions (3..6 frames) that come back */
+} g_fl = { -1 };
 
 static NTSTATUS PanelEscape(D3DKMT_HANDLE a, SWD_IDD_ESCAPE *e)
 {
@@ -289,17 +320,28 @@ static DWORD WINAPI PanelCopyThread(LPVOID);
 static void PanelOpen(void)
 {
     g_panel.Ready = g_panel.Busy = -1;
-    g_panel.StgReady = g_panel.StgBusy = -1;
+    g_panel.StgBusy = -1;
+    g_panel.StgQn = 0;
+    /* test switches: swidd-stg2.txt = one waiting frame as before, swidd-oldflip.txt = switchdisplay's old flip wait */
+    g_panel.StgQmax = GetFileAttributesW(L"C:\\Users\\Public\\swidd-stg2.txt") != INVALID_FILE_ATTRIBUTES ? 1 : 2;
+    ULONG oldFlip = GetFileAttributesW(L"C:\\Users\\Public\\swidd-oldflip.txt") != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+    Log("panel: up to %d waiting frames, %s flip wait", g_panel.StgQmax, oldFlip ? "old" : "new");
     D3DKMT_ENUMADAPTERS2 e = {};
     NTSTATUS st = D3DKMTEnumAdapters2(&e);
     if (st != 0 || e.NumAdapters == 0) { Log("panel: D3DKMTEnumAdapters2 0x%08lX", (unsigned long)st); return; }
+    Log("panel: %lu adapters to ask", (unsigned long)e.NumAdapters);
     e.pAdapters = (D3DKMT_ADAPTERINFO *)calloc(e.NumAdapters, sizeof(D3DKMT_ADAPTERINFO));
     if (!e.pAdapters) return;
     st = D3DKMTEnumAdapters2(&e);
     for (ULONG i = 0; st == 0 && i < e.NumAdapters; i++) {
         SWD_IDD_ESCAPE v = {};
         v.Magic = SWD_IDD_MAGIC_VER;
+        v.Width = oldFlip;
         NTSTATUS es = PanelEscape(e.pAdapters[i].hAdapter, &v);
+        /* 0.1.26: say what each adapter answered, so a missing switchdisplay can be explained. */
+        Log("panel: adapter %lu luid %08lX:%08lX escape 0x%08lX version 0x%06lX", i,
+            (unsigned long)e.pAdapters[i].AdapterLuid.HighPart, (unsigned long)e.pAdapters[i].AdapterLuid.LowPart,
+            (unsigned long)es, (unsigned long)v.Version);
         if (!g_panel.Adapter && es == 0 && v.Version != 0) {
             g_panel.Adapter = e.pAdapters[i].hAdapter;
             g_panel.Version = v.Version;
@@ -360,7 +402,7 @@ static void PanelClose(void)
         CloseHandle(g_panel.Thread);
     }
     if (g_panel.Wake) { CloseHandle(g_panel.Wake); DeleteCriticalSection(&g_panel.Lock); }
-    for (int k = 0; k < 2; k++)
+    for (int k = 0; k < PANEL_STG; k++)
         if (g_panel.Stg[k]) g_panel.Stg[k]->Release();
     for (int i = 0; i < PANEL_BUFS; i++)
         if (g_panel.Buf[i].Mem) VirtualFree(g_panel.Buf[i].Mem, 0, MEM_RELEASE);
@@ -372,6 +414,15 @@ static void PanelClose(void)
         c.hAdapter = g_panel.Adapter;
         D3DKMTCloseAdapter(&c);
     }
+    if (g_panel.Done) g_panel.Done->Release();
+    if (g_panel.Chk) g_panel.Chk->Release();
+    if (g_fl.On > 0) Log("panel: flash catcher: %llu frames, %llu flashes, %llu saved; odd frame = older frame %llu, shown again later %llu, never seen %llu (" SWIDD_VERSION ")", g_fl.Frames, g_fl.Flashes, g_fl.Saved, g_fl.Old, g_fl.Later, g_fl.Unique);
+    if (g_fl.On > 0) Log("panel: revert catcher: %llu reverts (back after 3: %llu, 4: %llu, 5: %llu, 6: %llu frames), %llu saved", g_fl.Reverts, g_fl.RevK[3], g_fl.RevK[4], g_fl.RevK[5], g_fl.RevK[6], g_fl.RevSaved);
+    g_panel.Chk = NULL;
+    Log("panel: race check: %llu frames checked, %llu changed while held (%llu rows), %llu skipped (0.1.18)",
+        g_panel.ChkFrames, g_panel.ChkDiff, g_panel.ChkRows, g_panel.ChkSkip);
+    Log("panel: copy waits %llu, avg %llu us, gave up %llu (0.1.17)", g_panel.CopyWaits,
+        g_panel.CopyWaits ? g_panel.CopyWaitUs / g_panel.CopyWaits : 0ull, g_panel.CopyWaitTimeouts);
     Log("panel: closed: given %u, shown %u, dropped %u, skipped %u, errors %u (last 0x%08lX)", g_panel.Given,
         g_panel.Shown, g_panel.Dropped, g_panel.Skipped, g_panel.Errors, (unsigned long)g_panel.Last);
     g_panel = SWIDD_PANEL();
@@ -387,17 +438,91 @@ static void PanelFinish(int k);
 
 /* 0.1.14: the swap chain thread only queues the GPU copy into a free staging texture;
    CopyThread maps it and copies it out, so the next DWM frame is taken at once. */
+/* 0.1.18 (flicker): does DWM draw into a buffer while the IDD still holds it?
+   With C:\Users\Public\swidd-racecheck.txt (0.1.19: outside swidd, the kit empties it), every 2nd frame is copied a second
+   time 20 ms after the first copy and the two copies are compared. While the IDD
+   holds the buffer nobody may change it, so any difference means DWM (or the GPU)
+   wrote into a buffer it does not own: half-drawn frames on the panel. */
+static BOOL PanelWaitQuery(ID3D11DeviceContext *ctx, ID3D11Query *q, int ms)
+{
+    LARGE_INTEGER a, b, f;
+    BOOL done = FALSE;
+    QueryPerformanceCounter(&a);
+    QueryPerformanceFrequency(&f);
+    ctx->End(q);
+    ctx->Flush();
+    for (int n = 0; n < 2000000; n++) {
+        if (ctx->GetData(q, &done, sizeof(done), 0) == S_OK && done) return TRUE;
+        if (n > 50) Sleep(0);
+        QueryPerformanceCounter(&b);
+        if ((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart > ms) return FALSE;
+    }
+    return FALSE;
+}
+
+static void PanelRaceCheck(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, ID3D11Texture2D *first)
+{
+    static int on = -1;
+    static ULONG frame;
+    if (on < 0) {
+        on = GetFileAttributesW(L"C:\\Users\\Public\\swidd-racecheck.txt") != INVALID_FILE_ATTRIBUTES;
+        Log("panel: race check %s (racecheck.txt)", on ? "on" : "off");
+    }
+    if (!on || !g_panel.Done || (++frame & 1)) return;
+    D3D11_TEXTURE2D_DESC td;
+    first->GetDesc(&td);
+    if (g_panel.Chk) {
+        D3D11_TEXTURE2D_DESC cd;
+        g_panel.Chk->GetDesc(&cd);
+        if (cd.Width != td.Width || cd.Height != td.Height || cd.Format != td.Format) { g_panel.Chk->Release(); g_panel.Chk = NULL; }
+    }
+    if (!g_panel.Chk && FAILED(dev->CreateTexture2D(&td, NULL, &g_panel.Chk))) { g_panel.Chk = NULL; g_panel.ChkSkip++; return; }
+    Sleep(20);
+    ctx->CopySubresourceRegion(g_panel.Chk, 0, 0, 0, 0, tex, 0, NULL);
+    if (!PanelWaitQuery(ctx, g_panel.Done, 100)) { g_panel.ChkSkip++; return; }
+    D3D11_MAPPED_SUBRESOURCE m1, m2;
+    if (FAILED(ctx->Map(first, 0, D3D11_MAP_READ, 0, &m1))) { g_panel.ChkSkip++; return; }
+    if (FAILED(ctx->Map(g_panel.Chk, 0, D3D11_MAP_READ, 0, &m2))) { ctx->Unmap(first, 0); g_panel.ChkSkip++; return; }
+    ULONG rows = 0;
+    for (UINT y = 0; y < td.Height; y++)
+        if (memcmp((UCHAR *)m1.pData + (SIZE_T)y * m1.RowPitch, (UCHAR *)m2.pData + (SIZE_T)y * m2.RowPitch, (SIZE_T)td.Width * 4)) rows++;
+    ctx->Unmap(g_panel.Chk, 0);
+    ctx->Unmap(first, 0);
+    g_panel.ChkFrames++;
+    if (rows) {
+        g_panel.ChkDiff++;
+        g_panel.ChkRows += rows;
+        if (g_panel.ChkDiff <= 20) Log("panel: race check: frame changed while held, %lu of %u rows differ", rows, td.Height);
+    }
+}
+
 static void PanelFrame(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex)
 {
     D3D11_TEXTURE2D_DESC td;
     tex->GetDesc(&td);
     EnterCriticalSection(&g_panel.Lock);
-    int busy = g_panel.StgBusy, k = g_panel.StgReady;
-    if (k >= 0) { g_panel.StgReady = -1; g_panel.Dropped++; }   /* not read yet: reuse it */
+    int busy = g_panel.StgBusy, k = -1;
+    if (g_panel.StgQn > 0) g_panel.QWaited++;
+    if (g_panel.StgQn >= g_panel.StgQmax) {   /* too many waiting: the oldest is dropped and reused */
+        k = g_panel.StgQ[0];
+        for (int i = 1; i < g_panel.StgQn; i++) g_panel.StgQ[i - 1] = g_panel.StgQ[i];
+        g_panel.StgQn--;
+        g_panel.Dropped++;
+    }
+    /* else a texture that is neither busy nor waiting (3 textures, at most 1 + 1 in use here) */
+    for (int t = 0; t < PANEL_STG && k < 0; t++) {
+        int used = t == busy;
+        for (int i = 0; i < g_panel.StgQn; i++) if (g_panel.StgQ[i] == t) used = 1;
+        if (!used) k = t;
+    }
     LeaveCriticalSection(&g_panel.Lock);
     if (!g_panel.Stg[0] || td.Width != g_panel.W || td.Height != g_panel.H) {
+        EnterCriticalSection(&g_panel.Lock);
+        g_panel.StgQn = 0;                    /* waiting frames of the old size are not shown */
+        busy = g_panel.StgBusy;
+        LeaveCriticalSection(&g_panel.Lock);
         if (busy >= 0) return;   /* the copy thread still reads the old size; next frame */
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < PANEL_STG; i++) {
             if (g_panel.Stg[i]) { g_panel.Stg[i]->Release(); g_panel.Stg[i] = NULL; }
             D3D11_TEXTURE2D_DESC sd = td;
             sd.Usage = D3D11_USAGE_STAGING;
@@ -412,15 +537,50 @@ static void PanelFrame(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Textur
         }
         g_panel.W = td.Width;
         g_panel.H = td.Height;
-        k = -1;
+        k = 0;
     }
-    if (k < 0) k = busy == 0 ? 1 : 0;
+    if (k < 0) k = busy == 0 ? 1 : 0;       /* cannot happen */
     QueryPerformanceCounter(&g_panel.StgT0[k]);
     ctx->CopySubresourceRegion(g_panel.Stg[k], 0, 0, 0, 0, tex, 0, NULL);
-    ctx->Flush();
+    /* 0.1.17 (flicker): DWM gets this buffer back at IddCxSwapChainFinishedProcessingFrame
+       and draws the next frame into it on its own GPU channel. switchgpu has no implicit
+       sync between processes, so the copy could still be queued and read the half-drawn
+       next frame (menus and Settings flickered). Wait until the GPU copy is done first.
+       C:\Users\Public\swidd-nocopywait.txt turns this off (to compare). */
+    static int noWait = -1;
+    if (noWait < 0) noWait = GetFileAttributesW(L"C:\\Users\\Public\\swidd-nocopywait.txt") != INVALID_FILE_ATTRIBUTES;
+    if (!noWait) {
+        if (!g_panel.Done) {
+            D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+            if (FAILED(dev->CreateQuery(&qd, &g_panel.Done))) g_panel.Done = NULL;
+        }
+        if (g_panel.Done) {
+            LARGE_INTEGER a, b, f;
+            QueryPerformanceCounter(&a);
+            ctx->End(g_panel.Done);
+            ctx->Flush();
+            BOOL done = FALSE;
+            for (int n = 0; n < 200000; n++) {
+                if (ctx->GetData(g_panel.Done, &done, sizeof(done), 0) == S_OK && done) break;
+                if (n > 50) Sleep(0);
+                if ((n & 1023) == 1023) {
+                    QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
+                    if ((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart > 100) break;   /* give up after 100 ms */
+                }
+            }
+            QueryPerformanceCounter(&b);
+            QueryPerformanceFrequency(&f);
+            g_panel.CopyWaitUs += (ULONGLONG)((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
+            g_panel.CopyWaits++;
+            if (!done) g_panel.CopyWaitTimeouts++;
+            if (done) PanelRaceCheck(dev, ctx, tex, g_panel.Stg[k]);
+        }
+    } else {
+        ctx->Flush();
+    }
     if (!g_panel.CopyThread) { PanelFinish(k); return; }
     EnterCriticalSection(&g_panel.Lock);
-    g_panel.StgReady = k;
+    g_panel.StgQ[g_panel.StgQn++] = k;
     LeaveCriticalSection(&g_panel.Lock);
     SetEvent(g_panel.CopyWake);
 }
@@ -432,17 +592,182 @@ static DWORD WINAPI PanelCopyThread(LPVOID)
     while (!g_panel.Stop) {
         WaitForSingleObject(g_panel.CopyWake, 100);
         EnterCriticalSection(&g_panel.Lock);
-        int k = g_panel.StgReady;
-        g_panel.StgReady = -1;
+        int k = -1;
+        if (g_panel.StgQn > 0) {
+            k = g_panel.StgQ[0];
+            for (int i = 1; i < g_panel.StgQn; i++) g_panel.StgQ[i - 1] = g_panel.StgQ[i];
+            g_panel.StgQn--;
+        }
         g_panel.StgBusy = k;
+        int more = g_panel.StgQn;
         LeaveCriticalSection(&g_panel.Lock);
         if (k >= 0 && !g_panel.Stop) PanelFinish(k);
         EnterCriticalSection(&g_panel.Lock);
         g_panel.StgBusy = -1;
         LeaveCriticalSection(&g_panel.Lock);
+        if (more) SetEvent(g_panel.CopyWake);   /* auto-reset event: the next waiting frame */
     }
     if (av) AvRevertMmThreadCharacteristics(av);
     return 0;
+}
+
+/* 0.1.20 (flicker): catch the flicker frame. With C:\Users\Public\swidd-flash.txt every
+   frame the panel gets is hashed in 64x64 tiles (every 2nd row). A tile that is the same
+   in frames n-2 and n but different in n-1 is a one-frame flash: frame n-1 and frame n
+   are saved as swidd\flash-NN-a.bmp (the odd frame) and flash-NN-b.bmp (the next one). */
+
+static void FlashSave(const char *tag, ULONGLONG nr, const UCHAR *px, UINT w, UINT h, UINT pitch)
+{
+    char path[MAX_PATH];
+    wsprintfA(path, "C:\\Users\\Public\\swidd\\flash-%02u-%s.bmp", (UINT)nr, tag);
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    BITMAPFILEHEADER fh;
+    BITMAPINFOHEADER ih;
+    ZeroMemory(&fh, sizeof(fh));
+    ZeroMemory(&ih, sizeof(ih));
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(fh) + sizeof(ih);
+    fh.bfSize = fh.bfOffBits + w * 4 * h;
+    ih.biSize = sizeof(ih);
+    ih.biWidth = (LONG)w;
+    ih.biHeight = -(LONG)h;               /* top-down */
+    ih.biPlanes = 1;
+    ih.biBitCount = 32;
+    ih.biCompression = BI_RGB;
+    DWORD wr;
+    WriteFile(f, &fh, sizeof(fh), &wr, NULL);
+    WriteFile(f, &ih, sizeof(ih), &wr, NULL);
+    for (UINT y = 0; y < h; y++) WriteFile(f, px + (SIZE_T)y * pitch, w * 4, &wr, NULL);
+    CloseHandle(f);
+}
+
+static void FlashCheck(const UCHAR *px, UINT pitch, UINT w, UINT h)
+{
+    if (g_fl.On < 0) {
+        g_fl.On = GetFileAttributesW(L"C:\\Users\\Public\\swidd-flash.txt") != INVALID_FILE_ATTRIBUTES;
+        Log("panel: flash catcher %s (swidd-flash.txt)", g_fl.On ? "on" : "off");
+    }
+    if (!g_fl.On) return;
+    if (!g_fl.T0) g_fl.T0 = GetTickCount64();
+    if (w != g_fl.W || h != g_fl.H) {
+        free(g_fl.Prev);
+        g_fl.Prev = (UCHAR *)malloc((SIZE_T)w * 4 * h);
+        g_fl.W = w; g_fl.H = h;
+        g_fl.Tx = (w + FL_TILE - 1) / FL_TILE;
+        g_fl.Ty = (h + FL_TILE - 1) / FL_TILE;
+        g_fl.Frames = 0;
+        if (!g_fl.Prev || g_fl.Tx * g_fl.Ty > FL_MAXT) { g_fl.On = 0; Log("panel: flash catcher off (%ux%u)", w, h); return; }
+    }
+    ULONG *cur = g_fl.Hash[g_fl.Frames % FL_HIST];
+    for (UINT t = 0; t < g_fl.Tx * g_fl.Ty; t++) cur[t] = 2166136261u;
+    for (UINT y = 0; y < h; y += 2) {
+        const ULONG *row = (const ULONG *)(px + (SIZE_T)y * pitch);
+        ULONG *hr = cur + (y / FL_TILE) * g_fl.Tx;
+        for (UINT x = 0; x < w; x++) hr[x / FL_TILE] = (hr[x / FL_TILE] ^ row[x]) * 16777619u;
+    }
+    /* 0.1.23: does the odd frame of the last flash come back later (it was a NEW frame shown
+       too early, and the frame after it an old one again)? */
+    if (g_fl.PendFrame) {
+        UINT m = 0;
+        for (UINT i = 0; i < g_fl.PendN; i++) if (cur[g_fl.PendT[i]] == g_fl.PendH[i]) m++;
+        if (m == g_fl.PendN) {
+            g_fl.Later++;
+            if (g_fl.PendId <= 5000) Log("panel: flash #%llu: its odd frame was shown again %llu frames later (a newer frame shown too early)", g_fl.PendId, g_fl.Frames - g_fl.PendFrame);
+            g_fl.PendFrame = 0;
+        } else if (g_fl.Frames - g_fl.PendFrame > 60) {
+            g_fl.Unique++;
+            if (g_fl.PendId <= 5000) Log("panel: flash #%llu: its odd frame was never shown before or after (content seen only once)", g_fl.PendId);
+            g_fl.PendFrame = 0;
+        }
+    }
+    if (g_fl.Frames >= 2) {
+        const ULONG *p1 = g_fl.Hash[(g_fl.Frames - 1) % FL_HIST], *p2 = g_fl.Hash[(g_fl.Frames - 2) % FL_HIST];
+        UINT n = 0, x0 = 999, y0 = 999, x1 = 0, y1 = 0;
+        for (UINT t = 0; t < g_fl.Tx * g_fl.Ty; t++) {
+            if (cur[t] == p2[t] && cur[t] != p1[t]) {
+                UINT tx = t % g_fl.Tx, ty = t / g_fl.Tx;
+                n++;
+                if (tx < x0) x0 = tx; if (tx > x1) x1 = tx;
+                if (ty < y0) y0 = ty; if (ty > y1) y1 = ty;
+            }
+        }
+        if (n) {
+            g_fl.Flashes++;
+            if (g_fl.Flashes <= 5000)
+                Log("panel: flash #%llu at panel frame %llu: %u tiles, x %u..%u y %u..%u (px)", g_fl.Flashes, g_fl.Frames, n,
+                    x0 * FL_TILE, (x1 + 1) * FL_TILE, y0 * FL_TILE, (y1 + 1) * FL_TILE);
+            /* 0.1.23: the odd frame (n-1) on the changed tiles: equal to an older frame n-1-k? */
+            {
+                const ULONG *odd = p1;
+                UINT kmax = (UINT)(g_fl.Frames - 1 < FL_HIST - 2 ? g_fl.Frames - 1 : FL_HIST - 2), kfound = 0;   /* slot n-1-k must not be n's */
+                for (UINT k = 2; k <= kmax && !kfound; k++) {
+                    const ULONG *old = g_fl.Hash[(g_fl.Frames - 1 - k) % FL_HIST];
+                    UINT m = 0;
+                    for (UINT t = 0; t < g_fl.Tx * g_fl.Ty; t++) if (cur[t] == p2[t] && cur[t] != p1[t] && old[t] == odd[t]) m++;
+                    if (m == n) kfound = k;
+                }
+                if (g_fl.PendFrame) { g_fl.Unique++; g_fl.PendFrame = 0; }   /* overlapped by a new flash: count as unseen */
+                if (kfound) {
+                    g_fl.Old++;
+                    if (g_fl.Flashes <= 5000) Log("panel: flash #%llu: odd frame = the frame %u frames before it (an OLD frame shown again)", g_fl.Flashes, kfound);
+                } else {
+                    g_fl.PendN = 0;
+                    for (UINT t = 0; t < g_fl.Tx * g_fl.Ty; t++)
+                        if (cur[t] == p2[t] && cur[t] != p1[t]) { g_fl.PendT[g_fl.PendN] = (USHORT)t; g_fl.PendH[g_fl.PendN] = odd[t]; g_fl.PendN++; }
+                    g_fl.PendFrame = g_fl.Frames;
+                    g_fl.PendId = g_fl.Flashes;
+                }
+            }
+            /* 0.1.21: the kit's 30 s load window (a bouncing square) flashes too; save
+               only from 60 s on, when the user is trying menus */
+            /* 0.1.22: 1-2 tile flashes are the mouse pointer (drawn into the frame) after a tap */
+            if (g_fl.Saved < 8 && n >= 6 && GetTickCount64() - g_fl.T0 > 60000) {
+                g_fl.Saved++;
+                FlashSave("a", g_fl.Saved, g_fl.Prev, w, h, w * 4);
+                FlashSave("b", g_fl.Saved, px, w, h, pitch);
+            }
+        }
+    }
+    /* 0.1.25 (W8b3 menu flicker): the menu that loses its lower half for 2-3 frames (slow-motion
+       video) is not A-B-A. A tile that now shows again what it showed k frames ago (k = 3..6, about
+       50-100 ms) after k-1 frames of something else is a short excursion that came back. Tiles that
+       changed in each of the last 8 frames (the ticker, animations) do not count. */
+    if (g_fl.Frames >= 9) {
+        UINT kmin = 99, n = 0, x0 = 999, y0 = 999, x1 = 0, y1 = 0;
+        for (UINT t = 0; t < g_fl.Tx * g_fl.Ty; t++) {
+            UINT busy = 1, j, k;
+            for (j = 1; j <= 8 && busy; j++)
+                if (g_fl.Hash[(g_fl.Frames - j) % FL_HIST][t] == g_fl.Hash[(g_fl.Frames - j - 1) % FL_HIST][t]) busy = 0;
+            if (busy) continue;
+            if (cur[t] == g_fl.Hash[(g_fl.Frames - 1) % FL_HIST][t]) continue;   /* unchanged now */
+            for (k = 3; k <= 6; k++) {
+                if (cur[t] != g_fl.Hash[(g_fl.Frames - k) % FL_HIST][t]) continue;
+                for (j = 1; j < k; j++) if (g_fl.Hash[(g_fl.Frames - j) % FL_HIST][t] == cur[t]) break;
+                if (j < k) break;   /* seen within the excursion: not a clean return */
+                UINT tx = t % g_fl.Tx, ty = t / g_fl.Tx;
+                n++;
+                if (k < kmin) kmin = k;
+                if (tx < x0) x0 = tx; if (tx > x1) x1 = tx;
+                if (ty < y0) y0 = ty; if (ty > y1) y1 = ty;
+                break;
+            }
+        }
+        if (n >= 4) {
+            g_fl.Reverts++;
+            g_fl.RevK[kmin < 8 ? kmin : 7]++;
+            if (g_fl.Reverts <= 2000)
+                Log("panel: revert #%llu at panel frame %llu: %u tiles back to %u frames ago, x %u..%u y %u..%u (px)", g_fl.Reverts, g_fl.Frames, n, kmin,
+                    x0 * FL_TILE, (x1 + 1) * FL_TILE, y0 * FL_TILE, (y1 + 1) * FL_TILE);
+            if (g_fl.RevSaved < 8 && n >= 6 && GetTickCount64() - g_fl.T0 > 60000) {
+                g_fl.RevSaved++;
+                FlashSave("rev-a", g_fl.RevSaved, g_fl.Prev, w, h, w * 4);   /* the last frame of the excursion */
+                FlashSave("rev-b", g_fl.RevSaved, px, w, h, pitch);          /* back */
+            }
+        }
+    }
+    for (UINT y = 0; y < h; y++) memcpy(g_fl.Prev + (SIZE_T)y * w * 4, px + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+    g_fl.Frames++;
 }
 
 static void PanelFinish(int k)
@@ -457,13 +782,27 @@ static void PanelFinish(int k)
     /* DO_NOT_WAIT: the runtime lock is not held while the GPU copy is still running,
        so the swap chain thread can take the next frame meanwhile. */
     HRESULT hr;
-    while ((hr = ctx->Map(stg, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) == DXGI_ERROR_WAS_STILL_DRAWING && !g_panel.Stop)
-        Sleep(1);
+    /* 0.1.27: Sleep(1) sleeps a whole timer tick (~15.6 ms) in WUDFHost, which does not raise the
+       timer resolution; poll with a high-resolution waitable timer every 0.5 ms instead
+       (pointed out on X by mintian, 2026-12-14). Falls back to Sleep(1) without the timer. */
+    static HANDLE s_hrTimer = (HANDLE)-1;
+    if (s_hrTimer == (HANDLE)-1)
+        s_hrTimer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                           TIMER_ALL_ACCESS);
+    while ((hr = ctx->Map(stg, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) == DXGI_ERROR_WAS_STILL_DRAWING && !g_panel.Stop) {
+        LARGE_INTEGER due;
+        due.QuadPart = -5000;   /* 0.5 ms, relative, 100 ns units */
+        if (s_hrTimer && SetWaitableTimer(s_hrTimer, &due, 0, NULL, NULL, FALSE))
+            WaitForSingleObject(s_hrTimer, 5);
+        else
+            Sleep(1);
+    }
     if (FAILED(hr)) {
         if (g_panel.Errors++ < 5) Log("panel: Map hr=0x%08lX", (unsigned long)hr);
         return;
     }
     QueryPerformanceCounter(&tm);
+    FlashCheck((const UCHAR *)m.pData, m.RowPitch, td.Width, td.Height);
     if (g_panel.Version >= 0x10B05u && !g_zeroCopyOff) {
         NTSTATUS est = PanelSend(td.Width, td.Height, m.RowPitch, m.pData);
         ctx->Unmap(stg, 0);
@@ -530,6 +869,9 @@ static void StatTick(SWIDD_STAT *s, ULONGLONG now, UINT frames, UINT pending)
             " memcpy %llu), escape avg %llu us, max %llu us", (now - s->T0) / 1000, g, sh, g_panel.Dropped,
             g_panel.Skipped, g_panel.Errors, g ? g_panel.MainUs / g : 0ull, g ? g_panel.MapUs / g : 0ull,
             g ? g_panel.CopyUs / g : 0ull, sh ? g_panel.EscUs / sh : 0ull, g_panel.MaxEscUs);
+        Log("panel queue: %llu frames found another one waiting (up to %d may wait)", g_panel.QWaited, g_panel.StgQmax);
+        Log("panel copy wait: %llu waits, avg %llu us, gave up %llu", g_panel.CopyWaits,
+            g_panel.CopyWaits ? g_panel.CopyWaitUs / g_panel.CopyWaits : 0ull, g_panel.CopyWaitTimeouts);
         g_panel.MaxEscUs = 0;
     }
     s->Win = now; s->WinFrames = 0; s->MaxGap = 0; s->DwmFirst = s->DwmLast;
@@ -705,6 +1047,19 @@ static void ReadConfig(void)
         Log("config: refresh %u Hz", g_hz);
         Log("config: panel=%d (1 = frames to the Switch's own screen)", g_cfgPanel);
     }
+    g_cfgStale = false;
+    if (strstr(buf, "desktop=1") != NULL) {
+        const char *bt = strstr(buf, "boot=");
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        ULONGLONG now = ((((ULONGLONG)ft.dwHighDateTime) << 32) | ft.dwLowDateTime) / 10000000ull;
+        ULONGLONG boot = now - GetTickCount64() / 1000ull;
+        ULONGLONG want = bt ? _strtoui64(bt + 5, NULL, 10) : 0ull;
+        ULONGLONG diff = want > boot ? want - boot : boot - want;
+        g_cfgStale = diff > 300ull;
+        Log("config: desktop=1, written for boot %llu, this boot %llu (%s)", want, boot,
+            g_cfgStale ? "an earlier boot: no monitor" : "this boot");
+    }
     const char *l = strstr(buf, "luid=");
     g_cfgHaveLuid = false;
     if (l) {
@@ -877,6 +1232,7 @@ static NTSTATUS EvtAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADA
     if (!NT_SUCCESS(in->AdapterInitStatus)) return STATUS_SUCCESS;
 
     ReadConfig();
+    if (g_cfgStale) return STATUS_SUCCESS;   /* 0.1.29: config of an earlier boot (see g_cfgStale) */
     LUID luid = {};
     if (!g_cfgRender) {
         FindSwitchRender(&luid);

@@ -19,6 +19,18 @@ typedef struct SWR_OBJ {
     UINT Kind;          /* shaders: 0 VS, 1 PS */
 } SWR_OBJ;
 
+/* 0.44.0: shader resource views keep their resource and view desc: RotateResourceIdentities
+ * moves the textures under DWM's swap chain resources, and a view made before the rotation
+ * still showed the old texture (render target views were already made again, 0.21.1). */
+typedef struct SWR_SRV {
+    IUnknown *Obj;      /* same place as SWR_OBJ.Obj */
+    UINT Kind;
+    struct SWR_RES *Res;
+    ID3D11Resource *Made;   /* the texture Obj was made from (not referenced) */
+    D3D11_SHADER_RESOURCE_VIEW_DESC Desc;
+} SWR_SRV;
+_Static_assert(sizeof(SWR_SRV) <= 64, "fits the Calc*Size answer");
+
 #define OBJ(h) ((SWR_OBJ *)(h).pDrvPrivate)
 #define OBJPTR(h, T) ((h).pDrvPrivate ? (T *)OBJ(h)->Obj : NULL)
 
@@ -216,11 +228,14 @@ static VOID APIENTRY BrIaSetVertexBuffers(D3D10DDI_HDEVICE h, UINT start, UINT n
     UINT i;
     if (n > D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) n = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
     for (i = 0; i < n; i++) b[i] = res[i].pDrvPrivate ? (ID3D11Buffer *)RES(res[i])->Res : NULL;
+    if (start == 0 && n) { g_ftVb = (SWR_RES *)res[0].pDrvPrivate; g_ftVbStride = strides[0]; g_ftVbOff = offsets[0]; }   /* 0.45.0 */
+    FtAdd('v', NULL, NULL, (LONG)start, (LONG)n, n ? (LONG)offsets[0] : 0, 0, 0);   /* 0.48.0 */
     ID3D11DeviceContext_IASetVertexBuffers(DEV(h)->Ctx, start, n, b, strides, offsets);
 }
 
 static VOID APIENTRY BrIaSetIndexBuffer(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE res, DXGI_FORMAT fmt, UINT offset)
 {
+    g_ftIb = (SWR_RES *)res.pDrvPrivate; g_ftIbSize = fmt == DXGI_FORMAT_R32_UINT ? 4 : 2; g_ftIbOff = offset;   /* 0.45.0 */
     ID3D11DeviceContext_IASetIndexBuffer(DEV(h)->Ctx, res.pDrvPrivate ? (ID3D11Buffer *)RES(res)->Res : NULL, fmt, offset);
 }
 
@@ -237,24 +252,79 @@ static void CbArray(ID3D11Buffer **b, UINT n, const D3D10DDI_HRESOURCE *res)
     for (i = 0; i < n; i++) b[i] = res[i].pDrvPrivate ? (ID3D11Buffer *)RES(res[i])->Res : NULL;
 }
 
+/* 0.43.0 (W8b3 flicker): the D3D11.1 DDI passes constant buffer offsets (pFirstConstant /
+ * pNumConstants) and the runtime tells every app it can use them (ConstantBufferOffsetting).
+ * They were ignored, so a draw read its constants from the START of the buffer: DWM writes the
+ * constants of many draws into one big buffer and binds each draw's part with an offset, so
+ * draws used constants (transforms, clips) written by an older draw / frame: menus and the
+ * Start menu went back to an older animation step. Now *SetConstantBuffers1 is used.
+ * swrumd-cboffset-off.txt goes back to the old behaviour (A/B). */
+static int g_cbOffOff = -1;
+static volatile LONG g_cbOffUsed;
+static void CbSet(D3D10DDI_HDEVICE h, int stage, UINT start, UINT n, const D3D10DDI_HRESOURCE *res,
+                  const UINT *first, const UINT *num)
+{
+    SWR_DEV *d = DEV(h);
+    ID3D11Buffer *b[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    ID3D11DeviceContext1 *c1;
+    UINT i;
+    if (n > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) n = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+    CbArray(b, n, res);
+    FtAdd('c', NULL, NULL, stage, (LONG)start, (LONG)n, n && res[0].pDrvPrivate ? (LONG)((ULONG_PTR)((SWR_RES *)res[0].pDrvPrivate)->Res & 0xFFFF) : 0, first ? first[0] : 0);   /* 0.48.0 */
+    if ((stage == 0 || stage == 1) && start < 2) {   /* 0.45.0: VS/PS slots 0-1 for the dwm trace */
+        UINT k;
+        for (k = 0; k < n && start + k < 2; k++) {
+            g_ftCb[stage][start + k] = (SWR_RES *)res[k].pDrvPrivate;
+            g_ftCbFirst[stage][start + k] = first ? first[k] : 0;
+            g_ftCbNum[stage][start + k] = num ? num[k] : 4096;
+        }
+    }
+    if (g_cbOffOff < 0) {
+        g_cbOffOff = TestFile("C:\\Users\\Public\\swrumd-cboffset-off.txt") != INVALID_FILE_ATTRIBUTES;
+        Log("constant buffer offsets: %s (swrumd-cboffset-off.txt)", g_cbOffOff ? "IGNORED (old behaviour)" : "used");
+    }
+    if (!d->C1Tried) {
+        d->C1Tried = 1;
+        if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(d->Ctx, &IID_ID3D11DeviceContext1, (void **)&d->C1)) && d->C1)
+            ID3D11DeviceContext1_Release(d->C1);   /* same object as Ctx, which holds it */
+        else { d->C1 = NULL; Log("constant buffer offsets: no ID3D11DeviceContext1"); }
+    }
+    c1 = d->C1;
+    if (first && num && c1 && !g_cbOffOff) {
+        for (i = 0; i < n; i++) if (b[i] && first[i]) {
+            LONG k = InterlockedIncrement(&g_cbOffUsed);
+            if (k <= 8 || k % 20000 == 0) Log("constant buffer offsets: stage %d slot %u first %u num %u (%ld binds with an offset so far)", stage, start + i, first[i], num[i], k);
+            break;
+        }
+        switch (stage) {
+        case 0: ID3D11DeviceContext1_VSSetConstantBuffers1(c1, start, n, b, first, num); return;
+        case 1: ID3D11DeviceContext1_PSSetConstantBuffers1(c1, start, n, b, first, num); return;
+        case 2: ID3D11DeviceContext1_GSSetConstantBuffers1(c1, start, n, b, first, num); return;
+        case 3: ID3D11DeviceContext1_HSSetConstantBuffers1(c1, start, n, b, first, num); return;
+        case 4: ID3D11DeviceContext1_DSSetConstantBuffers1(c1, start, n, b, first, num); return;
+        case 5: ID3D11DeviceContext1_CSSetConstantBuffers1(c1, start, n, b, first, num); return;
+        }
+    }
+    switch (stage) {
+    case 0: ID3D11DeviceContext_VSSetConstantBuffers(d->Ctx, start, n, b); break;
+    case 1: ID3D11DeviceContext_PSSetConstantBuffers(d->Ctx, start, n, b); break;
+    case 2: ID3D11DeviceContext_GSSetConstantBuffers(d->Ctx, start, n, b); break;
+    case 3: ID3D11DeviceContext_HSSetConstantBuffers(d->Ctx, start, n, b); break;
+    case 4: ID3D11DeviceContext_DSSetConstantBuffers(d->Ctx, start, n, b); break;
+    case 5: ID3D11DeviceContext_CSSetConstantBuffers(d->Ctx, start, n, b); break;
+    }
+}
+
 static VOID APIENTRY BrVsSetConstantBuffers(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HRESOURCE *res,
                                             const UINT *first, const UINT *num)
 {
-    ID3D11Buffer *b[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-    (void)first; (void)num;   /* constant buffer offsets (11.1): not used yet */
-    if (n > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) n = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
-    CbArray(b, n, res);
-    ID3D11DeviceContext_VSSetConstantBuffers(DEV(h)->Ctx, start, n, b);
+    CbSet(h, 0, start, n, res, first, num);
 }
 
 static VOID APIENTRY BrPsSetConstantBuffers(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HRESOURCE *res,
                                             const UINT *first, const UINT *num)
 {
-    ID3D11Buffer *b[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-    (void)first; (void)num;
-    if (n > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) n = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
-    CbArray(b, n, res);
-    ID3D11DeviceContext_PSSetConstantBuffers(DEV(h)->Ctx, start, n, b);
+    CbSet(h, 1, start, n, res, first, num);
 }
 
 static VOID APIENTRY BrCreateSampler(D3D10DDI_HDEVICE hDevice, const D3D10_DDI_SAMPLER_DESC *a, D3D10DDI_HSAMPLER hs,
@@ -326,7 +396,13 @@ static VOID APIENTRY BrCreateBlendState(D3D10DDI_HDEVICE hDevice, const D3D11_1_
 
 static VOID APIENTRY BrSetBlendState(D3D10DDI_HDEVICE h, D3D10DDI_HBLENDSTATE hb, const FLOAT factor[4], UINT mask)
 {
-    ID3D11DeviceContext_OMSetBlendState(DEV(h)->Ctx, OBJPTR(hb, ID3D11BlendState), factor, mask);
+    ID3D11BlendState *bs = OBJPTR(hb, ID3D11BlendState);
+    if (FtOn()) {   /* 0.46.0: blend of the next draws (B: L = enable | src << 8 | dst << 16 | op << 24, Tp = write mask) */
+        D3D11_BLEND_DESC bd; LONG l = -1, t = 0xF;
+        if (bs) { ID3D11BlendState_GetDesc(bs, &bd); l = bd.RenderTarget[0].BlendEnable | (bd.RenderTarget[0].SrcBlend << 8) | (bd.RenderTarget[0].DestBlend << 16) | (bd.RenderTarget[0].BlendOp << 24); t = bd.RenderTarget[0].RenderTargetWriteMask; }
+        FtAdd('B', NULL, NULL, l, t, 0, 0, mask);
+    }
+    ID3D11DeviceContext_OMSetBlendState(DEV(h)->Ctx, bs, factor, mask);
 }
 
 static VOID APIENTRY BrCreateDepthStencilState(D3D10DDI_HDEVICE hDevice, const D3D10_DDI_DEPTH_STENCIL_DESC *a,
@@ -381,10 +457,26 @@ static VOID APIENTRY BrCreateRasterizerState(D3D10DDI_HDEVICE hDevice, const D3D
 
 static VOID APIENTRY BrSetRasterizerState(D3D10DDI_HDEVICE h, D3D10DDI_HRASTERIZERSTATE hs)
 {
-    ID3D11DeviceContext_RSSetState(DEV(h)->Ctx, OBJPTR(hs, ID3D11RasterizerState));
+    ID3D11RasterizerState *rs = OBJPTR(hs, ID3D11RasterizerState);
+    if (FtOn()) {   /* 0.46.0: R: L = scissor enable (-1 = default state), Tp = cull */
+        D3D11_RASTERIZER_DESC rd; LONG l = -1, t = 0;
+        if (rs) { ID3D11RasterizerState_GetDesc(rs, &rd); l = rd.ScissorEnable; t = rd.CullMode; }
+        FtAdd('R', NULL, NULL, l, t, 0, 0, 0);
+    }
+    ID3D11DeviceContext_RSSetState(DEV(h)->Ctx, rs);
 }
 
 /* ---- output merger, viewports ---------------------------------------------- */
+
+/* 0.40.0 (W8b3 flicker): the render targets last bound, per process (DWM has one device).
+ * RotateResourceIdentities swaps the DXVK textures under the DDI resources, but the
+ * DXVK context keeps the view of the OLD texture bound until the runtime binds again.
+ * If DWM draws before that, the next frame goes into the buffer just presented and the
+ * new back buffer keeps its content from 3 frames ago (the reverts the IDD sees). */
+static void *g_rtDev;
+static SWR_RTV *g_rtBound[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+static UINT g_rtN;
+static ID3D11DepthStencilView *g_rtDsv;
 
 static VOID APIENTRY BrSetRenderTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HRENDERTARGETVIEW *rtv, UINT n, UINT clear,
                                         D3D10DDI_HDEPTHSTENCILVIEW dsv, const D3D11DDI_HUNORDEREDACCESSVIEW *uav,
@@ -397,6 +489,13 @@ static VOID APIENTRY BrSetRenderTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
     (void)clear;
     if (n > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) n = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
     for (i = 0; i < n; i++) v[i] = rtv[i].pDrvPrivate ? RtvGet(RTV(rtv[i])) : NULL;
+    g_rtDev = h.pDrvPrivate;
+    g_rtN = n;
+    for (i = 0; i < n; i++) g_rtBound[i] = rtv[i].pDrvPrivate ? RTV(rtv[i]) : NULL;
+    g_rtDsv = dsv.pDrvPrivate ? ((ID3D11DepthStencilView **)dsv.pDrvPrivate)[0] : NULL;
+    FtAdd('T', (n && g_rtBound[0] && g_rtBound[0]->Res) ? (void *)g_rtBound[0]->Res->Res : NULL, NULL, 0, 0, 0, 0, 0);
+    for (i = 1; i < n; i++) if (g_rtBound[i] && g_rtBound[i]->Res) MpTouch(g_rtBound[i]->Res->Res);
+    if (nUav) MpTouch(NULL);
     if (nUav > D3D11_1_UAV_SLOT_COUNT) nUav = D3D11_1_UAV_SLOT_COUNT;
     for (i = 0; i < nUav; i++) u[i] = uav[i].pDrvPrivate ? (ID3D11UnorderedAccessView *)((SWR_OBJ *)uav[i].pDrvPrivate)->Obj : NULL;
     /* W6g: pixel shader UAVs. No UAV in the call and an empty changed range =
@@ -413,12 +512,18 @@ static VOID APIENTRY BrSetViewports(D3D10DDI_HDEVICE h, UINT n, UINT clear, cons
 {
     _Static_assert(sizeof(D3D11_VIEWPORT) == sizeof(D3D10_DDI_VIEWPORT), "same layout");
     (void)clear;
+    if (n && vp) FtAdd('W', NULL, NULL, (LONG)vp[0].TopLeftX, (LONG)vp[0].TopLeftY, (LONG)vp[0].Width, (LONG)vp[0].Height, n);   /* 0.46.0 */
     ID3D11DeviceContext_RSSetViewports(DEV(h)->Ctx, n, (const D3D11_VIEWPORT *)vp);
 }
 
+static LONG g_dhSc[4];   /* 0.47.0: current scissor (DhSnap) */
 static VOID APIENTRY BrSetScissorRects(D3D10DDI_HDEVICE h, UINT n, UINT clear, const D3D10_DDI_RECT *r)
 {
     (void)clear;
+    if (n && r) { g_dhSc[0] = r[0].left; g_dhSc[1] = r[0].top; g_dhSc[2] = r[0].right; g_dhSc[3] = r[0].bottom; }
+    else { g_dhSc[0] = 0; g_dhSc[1] = 0; g_dhSc[2] = 1 << 30; g_dhSc[3] = 1 << 30; }
+    if (n && r) FtAdd('S', NULL, NULL, r[0].left, r[0].top, r[0].right, r[0].bottom, 0);
+    else FtAdd('S', NULL, NULL, 0, 0, 1 << 30, 1 << 30, 0);
     ID3D11DeviceContext_RSSetScissorRects(DEV(h)->Ctx, n, (const D3D11_RECT *)r);
 }
 
@@ -426,26 +531,195 @@ static VOID APIENTRY BrSetScissorRects(D3D10DDI_HDEVICE h, UINT n, UINT clear, c
 
 static LONG g_drawLogs;
 
+/* 0.47.0 (W8b3 flicker): swrumd-dwmdrawhash.txt (with swrumd-dwmtrace.txt): after every DWM draw
+ * whose scissor touches the menu area (x 341..512 y 448..768 of the 720x1280 back buffer), that
+ * area is copied into its own small staging texture (no wait). At the kernel present (GPU idle)
+ * they are hashed: "ft dh frame N: #draw=hash ...". Two frames with the same draws whose hashes
+ * part at draw k: draw k (or what it read) made the difference. */
+#define DH_MAX 24
+static int g_dhOn = -1;
+static ID3D11Texture2D *g_dhStg[DH_MAX];
+static UINT g_dhN, g_dhDraw, g_dhNo[DH_MAX], g_dhFmt, g_dhQ;
+static int g_dhMode;   /* 0.47.1: 0 copy after every menu draw, 1 Flush instead, 2 first menu draw only, 3 all but the first */
+static LONG g_dhSc[4] = { 0, 0, 1 << 30, 1 << 30 };
+static void DhSnap(D3D10DDI_HDEVICE h)
+{
+    SWR_DEV *d = DEV(h);
+    ID3D11Resource *rt;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_BOX box = { 341, 448, 0, 512, 768, 1 };
+    UINT no;
+    if (g_dhOn < 0) {
+        g_dhOn = FtOn() && TestFile("C:\\Users\\Public\\swrumd-dwmdrawhash.txt") != INVALID_FILE_ATTRIBUTES;
+        if (TestFile("C:\\Users\\Public\\swrumd-dwmsnapflush.txt") != INVALID_FILE_ATTRIBUTES) g_dhMode = 1;
+        else if (TestFile("C:\\Users\\Public\\swrumd-dwmsnapfirst.txt") != INVALID_FILE_ATTRIBUTES) g_dhMode = 2;
+        else if (TestFile("C:\\Users\\Public\\swrumd-dwmsnaprest.txt") != INVALID_FILE_ATTRIBUTES) g_dhMode = 3;
+        if (lstrcmpiA(g_exe, "dwm.exe") == 0) Log("dwm trace: per-draw menu area hashes %s (swrumd-dwmdrawhash.txt) mode %d", g_dhOn ? "on" : "off", g_dhMode);
+    }
+    if (g_dhOn != 1) return;
+    no = g_dhDraw++;
+    if (g_dhN >= DH_MAX || g_rtN == 0 || !g_rtBound[0] || !g_rtBound[0]->Res || !g_rtBound[0]->Res->Res) return;
+    if (g_dhSc[0] >= 512 || g_dhSc[2] <= 341 || g_dhSc[1] >= 768 || g_dhSc[3] <= 448) return;
+    rt = g_rtBound[0]->Res->Res;
+    {
+        D3D11_RESOURCE_DIMENSION dim;
+        ID3D11Resource_GetType(rt, &dim);
+        if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
+    }
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)rt, &td);
+    if (td.Width != 720 || td.Height != 1280 || td.SampleDesc.Count != 1) return;
+    {
+        UINT q = g_dhQ++;
+        if (g_dhMode == 1) { ID3D11DeviceContext_Flush(d->Ctx); return; }
+        if (g_dhMode == 2 && q != 0) return;
+        if (g_dhMode == 3 && q == 0) return;
+    }
+    if (g_dhStg[g_dhN] && g_dhFmt != (UINT)td.Format) { ID3D11Texture2D_Release(g_dhStg[g_dhN]); g_dhStg[g_dhN] = NULL; }
+    if (!g_dhStg[g_dhN]) {
+        D3D11_TEXTURE2D_DESC sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.Width = 171; sd.Height = 320; sd.MipLevels = 1; sd.ArraySize = 1; sd.Format = td.Format;
+        sd.SampleDesc.Count = 1; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(ID3D11Device_CreateTexture2D(d->Dev, &sd, NULL, &g_dhStg[g_dhN]))) { g_dhStg[g_dhN] = NULL; return; }
+        g_dhFmt = td.Format;
+    }
+    ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)g_dhStg[g_dhN], 0, 0, 0, 0, rt, 0, &box);
+    g_dhNo[g_dhN++] = no;
+}
+
+/* 0.48.1 (W8b3 flicker): swrumd-dwmvbcheck.txt (with swrumd-dwmtrace.txt): does the GPU read the
+ * vertices / indices DWM wrote? For each indexed draw over the menu area the index range and the
+ * vertex range it uses are hashed from DWM's CPU copy at draw time; at the kernel present (GPU
+ * idle) the same ranges are copied out by the GPU and hashed again. A difference = the GPU sees
+ * other (older) bytes than the CPU wrote (stale cache / not yet written back). */
+#define VC_MAX 32
+typedef struct { ID3D11Resource *Buf; UINT Off, Len; ULONG Cpu; char Kind; UINT Draw; const UCHAR *Ptr; } VC_E;
+static int g_vcOn = -1;
+static VC_E g_vc[VC_MAX];
+static UINT g_vcN;
+static ID3D11Buffer *g_vcStg;
+static void VcAdd(char kind, SWR_RES *r, UINT off, UINT len, UINT draw)
+{
+    if (g_vcN >= VC_MAX || !r || !r->Res || !r->Cpu || off >= r->CpuSize || len == 0 || len > r->CpuSize - off || len > 8192) return;
+    g_vc[g_vcN].Buf = r->Res; g_vc[g_vcN].Off = off; g_vc[g_vcN].Len = len; g_vc[g_vcN].Kind = kind; g_vc[g_vcN].Draw = draw;
+    g_vc[g_vcN].Cpu = FtHashBytes(2166136261u, r->Cpu + off, len);
+    g_vc[g_vcN].Ptr = r->Cpu + off;   /* 0.48.2: the CPU bytes again at present */
+    ID3D11Resource_AddRef(r->Res);
+    g_vcN++;
+}
+static void VcDraw(UINT count, UINT start, INT base)
+{
+    UINT off, i, mn = 0xFFFFFFFFu, mx = 0;
+    const UCHAR *p;
+    if (g_vcOn < 0) {
+        g_vcOn = FtOn() && TestFile("C:\\Users\\Public\\swrumd-dwmvbcheck.txt") != INVALID_FILE_ATTRIBUTES;
+        if (lstrcmpiA(g_exe, "dwm.exe") == 0) Log("dwm trace: vertex/index GPU check %s (swrumd-dwmvbcheck.txt)", g_vcOn ? "on" : "off");
+    }
+    if (g_vcOn != 1 || !g_ftIb || !g_ftIb->Cpu || !g_ftIbSize || !g_ftVb || !g_ftVbStride || !count) return;
+    if (g_dhSc[0] >= 512 || g_dhSc[2] <= 341 || g_dhSc[1] >= 768 || g_dhSc[3] <= 448) return;
+    off = g_ftIbOff + start * g_ftIbSize;
+    if (off >= g_ftIb->CpuSize || count * g_ftIbSize > g_ftIb->CpuSize - off) return;
+    p = g_ftIb->Cpu + off;
+    for (i = 0; i < count; i++) {
+        UINT x = g_ftIbSize == 4 ? ((const UINT *)p)[i] : ((const USHORT *)p)[i];
+        if (x < mn) mn = x;
+        if (x > mx) mx = x;
+    }
+    VcAdd('i', g_ftIb, off, count * g_ftIbSize, g_dhDraw);
+    if ((INT)mn + base >= 0) VcAdd('v', g_ftVb, g_ftVbOff + (UINT)((INT)mn + base) * g_ftVbStride, (mx - mn + 1) * g_ftVbStride, g_dhDraw);
+}
+static void VcFlush(SWR_DEV *d, ULONGLONG frame)
+{
+    static ULONGLONG t0; static LONG lines;
+    char l[700]; int n = 0;
+    UINT i, at = 0, bad = 0, stale = 0;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (!g_vcN) return;
+    if (!t0) t0 = GetTickCount64();
+    if (!g_vcStg) {
+        D3D11_BUFFER_DESC bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.ByteWidth = VC_MAX * 8192; bd.Usage = D3D11_USAGE_STAGING; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(ID3D11Device_CreateBuffer(d->Dev, &bd, NULL, &g_vcStg))) g_vcStg = NULL;
+    }
+    if (g_vcStg) {
+        for (i = 0; i < g_vcN; i++) {
+            D3D11_BOX b = { g_vc[i].Off, 0, 0, g_vc[i].Off + g_vc[i].Len, 1, 1 };
+            ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)g_vcStg, 0, at, 0, 0, g_vc[i].Buf, 0, &b);
+            at += 8192;
+        }
+        if (SUCCEEDED(ID3D11DeviceContext_Map(d->Ctx, (ID3D11Resource *)g_vcStg, 0, D3D11_MAP_READ, 0, &m))) {
+            for (i = 0, at = 0; i < g_vcN; i++, at += 8192) {
+                ULONG g = FtHashBytes(2166136261u, (const UCHAR *)m.pData + at, g_vc[i].Len);
+                ULONG c = FtHashBytes(2166136261u, g_vc[i].Ptr, g_vc[i].Len);   /* the CPU copy now */
+                if (g != g_vc[i].Cpu) {
+                    /* G: GPU differs while the CPU bytes are still what the draw used = the GPU saw other bytes;
+                       c: the CPU rewrote them after the draw (ring reuse) = no proof */
+                    BOOL gpu = c == g_vc[i].Cpu;
+                    bad++; if (gpu) stale++;
+                    if (n < 640) n += wsprintfA(l + n, " %c%c%u+%u", gpu ? 'G' : 'c', g_vc[i].Kind, g_vc[i].Off, g_vc[i].Len);
+                }
+            }
+            ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)g_vcStg, 0);
+        }
+    }
+    l[n] = 0;
+    if (GetTickCount64() - t0 > 60000 && lines < 8000) { lines++; Log("ft vb frame %llu: %u ranges, %u differ, %u GPU-only%s", frame, g_vcN, bad, stale, l); }
+    for (i = 0; i < g_vcN; i++) ID3D11Resource_Release(g_vc[i].Buf);
+    g_vcN = 0;
+}
+/* at the kernel present, after the GPU is idle (presentbridge.inc) */
+static void DhFlush(SWR_DEV *d, ULONGLONG frame)
+{
+    static ULONGLONG t0; static LONG lines;
+    char l[400]; int n = 0;
+    UINT i, y;
+    if (g_dhOn != 1) { g_dhN = g_dhDraw = g_dhQ = 0; return; }
+    if (!t0) t0 = GetTickCount64();
+    for (i = 0; i < g_dhN && n < 380; i++) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        ULONG hv = 2166136261u;
+        if (FAILED(ID3D11DeviceContext_Map(d->Ctx, (ID3D11Resource *)g_dhStg[i], 0, D3D11_MAP_READ, 0, &m))) { n += wsprintfA(l + n, " #%u=map", g_dhNo[i]); continue; }
+        for (y = 0; y < 320; y++) hv = FtHashBytes(hv, (const UCHAR *)m.pData + (SIZE_T)y * m.RowPitch, 171 * 4);
+        ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)g_dhStg[i], 0);
+        n += wsprintfA(l + n, " #%u=%04lX", g_dhNo[i], (hv ^ (hv >> 16)) & 0xFFFF);
+    }
+    l[n] = 0;
+    if (g_dhN && GetTickCount64() - t0 > 60000 && lines < 8000) { lines++; Log("ft dh frame %llu:%s", frame, l); }
+    g_dhN = g_dhDraw = g_dhQ = 0;
+}
+
 static VOID APIENTRY BrDraw(D3D10DDI_HDEVICE h, UINT count, UINT start)
 {
     if (InterlockedIncrement(&g_drawLogs) <= 20) Log("bridge: Draw %u vertices from %u", count, start);
+    FtAdd('D', NULL, NULL, 0, 0, 0, 0, count);
+    FtDrawData(FALSE, count, start, 0);
     ID3D11DeviceContext_Draw(DEV(h)->Ctx, count, start);
+    DhSnap(h);
 }
 
 static VOID APIENTRY BrDrawIndexed(D3D10DDI_HDEVICE h, UINT count, UINT start, INT base)
 {
     if (InterlockedIncrement(&g_drawLogs) <= 20) Log("bridge: DrawIndexed %u indices", count);
+    FtAdd('D', NULL, NULL, 0, 0, 0, 0, count);
+    FtDrawData(TRUE, count, start, base);
+    VcDraw(count, start, base);   /* 0.48.1 */
     ID3D11DeviceContext_DrawIndexed(DEV(h)->Ctx, count, start, base);
+    DhSnap(h);
 }
 
 static VOID APIENTRY BrDrawInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, UINT start, UINT startInst)
 {
+    FtAdd('D', NULL, NULL, 0, 0, 0, 0, count * inst);
     ID3D11DeviceContext_DrawInstanced(DEV(h)->Ctx, count, inst, start, startInst);
+    DhSnap(h);
 }
 
 static VOID APIENTRY BrDrawIndexedInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, UINT start, INT base, UINT startInst)
 {
+    FtAdd('D', NULL, NULL, 0, 0, 0, 0, count * inst);
     ID3D11DeviceContext_DrawIndexedInstanced(DEV(h)->Ctx, count, inst, start, base, startInst);
+    DhSnap(h);
 }
 
 static VOID APIENTRY BrUpdateSubresourceUP(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hr_, UINT sub, const D3D10_DDI_BOX *box,
@@ -453,8 +727,84 @@ static VOID APIENTRY BrUpdateSubresourceUP(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURC
 {
     SWR_RES *r = RES(hr_);
     _Static_assert(sizeof(D3D11_BOX) == sizeof(D3D10_DDI_BOX), "same layout");
-    (void)flags;
+    if (r->Dim == D3D10DDIRESOURCE_BUFFER) FtAdd('u', NULL, NULL, box ? (LONG)box->left : -1, box ? (LONG)box->right : -1, (LONG)((ULONG_PTR)r->Res & 0xFFFF), 0, flags);   /* 0.48.0 */
+    if (r->Dim == D3D10DDIRESOURCE_BUFFER && data && FtOn()) {   /* 0.45.0: hash of what a buffer got */
+        UINT bytes = box ? box->right - box->left : 0, i;
+        ULONG hh = 2166136261u ^ (box ? box->left : 0);
+        if (!box) { D3D11_BUFFER_DESC bd; if (r->Res) { ID3D11Buffer_GetDesc((ID3D11Buffer *)r->Res, &bd); bytes = bd.ByteWidth; } }
+        if (bytes > 65536) bytes = 65536;
+        for (i = 0; i < bytes; i++) hh = (hh ^ ((const UCHAR *)data)[i]) * 16777619u;
+        r->UpHash = box && box->left ? (r->UpHash * 31u) ^ hh : hh;
+        r->Cpu = NULL;
+    }
+    /* 0.32.0 (W8b3 flicker): how do WARP apps' pixels reach DWM's textures? count uploads */
+    {
+        UINT w = box ? box->right - box->left : 0, ht = box ? box->bottom - box->top : 0;
+        static volatile LONG q;
+        InterlockedIncrement(&g_stUpd);
+        InterlockedIncrement(&g_stUpdFlags[flags & 3]);
+        if (box) InterlockedExchangeAdd(&g_stUpdKB, (LONG)(((ULONGLONG)row * ht) >> 10));
+        if (r->Dim == D3D10DDIRESOURCE_TEXTURE2D && LogQuota(&q, 60))
+            Log("bridge: UpdateSubresourceUP tex sub %u box %ux%u at %u,%u row %u flags 0x%X", sub, w, ht,
+                box ? box->left : 0, box ? box->top : 0, row, flags);
+    }
+    {   /* 0.42.6: hash of the uploaded bytes (what DWM gives the texture) */
+        UINT hsh = 0;
+        if (FtOn() && data && box && r->Dim == D3D10DDIRESOURCE_TEXTURE2D) {
+            /* 0.42.7: hash only the box's pixels (4-byte formats); 0.42.6 read whole rows and ran
+               past the end of the caller's buffer on the last row -> DWM crashed */
+            UINT y, x, ht = box->bottom - box->top, rb = (box->right - box->left) * 4;
+            ULONG hv = 2166136261u;
+            if (rb > row || rb > 16384) ht = 0;
+            for (y = 0; y < ht; y++) {
+                const ULONG *pp = (const ULONG *)((const BYTE *)data + (SIZE_T)y * row);
+                for (x = 0; x < rb / 4; x++) hv = (hv ^ pp[x]) * 16777619u;
+            }
+            hsh = hv;
+            /* 0.42.8: for big uploads also an 8x5 grid of cell hashes, to see whether the uploaded
+               bytes themselves go back to older content (A, B, A) or only the screen does */
+            if (ht >= 128 && rb >= 512) {
+                static ULONGLONG t0; static LONG lines;
+                if (!t0) t0 = GetTickCount64();
+                if (GetTickCount64() - t0 > 60000 && lines < 4000) {
+                    char g[8 * 5 * 5 + 8]; int gl = 0; UINT cx, cy, wpx = rb / 4;
+                    for (cy = 0; cy < 5; cy++) {
+                        for (cx = 0; cx < 8; cx++) {
+                            UINT y0 = ht * cy / 5, y1 = ht * (cy + 1) / 5, x0 = wpx * cx / 8, x1 = wpx * (cx + 1) / 8;
+                            ULONG c = 2166136261u;
+                            for (y = y0; y < y1; y++) {
+                                const ULONG *pp = (const ULONG *)((const BYTE *)data + (SIZE_T)y * row);
+                                for (x = x0; x < x1; x++) c = (c ^ pp[x]) * 16777619u;
+                            }
+                            gl += wsprintfA(g + gl, "%04X", (UINT)((c ^ (c >> 16)) & 0xFFFF));
+                        }
+                        g[gl++] = cy < 4 ? '/' : 0;
+                    }
+                    lines++;
+                    Log("ft upload %04X %ux%u #%08X grid %s", (UINT)((ULONG_PTR)r->Res & 0xFFFF), wpx, ht, hsh, g);
+                }
+            }
+        }
+        if (box) FtAdd('U', r->Res, NULL, box->left, box->top, box->right, box->bottom, hsh);
+        else FtAdd('U', r->Res, NULL, 0, 0, -1, -1, hsh);
+    }
     if (r->Res) ID3D11DeviceContext_UpdateSubresource(DEV(h)->Ctx, r->Res, sub, (const D3D11_BOX *)box, data, row, depth);
+    /* 0.42.9 (flicker): swrumd-updwait.txt (dwm.exe) waits until the GPU has finished every
+       texture upload before DWM records the draws that sample it. If the reverts go away, a
+       draw sampled the texture before its upload (a copy-engine write) had landed. */
+    {
+        static int on = -1;
+        static volatile LONG waits;
+        if (on < 0) {
+            on = lstrcmpiA(g_exe, "dwm.exe") == 0 &&
+                 TestFile("C:\\Users\\Public\\swrumd-updwait.txt") != INVALID_FILE_ATTRIBUTES;
+            if (lstrcmpiA(g_exe, "dwm.exe") == 0) Log("upload wait %s (swrumd-updwait.txt)", on ? "on" : "off");
+        }
+        if (on == 1 && r->Res && r->Dim == D3D10DDIRESOURCE_TEXTURE2D) {
+            WaitDxvkIdle(DEV(h), 0x7FFFFFFF);
+            if ((InterlockedIncrement(&waits) % 2000) == 1) Log("upload wait: %ld uploads waited for", waits);
+        }
+    }
 }
 
 /* ---- W6f: shader resource views, depth-stencil views ---------------------- */
@@ -531,16 +881,53 @@ static VOID APIENTRY BrCreateShaderResourceView(D3D10DDI_HDEVICE hDevice, const 
         vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
     if (r && r->Res && vd.ViewDimension != D3D11_SRV_DIMENSION_UNKNOWN)
         hr = ID3D11Device_CreateShaderResourceView(d->Dev, r->Res, &vd, (ID3D11ShaderResourceView **)&o->Obj);
+    {   /* 0.44.0 */
+        SWR_SRV *sv = (SWR_SRV *)o;
+        sv->Res = SUCCEEDED(hr) ? r : NULL;
+        sv->Made = SUCCEEDED(hr) && r ? r->Res : NULL;
+        sv->Desc = vd;
+    }
     static volatile LONG q;
     if (LogQuota(&q, 300)) Log("bridge: CreateShaderResourceView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
         (unsigned long)hr);
     if (FAILED(hr)) { o->Obj = NULL; DevError(d, hr, "CreateShaderResourceView"); }
 }
 
+/* 0.44.0: a view whose resource got another texture by a rotation is made again on it.
+ * swrumd-srvstale.txt keeps the old (stale) view, to compare. */
+static int g_srvKeep = -1;
+static volatile LONG g_srvRemade, g_srvChecks;
 static void SrvArray(ID3D11ShaderResourceView **v, UINT n, const D3D10DDI_HSHADERRESOURCEVIEW *hv)
 {
     UINT i;
-    for (i = 0; i < n; i++) v[i] = OBJPTR(hv[i], ID3D11ShaderResourceView);
+    for (i = 0; i < n; i++) {
+        SWR_SRV *sv = (SWR_SRV *)hv[i].pDrvPrivate;
+        if (sv && sv->Obj && sv->Res && sv->Res->Res && sv->Res->Res != sv->Made) {
+            LONG k;
+            if (g_srvKeep < 0) {
+                g_srvKeep = TestFile("C:\\Users\\Public\\swrumd-srvstale.txt") != INVALID_FILE_ATTRIBUTES;
+                Log("shader resource views made again after a rotation: %s (swrumd-srvstale.txt)", g_srvKeep ? "OFF (stale views kept)" : "on");
+            }
+            k = InterlockedIncrement(&g_srvRemade);
+            if (k <= 10 || k % 2000 == 0) {
+                USHORT w, h; UCHAR f;
+                FtSize(sv->Res->Res, &w, &h, &f);
+                Log("shader resource view of a rotated resource was stale (%ld so far): %ux%u fmt %u%s", k, w, h, f, g_srvKeep ? ", kept" : ", made again");
+            }
+            if (!g_srvKeep) {
+                ID3D11Device *dev = NULL;
+                ID3D11ShaderResourceView *nv = NULL;
+                ID3D11Resource_GetDevice(sv->Res->Res, &dev);
+                if (dev && SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev, sv->Res->Res, &sv->Desc, &nv)) && nv) {
+                    IUnknown_Release(sv->Obj);
+                    sv->Obj = (IUnknown *)nv;
+                }
+                if (dev) ID3D11Device_Release(dev);
+            }
+            sv->Made = sv->Res->Res;
+        }
+        v[i] = OBJPTR(hv[i], ID3D11ShaderResourceView);
+    }
 }
 
 #define SRV_SETTER(Name, Call)                                                                            \
@@ -549,6 +936,12 @@ static void SrvArray(ID3D11ShaderResourceView **v, UINT n, const D3D10DDI_HSHADE
         ID3D11ShaderResourceView *v[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];                        \
         if (n > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) n = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; \
         SrvArray(v, n, hv);                                                                               \
+        FtAdd('s', NULL, NULL, #Name[2], (LONG)start, (LONG)n, 0, 0);   /* 0.48.0 */                       \
+        if (start == 0 && n && #Name[2] == 'P' && FtOn()) {                         \
+            ID3D11Resource *fr = NULL;                                                                    \
+            if (v[0]) { ID3D11View_GetResource((ID3D11View *)v[0], &fr); if (fr) ID3D11Resource_Release(fr); } \
+            FtAdd('P', fr, NULL, 0, 0, 0, 0, 0);                                                          \
+        }                                                                                                 \
         Call(DEV(h)->Ctx, start, n, v);                                                                   \
     }
 SRV_SETTER(BrVsSetShaderResources, ID3D11DeviceContext_VSSetShaderResources)
@@ -711,11 +1104,7 @@ static VOID APIENTRY BrGsSetShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 static VOID APIENTRY BrGsSetConstantBuffers(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HRESOURCE *res,
                                             const UINT *first, const UINT *num)
 {
-    ID3D11Buffer *b[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-    (void)first; (void)num;
-    if (n > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) n = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
-    CbArray(b, n, res);
-    ID3D11DeviceContext_GSSetConstantBuffers(DEV(h)->Ctx, start, n, b);
+    CbSet(h, 2, start, n, res, first, num);
 }
 
 static VOID APIENTRY BrGsSetSamplers(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HSAMPLER *hs)

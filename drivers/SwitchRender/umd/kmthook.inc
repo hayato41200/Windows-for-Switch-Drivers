@@ -13,9 +13,18 @@ static LONG g_khCount;
 static volatile LONG g_khLines;
 static BOOL g_khDone;
 
+static volatile LONG g_khSkipped;
+static void (*g_khProps)(void *p, LONG st);   /* 0.56.1: flipemu.inc fills in DWM's present statistics */
 static void KhLog(int i, void *p, LONG st)
 {
-    if (InterlockedIncrement(&g_khLines) > 600) return;
+    /* 0.39.3: D3DKMTGetProperties filled the whole quota in dwm.exe; count it, log the rest */
+    if (strcmp(g_khName[i], "D3DKMTGetProperties") == 0) {
+        LONG n = InterlockedIncrement(&g_khSkipped);
+        if (g_khProps) g_khProps(p, st);
+        if (n == 1 || n % 5000 == 0) Log("kmt D3DKMTGetProperties: %ld calls so far (not logged one by one)", n);
+        return;
+    }
+    if (InterlockedIncrement(&g_khLines) > 1500) return;
     if (p && (strcmp(g_khName[i], "D3DKMTQueryAdapterInfo") == 0 || strcmp(g_khName[i], "NtGdiDdDDIQueryAdapterInfo") == 0)) {
         const UINT *q = (const UINT *)p;   /* {D3DKMT_HANDLE hAdapter; KMTQUERYADAPTERINFOTYPE Type; ...} */
         Log("kmt %s type %u size %u -> 0x%08lX", g_khName[i], q[1], *(const UINT *)((const char *)p + 16), (unsigned long)st);
@@ -130,4 +139,12 @@ static void KhInstall(void)
     KhHookModule("d3d10.dll");
     KhHookModule("d3d10_1core.dll");
     KhHookModule("d3d10core.dll");
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0) {   /* 0.50.1 (step 2a): what DWM itself asks the kernel */
+        KhHookModule("dwmcore.dll");
+        KhHookModule("udwm.dll");
+        KhHookModule("dcomp.dll");
+        KhHookModule("d2d1.dll");
+        KhHookModule("dwmredir.dll");
+        KhHookModule("dwmghost.dll");
+    }
 }
