@@ -494,6 +494,10 @@ namespace SwitchCenter
         readonly ToggleSwitch gpuOn = new ToggleSwitch();
         readonly Label gpuState = new Label();
         bool updatingGpu, gpuBusy;
+        // 0.15.0 (step 2b): GPU mode (switchdisplay as a full WDDM display + render driver), from the next restart.
+        readonly ToggleSwitch deskOn = new ToggleSwitch();
+        readonly Label deskState = new Label();
+        bool updatingDesk, deskBusy;
 
         Card BuildGpuBox()
         {
@@ -519,12 +523,41 @@ namespace SwitchCenter
             box.Controls.Add(gpuOn);
             box.Controls.Add(gpuState);
             box.Controls.Add(gpuNote);
+            deskOn.Text = T("GPU モード（実験的）", "GPU mode (experimental)");
+            deskOn.CheckedChanged += async (_, _) =>
+            {
+                if (updatingDesk || deskBusy) return;
+                bool want = deskOn.Checked;
+                deskBusy = true;
+                deskOn.Enabled = false;
+                int? r = await GpuDesktop.RunElevatedAsync(want);
+                deskBusy = false;
+                if (r == null) deskState.Text = T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled.");
+                RefreshGpu();
+            };
+            Label deskNote = Theme.Note(T("・デスクトップ全体を GPU で合成します（Windows から GPU が見えるようになります）。ARM64 の Vulkan のアプリも GPU で動きます。\n" +
+                                          "・切り替えは Windows の再起動から有効です。「GPU で画面を描く」をオンにしてから使えます。\n" +
+                                          "・GPU モードで起動できなかったときは、次の起動で自動的に今までの表示に戻ります。",
+                                          "- The whole desktop is composed on the GPU (Windows sees the GPU). ARM64 Vulkan programs use it too.\n" +
+                                          "- Changes apply from the next Windows restart. Needs \"Draw the screen with the GPU\" on.\n" +
+                                          "- If Windows could not start in GPU mode, the next start goes back to the usual drawing by itself."));
+            box.Controls.Add(deskOn);
+            box.Controls.Add(deskState);
+            box.Controls.Add(deskNote);
             RefreshGpu();
             return box;
         }
 
         void RefreshGpu()
         {
+            if (!deskBusy)
+            {
+                updatingDesk = true;
+                deskOn.Checked = GpuDesktop.Enabled;
+                updatingDesk = false;
+                deskOn.Enabled = (GpuDesktop.Available && GpuDesktop.GpuDriverOk && GpuAccel.Enabled) || deskOn.Checked;
+                deskState.Text = GpuDesktop.StatusLine();
+            }
             if (gpuBusy) return;
             bool driver = GpuAccel.DriverInstalled(), fw = GpuAccel.FirmwarePresent();
             updatingGpu = true;

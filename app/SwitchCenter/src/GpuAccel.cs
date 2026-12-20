@@ -130,6 +130,7 @@ namespace SwitchCenter
                 gpu.SetValue("AutoResidentGuardTripped", 0, RegistryValueKind.DWord);
                 display.SetValue("GpuPresent", v, RegistryValueKind.DWord);
                 display.SetValue("DoubleBuffer", v, RegistryValueKind.DWord);
+                if (!on) GpuDesktop.WriteOff();   // 0.15.0: GPU mode needs GPU drawing
                 log.Add(on ? T("GPU での描画をオンにしました。", "Turned GPU drawing on.") : T("GPU での描画をオフにしました。", "Turned GPU drawing off."));
                 log.Add(T("Windows を再起動すると切り替わります。", "It takes effect when Windows restarts."));
                 code = 0;

@@ -100,6 +100,26 @@ static DXGI_FORMAT DdiToDxgiFormat(UINT f)
     }
 }
 
+/* 0.28.0 (W8b3 blur): counters, written by BrStatsLog every 10 s (W7GLOG stops after 400 lines) */
+static volatile LONG g_stOpen[5];      /* same device, other device (not shared), KMT ok, KMT failed, unknown creator */
+static volatile LONG g_stDiscard[3];   /* resource, view whole, view with rects */
+static volatile LONG g_stLast;
+static int g_noDiscard = -1;
+
+static void BrStatsLog(void)
+{
+    LONG now = (LONG)GetTickCount(), last = g_stLast;
+    if (now - last < 10000 || InterlockedCompareExchange(&g_stLast, now, last) != last) return;
+    Log("bridge stats: OpenResource same %ld, other device unshared %ld, KMT %ld, KMT failed %ld, unknown creator %ld; "
+        "Discard resource %ld, view %ld, view+rects %ld%s; app sync at Flush %ld (avg %ld us); "
+        "texture Map read %ld write %ld rw %ld discard %ld nooverwrite %ld, waited before Map %ld; "
+        "UpdateSubresourceUP %ld (%ld KB; flags none %ld noovw %ld discard %ld), CopyResource %ld, CopyRegion %ld",
+        g_stOpen[0], g_stOpen[1], g_stOpen[2], g_stOpen[3], g_stOpen[4], g_stDiscard[0], g_stDiscard[1], g_stDiscard[2],
+        g_noDiscard == 1 ? " (Discard ignored: swrumd-nodiscard.txt)" : "", g_stSync, g_stSync ? g_stSyncUs / g_stSync : 0,
+        g_stTexMap[1], g_stTexMap[2], g_stTexMap[3], g_stTexMap[4], g_stTexMap[5], g_stMapSync,
+        g_stUpd, g_stUpdKB, g_stUpdFlags[0], g_stUpdFlags[1], g_stUpdFlags[2], g_stCopy, g_stCopyRgn);
+}
+
 static VOID APIENTRY BrOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *a,
                                     D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRt)
 {
@@ -136,11 +156,13 @@ static VOID APIENTRY BrOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
             src = NULL;
             hr = S_OK;
             how = "same device (shared for real)";
+            InterlockedIncrement(&g_stOpen[0]);
         } else if (!(pd->Reserved & SWR_SHARE_TOKEN)) {
             D3D11_RESOURCE_DIMENSION dim;
             ID3D11Resource_GetType(src, &dim);
             if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) ID3D11Texture2D_GetDesc((ID3D11Texture2D *)src, &td);
             how = "another device (copy of the description, contents not shared)";
+            InterlockedIncrement(&g_stOpen[1]);
         }
         if (srcDev) ID3D11Device_Release(srcDev);
         if (src) ID3D11Resource_Release(src);
@@ -156,9 +178,12 @@ static VOID APIENTRY BrOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
                 r->Samples = td.SampleDesc.Count;
             }
             how = "KMT token (shared for real through switchgpu)";
+            SpAdd(r->Res, pd->Reserved);   /* 0.38.0 */
+            InterlockedIncrement(&g_stOpen[2]);
         } else {
             r->Res = NULL;
             how = "KMT token open failed, contents not shared";
+            InterlockedIncrement(&g_stOpen[3]);
         }
     }
     if (!r->Res && !td.Width && pd) {
@@ -166,6 +191,7 @@ static VOID APIENTRY BrOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
         td.Height = pd->Height ? pd->Height : 1;
         td.Format = DdiToDxgiFormat(pd->Format);
         how = "unknown creator (from the allocation size and format)";
+        InterlockedIncrement(&g_stOpen[4]);
     }
     if (!r->Res && td.Width) {
         td.MipLevels = td.MipLevels ? td.MipLevels : 1;
@@ -178,6 +204,11 @@ static VOID APIENTRY BrOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
         hr = ID3D11Device_CreateTexture2D(d->Dev, &td, NULL, (ID3D11Texture2D **)&r->Res);
         r->Samples = td.SampleDesc.Count;
     }
+    if (strncmp(how, "same", 4) != 0 && strncmp(how, "KMT token (", 11) != 0) {
+        static volatile LONG q;
+        if (InterlockedIncrement(&q) <= 200) Log("bridge: OpenResource NOT SHARED: %s %ux%u fmt %u", how, td.Width, td.Height, (UINT)td.Format);
+    }
+    BrStatsLog();
     W7GLOG("bridge: OpenResource allocs %u id 0x%08X %ux%u fmt %u: %s -> 0x%08lX", a->NumAllocations,
            pd ? pd->Reserved : 0, td.Width, td.Height, (UINT)td.Format, how, (unsigned long)hr);
     if (FAILED(hr)) DevError(d, hr, "OpenResource");
@@ -210,6 +241,7 @@ static VOID APIENTRY BrClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE t
     ID3D11View *v = (t == D3D10DDI_HT_RENDERTARGETVIEW || t == D3D11DDI_HT_UNORDEREDACCESSVIEW) ? ViewFromHandle(t, hView) : NULL;
     ID3D11DeviceContext1 *c1 = v ? Ctx1(d) : NULL;
     if (c1) {
+        MpTouch(NULL);
         ID3D11DeviceContext1_ClearView(c1, v, c, (const D3D11_RECT *)rects, n);
         ID3D11DeviceContext1_Release(c1);
     }
@@ -220,7 +252,13 @@ static VOID APIENTRY BrClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE t
 static VOID APIENTRY BrDiscard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE t, VOID *h, const D3D10_DDI_RECT *rects, UINT n)
 {
     SWR_DEV *d = DEV(hDevice);
-    ID3D11DeviceContext1 *c1 = Ctx1(d);
+    ID3D11DeviceContext1 *c1;
+    if (g_noDiscard < 0) g_noDiscard = TestFile("C:\\Users\\Public\\swrumd-nodiscard.txt") != INVALID_FILE_ATTRIBUTES;
+    InterlockedIncrement(&g_stDiscard[t == D3D10DDI_HT_RESOURCE ? 0 : (n && rects) ? 2 : 1]);
+    FtAdd('X', NULL, NULL, (LONG)t, (LONG)n, 0, 0, 0);   /* 0.48.0 */
+    BrStatsLog();
+    if (g_noDiscard == 1) return;   /* a hint only: ignoring it is always correct */
+    c1 = Ctx1(d);
     if (!c1 || !h) { if (c1) ID3D11DeviceContext1_Release(c1); return; }
     if (t == D3D10DDI_HT_RESOURCE) {
         SWR_RES *r = (SWR_RES *)h;

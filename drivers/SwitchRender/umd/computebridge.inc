@@ -145,19 +145,15 @@ IFACE_SETTER(BrHsSetShaderWithIfaces, BrHsSetShader)
 IFACE_SETTER(BrDsSetShaderWithIfaces, BrDsSetShader)
 IFACE_SETTER(BrCsSetShaderWithIfaces, BrCsSetShader)
 
-#define CB_SETTER(Name, Call)                                                                                 \
+#define CB_SETTER(Name, Stage)                                                                                \
     static VOID APIENTRY Name(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HRESOURCE *res,          \
                               const UINT *first, const UINT *num)                                            \
     {                                                                                                        \
-        ID3D11Buffer *b[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];                                  \
-        (void)first; (void)num;                                                                              \
-        if (n > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) n = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; \
-        CbArray(b, n, res);                                                                                  \
-        Call(DEV(h)->Ctx, start, n, b);                                                                      \
+        CbSet(h, Stage, start, n, res, first, num);   /* 0.43.0 */                                           \
     }
-CB_SETTER(BrHsSetConstantBuffers, ID3D11DeviceContext_HSSetConstantBuffers)
-CB_SETTER(BrDsSetConstantBuffers, ID3D11DeviceContext_DSSetConstantBuffers)
-CB_SETTER(BrCsSetConstantBuffers, ID3D11DeviceContext_CSSetConstantBuffers)
+CB_SETTER(BrHsSetConstantBuffers, 3)
+CB_SETTER(BrDsSetConstantBuffers, 4)
+CB_SETTER(BrCsSetConstantBuffers, 5)
 
 #define SAMP_SETTER(Name, Call)                                                                  \
     static VOID APIENTRY Name(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HSAMPLER *hs) \
@@ -322,8 +318,10 @@ static VOID APIENTRY BrResourceCopyRegion(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE
 {
     SWR_RES *dst = RES(hDst), *src = RES(hSrc);
     (void)flags;   /* 11.1 copy flags (no overwrite / discard): hints only */
+    InterlockedIncrement(&g_stCopyRgn);
     if (InterlockedIncrement(&g_copyLogs) <= 20)
         Log("bridge: ResourceCopyRegion dst sub %u at %u,%u,%u src sub %u%s", dstSub, x, y, z, srcSub, box ? " (box)" : "");
+    FtAdd('C', dst->Res, src->Res, (LONG)x, (LONG)y, box ? (LONG)(box->right - box->left) : -1, box ? (LONG)(box->bottom - box->top) : -1, box ? ((box->left << 16) | (box->top & 0xFFFF)) : 0xFFFFFFFFu);   /* 0.46.4: N = source box origin */
     if (dst->Res && src->Res)
         ID3D11DeviceContext_CopySubresourceRegion(DEV(h)->Ctx, dst->Res, dstSub, x, y, z, src->Res, srcSub, (const D3D11_BOX *)box);
 }

@@ -166,7 +166,7 @@ namespace SwitchCenter
     {
         static readonly string[] Services =
             { "tegra210gpio", "tegra210i2c", "switchbattery", "switchfan", "switchtouch", "switchpwrbtn", "switchcpu", "switchrtc", "switchsensor",
-              "switchbt", "switchaudio", "switchwlan" };
+              "switchbt", "switchaudio", "switchwlan", "switchdisplay", "switchgpu" };
 
         public static string BuildText(SystemUsage usage)
         {

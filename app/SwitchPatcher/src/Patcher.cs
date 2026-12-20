@@ -305,6 +305,9 @@ namespace SwitchPatcher
                 }
 
                 log("");
+                if (firmware?.Gpu != null)
+                    log(T("GPU は最初はオフです。Switch のコントロールセンターの「画面」ページで、「GPU で画面を描く」と「GPU モード（実験的）」をオンにして再起動してください。",
+                          "The GPU is off at first: turn on \"Draw the screen with the GPU\" and \"GPU mode (experimental)\" on the control center's Display page on the Switch, then restart."));
                 log(T("完了しました。SD を「安全に取り外す」から外して、Switch で起動してください。", "Done. Eject the SD safely and boot it on the Switch."));
             }
             finally

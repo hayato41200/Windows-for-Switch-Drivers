@@ -59,21 +59,47 @@ static ULONGLONG SwdFlipActive(PUCHAR Dc)
     return ((ULONGLONG)hi << 32) | lo;
 }
 
-static BOOLEAN SwdFlipWait(PUCHAR Dc, ULONGLONG Phys, SWD_FLIP *Flip)
+/* 1.11.7 (W8b3 speed): the pause between two looks at the DC. The 1 ms
+ * KeDelayExecutionThread used before took about 4 ms in switchgpu's GPU wait on
+ * this hardware, so a finished flip was noticed late. SwitchIdd can ask for the
+ * old way in its version query (swidd-oldflip.txt), to compare in one boot. */
+#define SWD_FLIP_PAUSE_100NS 5000ll          /* 0.5 ms */
+static volatile LONG gFlipOldWait, gFlipPauses, gFlipWaits;
+static volatile LONG64 gFlipPauseUs;
+
+static VOID SwdFlipPause(PEX_TIMER *Timer, LARGE_INTEGER Freq)
 {
-    LARGE_INTEGER start, freq;
-    ULONG i, us;
-    BOOLEAN done = FALSE;
-    start = KeQueryPerformanceCounter(&freq);
-    for (i = 1u; i <= 50u; ++i) {
+    LARGE_INTEGER t = KeQueryPerformanceCounter(NULL);
+    BOOLEAN fine = !InterlockedCompareExchange(&gFlipOldWait, 0, 0);
+    if (fine && *Timer == NULL) *Timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+    if (fine && *Timer != NULL) {
+        (VOID)ExSetTimer(*Timer, -SWD_FLIP_PAUSE_100NS, 0, NULL);
+        (VOID)KeWaitForSingleObject(*Timer, Executive, KernelMode, FALSE, NULL);
+    } else {
         LARGE_INTEGER delay;
-        ULONG pending = READ_REGISTER_ULONG((PULONG)(Dc + DC_CMD_STATE_CONTROL_REG));
-        if (!(pending & SWD_FLIP_REQ) && SwdFlipActive(Dc) == Phys) { done = TRUE; break; }
-        if (i == 50u || SwdGpuUs(start, freq) >= 49000u) break;
         delay.QuadPart = -10000ll;
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
+    InterlockedIncrement(&gFlipPauses);
+    InterlockedAdd64(&gFlipPauseUs, SwdGpuUs(t, Freq));
+}
+
+static BOOLEAN SwdFlipWait(PUCHAR Dc, ULONGLONG Phys, SWD_FLIP *Flip)
+{
+    LARGE_INTEGER start, freq;
+    ULONG i, us, limit = 200u;               /* the time limit (49 ms) normally ends it first */
+    PEX_TIMER timer = NULL;
+    BOOLEAN done = FALSE;
+    start = KeQueryPerformanceCounter(&freq);
+    for (i = 1u; i <= limit; ++i) {
+        ULONG pending = READ_REGISTER_ULONG((PULONG)(Dc + DC_CMD_STATE_CONTROL_REG));
+        if (!(pending & SWD_FLIP_REQ) && SwdFlipActive(Dc) == Phys) { done = TRUE; break; }
+        if (i == limit || SwdGpuUs(start, freq) >= 49000u) break;
+        SwdFlipPause(&timer, freq);
+    }
     us = SwdGpuUs(start, freq);
+    InterlockedIncrement(&gFlipWaits);
+    if (timer != NULL) (VOID)ExDeleteTimer(timer, TRUE, FALSE, NULL);
     Flip->Polls = i;
     if (us > Flip->MaxUs) Flip->MaxUs = us;
     if (!done) {
@@ -83,6 +109,32 @@ static BOOLEAN SwdFlipWait(PUCHAR Dc, ULONGLONG Phys, SWD_FLIP *Flip)
     return done;
 }
 
+static VOID SwdFlipFallback(SWD_FLIP *Flip, ULONG Status);
+
+/* 1.13.18: a flip can be posted without waiting for the latch (SwdFlipPost); the wait then
+ * happens here, before anything else touches the two buffers or the window. Caller holds the
+ * buffer's lock. Normally the latch is long past by then. */
+static VOID SwdFlipSettle(PSWD_CONTEXT Ctx, BOOLEAN Tv)
+{
+    SWD_FLIP *flip = Tv ? &Ctx->TvFlip : &Ctx->FbFlip;
+    PUCHAR dc = Tv ? Ctx->TvDc : Ctx->DcVa;
+    LONG index = flip->PostIndex;
+    ULONGLONG phys;
+    if (!flip->Posted) return;
+    flip->Posted = FALSE;
+    if (!dc || !flip->Second) return;
+    phys = index ? (ULONGLONG)flip->Phys.QuadPart : SwdFlipPhys0(Ctx, Tv);
+    if (SwdFlipWait(dc, phys, flip)) {
+        InterlockedExchange(&flip->Front, index);
+        InterlockedExchange(&flip->Pending, 0);
+        ++flip->Flips;
+        return;
+    }
+    SwdFlipFallback(flip, STATUS_IO_TIMEOUT);
+    RtlCopyMemory(SwdFlipVa(Ctx, Tv, 1 - index), SwdFlipVa(Ctx, Tv, index), flip->Bytes);
+    KeMemoryBarrier();
+}
+
 static VOID SwdFlipFallback(SWD_FLIP *Flip, ULONG Status)
 {
     Flip->Enabled = FALSE;
@@ -90,7 +142,7 @@ static VOID SwdFlipFallback(SWD_FLIP *Flip, ULONG Status)
     Flip->Status = Status;
 }
 
-static BOOLEAN SwdFlipRequest(PSWD_CONTEXT Ctx, BOOLEAN Tv, LONG Index)
+static ULONGLONG SwdFlipWrite(PSWD_CONTEXT Ctx, BOOLEAN Tv, LONG Index)
 {
     SWD_FLIP *flip = Tv ? &Ctx->TvFlip : &Ctx->FbFlip;
     PUCHAR dc = Tv ? Ctx->TvDc : Ctx->DcVa;
@@ -108,10 +160,30 @@ static BOOLEAN SwdFlipRequest(PSWD_CONTEXT Ctx, BOOLEAN Tv, LONG Index)
     WRITE_REGISTER_ULONG((PULONG)(dc + DC_CMD_STATE_CONTROL_REG), SWD_FLIP_REQ);
     WRITE_REGISTER_ULONG((PULONG)(dc + DC_WINDOW_HEADER), hdr);
     WRITE_REGISTER_ULONG((PULONG)(dc + DC_CMD_STATE_ACCESS_REG), access);
-    if (!SwdFlipWait(dc, phys, flip)) return FALSE;
+    return phys;
+}
+
+static BOOLEAN SwdFlipRequest(PSWD_CONTEXT Ctx, BOOLEAN Tv, LONG Index)
+{
+    SWD_FLIP *flip = Tv ? &Ctx->TvFlip : &Ctx->FbFlip;
+    ULONGLONG phys;
+    SwdFlipSettle(Ctx, Tv);
+    phys = SwdFlipWrite(Ctx, Tv, Index);
+    if (!SwdFlipWait(Tv ? Ctx->TvDc : Ctx->DcVa, phys, flip)) return FALSE;
     InterlockedExchange(&flip->Front, Index);
     InterlockedExchange(&flip->Pending, 0);
     return TRUE;
+}
+
+/* 1.13.18: whole frames of GPU mode: ask for the flip and return; see SwdFlipSettle. */
+static VOID SwdFlipPost(PSWD_CONTEXT Ctx, BOOLEAN Tv, LONG Index)
+{
+    SWD_FLIP *flip = Tv ? &Ctx->TvFlip : &Ctx->FbFlip;
+    SwdFlipSettle(Ctx, Tv);
+    if (!flip->Enabled) return;             /* the settle gave up: both buffers hold a picture */
+    (VOID)SwdFlipWrite(Ctx, Tv, Index);
+    flip->PostIndex = Index;
+    flip->Posted = TRUE;
 }
 
 /* Contiguous buffers allocated here are ordinary nonpaged storage with a WC
@@ -124,6 +196,41 @@ static PMDL SwdOwnedScanoutMdl(PUCHAR Va, SIZE_T Bytes)
 }
 
 static VOID SwdFlipFree(SWD_FLIP *Flip, BOOLEAN Safe);
+
+/* 1.13.18: the TV's two scanout buffers (8.3 MB each, physically contiguous) are kept while the
+ * TV is unplugged. Allocating them again after a re-plug failed on hardware (0xC000009A), and
+ * the TV then ran without flips. */
+static PUCHAR SwdTvBufGet(PSWD_CONTEXT Ctx, SIZE_T Bytes)
+{
+    PHYSICAL_ADDRESS lo = {0}, hi, skip = {0};
+    ULONG i;
+    for (i = 0; i < 2; i++)
+        if (Ctx->TvPark[i] && Ctx->TvParkSize[i] == Bytes) {
+            PUCHAR va = Ctx->TvPark[i];
+            Ctx->TvPark[i] = NULL;
+            return va;
+        }
+    hi.QuadPart = 0xFFFFFFFFll;             /* START_HI stays 0 */
+    return (PUCHAR)MmAllocateContiguousMemorySpecifyCache(Bytes, lo, hi, skip, MmWriteCombined);
+}
+
+static VOID SwdTvBufPut(PSWD_CONTEXT Ctx, PUCHAR Va, SIZE_T Bytes)
+{
+    ULONG i;
+    for (i = 0; i < 2; i++)
+        if (!Ctx->TvPark[i]) { Ctx->TvPark[i] = Va; Ctx->TvParkSize[i] = Bytes; return; }
+    MmFreeContiguousMemorySpecifyCache(Va, Bytes, MmWriteCombined);
+}
+
+static VOID SwdTvBufFreeAll(PSWD_CONTEXT Ctx)
+{
+    ULONG i;
+    for (i = 0; i < 2; i++)
+        if (Ctx->TvPark[i]) {
+            MmFreeContiguousMemorySpecifyCache(Ctx->TvPark[i], Ctx->TvParkSize[i], MmWriteCombined);
+            Ctx->TvPark[i] = NULL;
+        }
+}
 
 static BOOLEAN SwdPanelMdlAllowed(PSWD_CONTEXT Ctx)
 {
@@ -162,7 +269,8 @@ static VOID SwdFlipAllocate(PSWD_CONTEXT Ctx, BOOLEAN Tv)
     }
     if (!flip->Second) {
         hi.QuadPart = 0xFFFFFFFFll;
-        flip->Second = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(bytes, lo, hi, skip, MmWriteCombined);
+        flip->Second = Tv ? SwdTvBufGet(Ctx, bytes) :
+            (PUCHAR)MmAllocateContiguousMemorySpecifyCache(bytes, lo, hi, skip, MmWriteCombined);
         if (flip->Second) flip->Phys = MmGetPhysicalAddress(flip->Second);
     }
     if (!flip->Second) {
@@ -224,6 +332,7 @@ static VOID SwdFlipFree(SWD_FLIP *Flip, BOOLEAN Safe)
     /* If scanout or DMA cannot be ruled out, retain the allocation and MDL. */
     if (!Safe && Flip->Second) ++Flip->Retained;
     Flip->Enabled = FALSE;
+    Flip->Posted = FALSE;
     Flip->Pending = 0;
     Flip->Front = 0;
     Flip->Second = NULL;
@@ -254,6 +363,7 @@ static BOOLEAN SwdFlipComplete(PSWD_CONTEXT Ctx, BOOLEAN Tv, LONG Latest)
 static LONG SwdFlipDrawIndex(PSWD_CONTEXT Ctx, BOOLEAN Tv)
 {
     SWD_FLIP *flip = Tv ? &Ctx->TvFlip : &Ctx->FbFlip;
+    SwdFlipSettle(Ctx, Tv);
     if (flip->Enabled) return 1 - flip->Front;
     if (flip->Pending) {
         PUCHAR dc = Tv ? Ctx->TvDc : Ctx->DcVa;
@@ -287,6 +397,7 @@ static BOOLEAN SwdPanelPrimary(PSWD_CONTEXT Ctx)
     LONG index;
     if (!flip->Second) return TRUE;
     if (!Ctx->DcVa || Ctx->FbDmaUnsafe) return FALSE;
+    SwdFlipSettle(Ctx, FALSE);
     index = flip->Enabled ? flip->Front : SwdFlipDrawIndex(Ctx, FALSE);
     if (flip->First) {
         /* G2c: hand scanout back to UEFI's framebuffer with the last picture.

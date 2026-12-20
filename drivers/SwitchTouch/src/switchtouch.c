@@ -32,6 +32,12 @@
  * 1.0.0.7: no HID scan time any more (1.0.0.5/6 sent one; it wraps every
  * 6.5 s, and single taps then came out as double taps). QuickRetaps counts a
  * new touch near the last lift within 400 ms (a bouncing tap).
+ * 1.0.0.8 (scroll became a tap): during a fast swipe the finger moves more
+ * than CfgMergeRadius while the controller has dropped it, so the re-enter
+ * was a new contact; it then lifted without moving = a tap at the end of the
+ * scroll. A contact that was already moving merges within
+ * CfgMoveMergeRadius. And a new touch within CfgBounceMs (250) of a swipe's lift,
+ * near it, is the finger leaving the glass: it is not reported at all.
  */
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -56,6 +62,8 @@
 #define HOLD_RADIUS_DEFAULT  40       /* ~4.3 mm on the 720 x 1280 grid (9.4 units/mm) */
 #define RELEASE_MS_DEFAULT   60       /* a leave this short followed by an enter is a flicker */
 #define MERGE_RADIUS_DEFAULT 48       /* ~5 mm: re-enter under a new touch id */
+#define MOVE_MERGE_DEFAULT   200      /* ~21 mm: the same for a finger that is swiping */
+#define BOUNCE_MS_DEFAULT    250      /* a touch this soon after a swipe's lift is ignored (117 ms seen on HW) */
 #define ABS_DIFF(a, b)       ((a) > (b) ? (ULONG)((a) - (b)) : (ULONG)((b) - (a)))
 #define POLL_SLOW_MS         250
 #define REPORT_ID_TOUCH      1
@@ -105,6 +113,7 @@ typedef struct _TOUCH_CONTACT {
     BOOLEAN Released;       /* report once with tip = 0 */
     BOOLEAN Moving;         /* left the dead zone since touch-down */
     BOOLEAN PendingUp;      /* leave seen at UpTime, still reported as down */
+    BOOLEAN Ignored;        /* 1.0.0.8: bounce after a swipe, never reported */
     UCHAR ReportId;         /* HID contact id (stays the same across a flicker) */
     USHORT X;
     USHORT Y;
@@ -128,6 +137,8 @@ typedef struct _SWTOUCH_DEVICE {
     ULONG HoldRadius;
     ULONG ReleaseMs;
     ULONG MergeRadius;
+    ULONG MoveMergeRadius;
+    ULONG BounceMs;
     LONG Irqs;
     LONG IrqsAtLastPoll;
     LONG Polls;
@@ -140,6 +151,13 @@ typedef struct _SWTOUCH_DEVICE {
     LONG Releases;          /* leaves reported to Windows */
     LONG QuickRetaps;       /* new touch near the last lift within 400 ms */
     ULONG LastRetapMs;      /* lift to new touch, for the last QuickRetap */
+    LONG Taps;              /* contacts lifted without moving */
+    LONG Swipes;            /* contacts lifted after moving */
+    LONG MoveMerges;        /* merges that needed the swiping radius */
+    LONG Bounces;           /* touches ignored right after a swipe */
+    LONG TapsAfterSwipe;    /* taps that began within 400 ms of a swipe's lift */
+    BOOLEAN LastLiftMoving;
+    BOOLEAN SuspectTap;     /* the newest contact began right after a swipe */
     ULONGLONG LastLiftTime; /* when the last lifted contact left (0 = none) */
     USHORT LastLiftX;
     USHORT LastLiftY;
@@ -284,6 +302,16 @@ static UCHAR SwTouchFreeReportId(PSWTOUCH_DEVICE Dev, ULONG Self)
 
 static VOID SwTouchNoteLift(PSWTOUCH_DEVICE Dev, const TOUCH_CONTACT *C, ULONGLONG When)
 {
+    if (C->Moving) {
+        InterlockedIncrement(&Dev->Swipes);
+    } else {
+        InterlockedIncrement(&Dev->Taps);
+        if (Dev->SuspectTap) {
+            InterlockedIncrement(&Dev->TapsAfterSwipe);
+        }
+    }
+    Dev->SuspectTap = FALSE;
+    Dev->LastLiftMoving = C->Moving;
     Dev->LastLiftTime = When;
     Dev->LastLiftX = C->X;
     Dev->LastLiftY = C->Y;
@@ -314,6 +342,12 @@ static BOOLEAN SwTouchParse(PSWTOUCH_DEVICE Dev, const UCHAR *Ev, ULONGLONG Now)
         return FALSE;
     }
     C = &Dev->Contacts[Id];
+    if (C->Ignored) {
+        if (Type == EV_LEAVE) {
+            C->Ignored = FALSE;
+        }
+        return FALSE;
+    }
     if (Type == EV_LEAVE) {
         if (!C->Active || C->PendingUp) {
             return FALSE;
@@ -345,8 +379,8 @@ static BOOLEAN SwTouchParse(PSWTOUCH_DEVICE Dev, const UCHAR *Ev, ULONGLONG Now)
         TOUCH_CONTACT *P = NULL;
         for (K = 0; K < TOUCH_MAX_CONTACTS; ++K) {
             TOUCH_CONTACT *O = &Dev->Contacts[K];
-            if (K != Id && O->Active && O->PendingUp &&
-                ABS_DIFF(X, O->X) <= Dev->MergeRadius && ABS_DIFF(Y, O->Y) <= Dev->MergeRadius) {
+            ULONG R = O->Moving ? Dev->MoveMergeRadius : Dev->MergeRadius;
+            if (K != Id && O->Active && O->PendingUp && ABS_DIFF(X, O->X) <= R && ABS_DIFF(Y, O->Y) <= R) {
                 P = O;
                 break;
             }
@@ -355,9 +389,22 @@ static BOOLEAN SwTouchParse(PSWTOUCH_DEVICE Dev, const UCHAR *Ev, ULONGLONG Now)
             /* The controller came back with a new touch id: carry the contact over. */
             *C = *P;
             C->PendingUp = FALSE;
+            if (C->Moving && (ABS_DIFF(X, P->X) > Dev->MergeRadius || ABS_DIFF(Y, P->Y) > Dev->MergeRadius)) {
+                InterlockedIncrement(&Dev->MoveMerges);
+            }
             RtlZeroMemory(P, sizeof(*P));
             InterlockedIncrement(&Dev->Merges);
+        } else if (Dev->LastLiftMoving && Dev->LastLiftTime != 0 && Now >= Dev->LastLiftTime &&
+                   (Now - Dev->LastLiftTime) / 10000 < Dev->BounceMs &&
+                   ABS_DIFF(X, Dev->LastLiftX) <= Dev->MoveMergeRadius && ABS_DIFF(Y, Dev->LastLiftY) <= Dev->MoveMergeRadius) {
+            /* The finger leaving the glass after a swipe: not a new touch. */
+            RtlZeroMemory(C, sizeof(*C));
+            C->Ignored = TRUE;
+            InterlockedIncrement(&Dev->Bounces);
+            return FALSE;
         } else {
+            Dev->SuspectTap = Dev->LastLiftMoving && Dev->LastLiftTime != 0 && Now >= Dev->LastLiftTime &&
+                              (Now - Dev->LastLiftTime) / 10000 < 400;
             C->Active = TRUE;
             C->Released = FALSE;
             C->Moving = FALSE;
@@ -523,6 +570,11 @@ VOID SwTouchEvtTimer(WDFTIMER Timer)
         SwTouchTrace(L"Releases", (ULONG)Dev->Releases);
         SwTouchTrace(L"QuickRetaps", (ULONG)Dev->QuickRetaps);
         SwTouchTrace(L"LastRetapMs", Dev->LastRetapMs);
+        SwTouchTrace(L"Taps", (ULONG)Dev->Taps);
+        SwTouchTrace(L"Swipes", (ULONG)Dev->Swipes);
+        SwTouchTrace(L"MoveMerges", (ULONG)Dev->MoveMerges);
+        SwTouchTrace(L"Bounces", (ULONG)Dev->Bounces);
+        SwTouchTrace(L"TapsAfterSwipe", (ULONG)Dev->TapsAfterSwipe);
     }
     if (!Dev->Stopping) {
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS((Irqs != 0 && !Touching) ? POLL_SLOW_MS : POLL_FAST_MS));
@@ -572,6 +624,11 @@ NTSTATUS SwTouchEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     Dev->HoldRadius = SwTouchConfig(L"CfgHoldRadius", HOLD_RADIUS_DEFAULT);
     Dev->ReleaseMs = SwTouchConfig(L"CfgReleaseMs", RELEASE_MS_DEFAULT);
     Dev->MergeRadius = SwTouchConfig(L"CfgMergeRadius", MERGE_RADIUS_DEFAULT);
+    Dev->MoveMergeRadius = SwTouchConfig(L"CfgMoveMergeRadius", MOVE_MERGE_DEFAULT);
+    Dev->BounceMs = SwTouchConfig(L"CfgBounceMs", BOUNCE_MS_DEFAULT);
+    if (Dev->BounceMs > 300) {
+        Dev->BounceMs = 300;
+    }
     if (Dev->ReleaseMs > 500) {
         Dev->ReleaseMs = 500;
     }
@@ -605,6 +662,9 @@ NTSTATUS SwTouchEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     SwTouchTrace(L"UsedHoldRadius", Dev->HoldRadius);
     SwTouchTrace(L"UsedReleaseMs", Dev->ReleaseMs);
     SwTouchTrace(L"UsedMergeRadius", Dev->MergeRadius);
+    SwTouchTrace(L"UsedMoveMergeRadius", Dev->MoveMergeRadius);
+    SwTouchTrace(L"UsedBounceMs", Dev->BounceMs);
+    SwTouchTrace(L"DriverBuild", 0x01000009);
     return STATUS_SUCCESS;
 }
 

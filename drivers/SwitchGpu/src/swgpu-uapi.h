@@ -92,7 +92,8 @@ struct swgpu_h3_bind_op {
    uint64_t va;                    /* page aligned */
    uint64_t size;                  /* page aligned */
    uint64_t mem_offset;            /* MAP only, page aligned */
-   uint32_t pte_kind;              /* MAP only: 0 pitch, 0xFE generic 16Bx2, ... */
+   uint32_t pte_kind;              /* MAP only: 0 pitch, 0xFE generic 16Bx2, ... Bits 0-7 = kind */
+#define SWGPU_H3_PTE_VOLATILE 0x100u  /* driver 0.23.9+: the GPU L2 does not cache the mapping */
    uint32_t pad;
 };
 struct swgpu_h3_vm_bind {          /* in; out: result, done */

@@ -71,9 +71,11 @@ typedef struct _H3_CTX {
     H3_OBJ Blk;
     ULONG Chid, Win, Gen, Put;
     ULONG64 Fence, Completed, LastCompleted;
+    ULONG64 FlushedDone;       /* 0.23.7: completed value read BEFORE an L2 flush (its writes are in memory) */
     ULONGLONG LastProgress;
     ULONG LastGet;
     BOOLEAN Enabled, InRunlist, Bound, Faulted;
+    LONGLONG ExecQpc[H3_MAX_INFLIGHT];   /* 0.23.10: submit time by fence, for the wait statistics */
 } H3_CTX;
 
 typedef struct _H3_VM {
@@ -696,6 +698,7 @@ static NTSTATUS H3VmBind(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3_vm
             }
             pt[(p >> 12) & 0x7FFFu] = m != NULL ?
                 (H3Pte(m->Obj.Iova + (ULONG)(op->mem_offset + (p - va)), op->pte_kind, FALSE) |
+                 ((op->pte_kind & SWGPU_H3_PTE_VOLATILE) ? (1ull << 32) : 0ull) |   /* 0.23.9: L2 uncached */
                  ((ULONGLONG)vm->Aper << 33)) : 0ull;
             touched = TRUE;
         }
@@ -942,6 +945,120 @@ static NTSTATUS H3CtxDestroy(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, const struct s
     return status;
 }
 
+/* 0.23.10 (W8b3 speed): where the GPU waits go. Measurement only. Totals since
+ * the driver loaded, written to Parameters\H3Stats (REG_BINARY, all ULONG)
+ * every 5 s from H3Wait; Render.ps1 subtracts a "before" from an "after". */
+#define H3S_MAGIC   0x53334831u
+#define H3S_ROWS    16u
+typedef struct _H3S_ROW {                /* by channel id; changed with the H1 lock held */
+    ULONG Pid, Waits, WaitUs, Loops, LockUs, GateMiss, Flushes, FlushUs, FlushMaxUs, Flush2;
+    ULONG Execs, ExecFlushUs, TurnCount, TurnUs, TurnMaxUs, DoneFirst;
+} H3S_ROW;
+typedef struct _H3S {
+    ULONG Magic, Bytes, Version, UpMs;
+    ULONG IoctlGateWaits, IoctlGateUs, IoctlGateMaxUs, Presents, PresentUs, PresentMaxUs, PresentRefused, PowerOffs;
+    ULONG ClockReads, PllCfg, PllCoeff, SelVco, BypassCtrl, Gpc2Out, Slowdown, CntrCfg;
+    ULONG GpcKhz, MeasuredKhz, GpcKhzMin, MeasuredKhzMin;
+    H3S_ROW Row[H3S_ROWS];
+    ULONG Sleeps, SleepUs, SleepMaxUs, SleepSetUs;   /* 0.23.11: pauses between two polls */
+} H3S;
+static H3S g_H3S;
+static volatile LONG64 g_H3SNext;        /* interrupt time of the next publish */
+static SWGPU_F2_RESULT g_H3SClock;       /* BlitGate held */
+
+static ULONG H3SUs(LONGLONG From)
+{
+    LARGE_INTEGER f, n = KeQueryPerformanceCounter(&f);
+    return (ULONG)((n.QuadPart - From) * 1000000ll / f.QuadPart);
+}
+
+static LONGLONG H3SNow(VOID) { return KeQueryPerformanceCounter(NULL).QuadPart; }
+
+static VOID H3SMax(PULONG Max, ULONG Us) { if (Us > *Max) *Max = Us; }
+
+/* Lock held: how long the fences From+1..To took from submit until a wait saw them done. */
+static VOID H3STurn(const H3_CTX *C, H3S_ROW *R, ULONG64 From, ULONG64 To)
+{
+    ULONG n;
+    for (n = 0u; n < H3_MAX_INFLIGHT && To > From; ++n, --To) {
+        LONGLONG t = C->ExecQpc[To % H3_MAX_INFLIGHT];
+        ULONG us;
+        if (t == 0) continue;
+        us = H3SUs(t);
+        ++R->TurnCount; R->TurnUs += us; H3SMax(&R->TurnMaxUs, us);
+    }
+}
+
+/* 0.23.11 (W8b3 speed): the pause between two polls of H3Wait. The 1 ms
+ * KeDelayExecutionThread took about 4 ms on hardware (wait-0423), so every GPU
+ * wait ended late. A high-resolution timer keeps to the time asked for.
+ * Parameters\H3WaitUs: 0 = the old 1 ms delay, else 100..1000 (default 500);
+ * read again every 5 s, so both ways can be compared without a restart. */
+#define H3_WAIT_US_DEFAULT 500u
+#define H3_WAIT_FINE_MS    50ll           /* longer waits go back to 1 ms delays */
+static volatile LONG g_H3WaitUs = H3_WAIT_US_DEFAULT;
+
+static VOID H3WaitPause(PEX_TIMER *Timer, LONGLONG ElapsedMs)
+{
+    ULONG us = (ULONG)InterlockedCompareExchange(&g_H3WaitUs, 0, 0), took;
+    LONGLONG t = H3SNow();
+    if (us != 0u && ElapsedMs < H3_WAIT_FINE_MS && *Timer == NULL)
+        *Timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+    if (us != 0u && ElapsedMs < H3_WAIT_FINE_MS && *Timer != NULL) {
+        (VOID)ExSetTimer(*Timer, -(LONGLONG)us * 10ll, 0, NULL);
+        (VOID)KeWaitForSingleObject(*Timer, Executive, KernelMode, FALSE, NULL);
+    } else Ms(1u);
+    took = H3SUs(t);
+    InterlockedIncrement((volatile LONG *)&g_H3S.Sleeps);
+    InterlockedExchangeAdd((volatile LONG *)&g_H3S.SleepUs, (LONG)took);
+    H3SMax(&g_H3S.SleepMaxUs, took);
+}
+
+static BOOLEAN H3SFlush(PSWGPU_DEVICE Dev, H3S_ROW *R)
+{
+    ULONG writes[2][3], polls, us;
+    LONGLONG t = H3SNow();
+    BOOLEAN ok = F2L2(Dev, writes, &polls);
+    us = H3SUs(t);
+    ++R->Flushes; R->FlushUs += us; H3SMax(&R->FlushMaxUs, us);
+    return ok;
+}
+
+/* BlitGate held, GPU online; registers are only read (about 0.3 ms every 5 s). */
+static VOID H3SReadClock(PSWGPU_DEVICE Dev)
+{
+    SWGPU_F2_RESULT *k = &g_H3SClock;
+    RtlZeroMemory(k, sizeof(*k));
+    F2ReadClock(Dev, k);
+    ++g_H3S.ClockReads;
+    g_H3S.PllCfg = k->PllCfg; g_H3S.PllCoeff = k->PllCoeff; g_H3S.SelVco = k->SelVco;
+    g_H3S.BypassCtrl = k->BypassCtrl; g_H3S.Gpc2Out = k->Gpc2Out; g_H3S.Slowdown = k->Slowdown;
+    g_H3S.CntrCfg = k->CntrCfg; g_H3S.GpcKhz = k->GpcKhz; g_H3S.MeasuredKhz = k->MeasuredKhz;
+    if (g_H3S.ClockReads == 1u || k->GpcKhz < g_H3S.GpcKhzMin) g_H3S.GpcKhzMin = k->GpcKhz;
+    if (k->MeasuredKhz != 0u && (g_H3S.MeasuredKhzMin == 0u || k->MeasuredKhz < g_H3S.MeasuredKhzMin))
+        g_H3S.MeasuredKhzMin = k->MeasuredKhz;
+}
+
+/* PASSIVE_LEVEL, no lock and no gate held. */
+static VOID H3SPublish(PSWGPU_DEVICE Dev)
+{
+    if (InterlockedExchange(&g_H3SPublishDue, 0) == 0) return;
+    g_H3S.Magic = H3S_MAGIC;
+    g_H3S.Bytes = sizeof(g_H3S);
+    g_H3S.Version = SWGPU_VERSION;
+    g_H3S.UpMs = (ULONG)(KeQueryInterruptTime() / 10000ull);
+    g_H3S.PowerOffs = Dev->PowerOffs;
+    {
+        ULONG us = ReadParam(L"H3WaitUs", H3_WAIT_US_DEFAULT);
+        if (us != 0u && us < 100u) us = 100u;
+        if (us > 1000u) us = 1000u;
+        InterlockedExchange(&g_H3WaitUs, (LONG)us);
+        g_H3S.SleepSetUs = us;
+    }
+    if (SwGpuParamsPath[0] != L'\0' && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, SwGpuParamsPath, L"H3Stats", REG_BINARY, &g_H3S, sizeof(g_H3S));
+}
+
 /* Queue, BlitGate held. */
 static NTSTATUS H3Exec(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3_exec *A)
 {
@@ -990,7 +1107,13 @@ static NTSTATUS H3Exec(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3_exec
     gp[put * 2u + 1u] = H2_TRAILER_DWORDS << 10;
     put = (put + 1u) & (H2_GPFIFO_ENTRIES - 1u);
     KeMemoryBarrier();
-    if (!F2L2(Dev, writes, &polls)) { status = STATUS_DEVICE_HARDWARE_ERROR; goto out; }
+    {
+        LONGLONG tf = H3SNow();
+        if (!F2L2(Dev, writes, &polls)) { status = STATUS_DEVICE_HARDWARE_ERROR; goto out; }
+        ++g_H3S.Row[c->Chid % H3S_ROWS].Execs;
+        g_H3S.Row[c->Chid % H3S_ROWS].ExecFlushUs += H3SUs(tf);
+        c->ExecQpc[fence % H3_MAX_INFLIGHT] = H3SNow();
+    }
     if (c->Fence == H3Completed(c)) c->LastProgress = KeQueryInterruptTime();
     Wr(Dev->Bar1Cpu, userd + 0x8Cu, put);
     c->Put = put;
@@ -1007,24 +1130,50 @@ out:
 static NTSTATUS H3Wait(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3_wait *A)
 {
     LARGE_INTEGER start, freq;
-    ULONG writes[2][3], polls, ms = A->timeout_ms > 60000u ? 60000u : A->timeout_ms;
+    ULONG loops = 0u, ms = A->timeout_ms > 60000u ? 60000u : A->timeout_ms;
     NTSTATUS status = (NTSTATUS)SWGPU_H3_STATUS_TIMEOUT;
+    LONG64 due = InterlockedCompareExchange64(&g_H3SNext, 0, 0);
+    BOOLEAN publish = (LONG64)KeQueryInterruptTime() >= due &&
+        InterlockedCompareExchange64(&g_H3SNext, (LONG64)KeQueryInterruptTime() + 50000000ll, due) == due;
+    BOOLEAN clock = publish;
+    LONGLONG slice, elapsed;
+    PEX_TIMER timer = NULL;
     start = KeQueryPerformanceCounter(&freq);
+    slice = start.QuadPart;
     for (;;) {
         H3_CTX *c;
         BOOLEAN gate = InterlockedCompareExchange(&Dev->BlitGate, 1, 0) == 0;
+        LONGLONG tl = H3SNow();
+        H3S_ROW *row;
         H1Lock();
         c = H3FindCtx(F->H3Vm, A->ctx);
         if (c == NULL) status = STATUS_INVALID_HANDLE;
         else {
+            ULONG64 before = c->FlushedDone;
+            row = &g_H3S.Row[c->Chid % H3S_ROWS];
+            row->Pid = HandleToULong(PsGetCurrentProcessId());
+            row->LockUs += H3SUs(tl);
+            ++row->Loops;
+            if (loops++ == 0u) ++row->Waits;
+            if (!gate) ++row->GateMiss;
             if (gate) {
                 H2CheckRecover(Dev, c->Chid);
                 if (!H3Lost(Dev, c) && InterlockedCompareExchange(&Dev->BlitOnline, 0, 0)) {
                     ULONG get;
-                    (VOID)F2L2(Dev, writes, &polls);
+                    /* 0.23.7 (W8b3 flicker): read the semaphore FIRST, then flush L2. Before,
+                       work that completed between the flush and the read was reported done
+                       while its last writes were still dirty in L2: the CPU (and the panel)
+                       read the old contents of that memory (the IDD staging buffer of two
+                       frames ago in the region that had just changed: the menu flicker). */
+                    KeMemoryBarrier();
+                    ULONG64 seen = H3Completed(c);
+                    if (H3SFlush(Dev, row) && seen > c->FlushedDone) c->FlushedDone = seen;
                     KeMemoryBarrier();
                     get = Rd(Dev->Bar1Cpu, BAR1_D3_LOW_VA + c->Chid * 0x200u + 0x88u);
                     ULONG64 done = H3Completed(c);
+                    /* the semaphore itself may only have reached memory with that flush:
+                       flush once more for what became visible now (no 1 ms retry) */
+                    if (done > c->FlushedDone) { ++row->Flush2; if (H3SFlush(Dev, row)) c->FlushedDone = done; }
                     if (get != c->LastGet || done != c->LastCompleted) {
                         c->LastGet = get;
                         c->LastCompleted = done;
@@ -1033,20 +1182,29 @@ static NTSTATUS H3Wait(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3_wait
                                KeQueryInterruptTime() - c->LastProgress >= H2_HANG_MS * 10000ull) {
                         (VOID)H2RecoverGpu(Dev, c->Chid, H2_REASON_HANG);
                     }
+                    if (clock && Dev->Car != NULL && !Dev->BlitReset && Dev->ResidentActive) { clock = FALSE; H3SReadClock(Dev); }
                 }
             }
             KeMemoryBarrier();
-            A->completed = H3Completed(c);
-            if (A->completed >= A->fence) status = STATUS_SUCCESS;
+            /* 0.23.7: only what was seen complete before an L2 flush counts as done; with the
+               GPU off (idle power-off flushed everything) the semaphore is the truth */
+            A->completed = InterlockedCompareExchange(&Dev->BlitOnline, 0, 0) ? c->FlushedDone : H3Completed(c);
+            if (c->FlushedDone > before) H3STurn(c, row, before, c->FlushedDone);
+            if (A->completed >= A->fence) { status = STATUS_SUCCESS; if (loops == 1u) ++row->DoneFirst; }
             else if (c->Faulted) status = (NTSTATUS)SWGPU_H3_STATUS_FAULTED;
             else if (H3Lost(Dev, c)) status = (NTSTATUS)SWGPU_H3_STATUS_LOST;
+            row->WaitUs += H3SUs(slice);
+            slice = H3SNow();
         }
         H1Unlock();
         if (gate) InterlockedExchange(&Dev->BlitGate, 0);
         if (status != (NTSTATUS)SWGPU_H3_STATUS_TIMEOUT) break;
-        if ((KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart) * 1000ll / freq.QuadPart >= ms) break;
-        Ms(1u);
+        elapsed = (KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart) * 1000ll / freq.QuadPart;
+        if (elapsed >= ms) break;
+        H3WaitPause(&timer, elapsed);
     }
+    if (timer != NULL) (VOID)ExDeleteTimer(timer, TRUE, FALSE, NULL);
+    if (publish) InterlockedExchange(&g_H3SPublishDue, 1);   /* 0.23.12: G1Timer writes it, not this waiting thread */
     A->result = (ULONG)status;
     return status;
 }

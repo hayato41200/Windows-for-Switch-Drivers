@@ -61,7 +61,7 @@ namespace SwitchPatcher
             });
             items.Add(new Item
             {
-                Title = T("GPU（実験的）", "GPU (experimental)"), Use = T("GPU で画面を描くときだけ（なくても動きます）", "Only for GPU drawing (works without it)"),
+                Title = T("GPU（実験的・最初はオフ）", "GPU (experimental, off at first)"), Use = T("コントロールセンターの設定でオンにするまで使われません", "Not used until you turn it on in the control center"),
                 File = @"nvidia\gm20b", State = S(f?.Gpu != null),
             });
             if (f != null) problems.AddRange(f.Problems);

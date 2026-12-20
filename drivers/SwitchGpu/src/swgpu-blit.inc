@@ -436,6 +436,11 @@ static NTSTATUS F2SubmitPlan(PSWGPU_DEVICE Dev, const SWGPU_BLIT_REQUEST *Req,
         polls += l2Polls + 1u;
         KeMemoryBarrier();
         if (sem[0] == 0xF2000001u && sem[4] == 0xF2000002u && Rd(Dev->Bar1Cpu, getOffset) == next) {
+            /* 0.23.8 (W8b3 menu flicker): the copy may have finished after the flush above; its
+               last rows were then still dirty in L2 and the display controller (which reads
+               memory, not L2) showed the old pixels there for a few frames. Flush once more. */
+            if (!F2L2(Dev, writes, &l2Polls)) { polls += l2Polls; status = STATUS_DEVICE_HARDWARE_ERROR; break; }
+            polls += l2Polls;
             Run->Issued = FALSE;
             status = STATUS_SUCCESS;
             break;
@@ -871,6 +876,26 @@ done:
 static ULONGLONG g_G3Us[3], g_G3Bytes;
 static ULONG g_G3Max[3], g_G3Count;
 
+/* 0.23.12: the statistics are written to the registry by the 1 s timer (G1Timer), never on the
+ * frame path: these ten writes every 64 copies ran with BlitGate held, and a registry write can
+ * wait for seconds while Windows saves the hive to the SD card. */
+static volatile LONG g_G3PublishDue;
+static VOID G3Publish(VOID)
+{
+    ULONG n = g_G3Count;
+    if (InterlockedExchange(&g_G3PublishDue, 0) == 0 || n == 0u) return;
+    Trace(L"G3Count", n);
+    Trace(L"G3MapAvgUs", (ULONG)(g_G3Us[0] / n));
+    Trace(L"G3SubmitAvgUs", (ULONG)(g_G3Us[1] / n));
+    Trace(L"G3FinishAvgUs", (ULONG)(g_G3Us[2] / n));
+    Trace(L"G3MapMaxUs", g_G3Max[0]);
+    Trace(L"G3SubmitMaxUs", g_G3Max[1]);
+    Trace(L"G3FinishMaxUs", g_G3Max[2]);
+    Trace(L"G3AvgKB", (ULONG)(g_G3Bytes / n / 1024u));
+    Trace(L"G3SlotHits", g_G3SlotHits);
+    Trace(L"G3SlotMisses", g_G3SlotMisses);
+}
+
 static VOID G3Account(const SWGPU_BLIT_REQUEST *Req, LARGE_INTEGER T0, LARGE_INTEGER T1,
                       LARGE_INTEGER T2, LARGE_INTEGER T3, LONGLONG Freq)
 {
@@ -883,18 +908,7 @@ static VOID G3Account(const SWGPU_BLIT_REQUEST *Req, LARGE_INTEGER T0, LARGE_INT
         if (us > g_G3Max[i]) g_G3Max[i] = us;
     }
     for (i = 0u; i < Req->Count; ++i) g_G3Bytes += (ULONGLONG)Req->Rect[i].RowBytes * Req->Rect[i].Rows;
-    if ((++g_G3Count & 63u) == 0u) {
-        Trace(L"G3Count", g_G3Count);
-        Trace(L"G3MapAvgUs", (ULONG)(g_G3Us[0] / g_G3Count));
-        Trace(L"G3SubmitAvgUs", (ULONG)(g_G3Us[1] / g_G3Count));
-        Trace(L"G3FinishAvgUs", (ULONG)(g_G3Us[2] / g_G3Count));
-        Trace(L"G3MapMaxUs", g_G3Max[0]);
-        Trace(L"G3SubmitMaxUs", g_G3Max[1]);
-        Trace(L"G3FinishMaxUs", g_G3Max[2]);
-        Trace(L"G3AvgKB", (ULONG)(g_G3Bytes / g_G3Count / 1024u));
-        Trace(L"G3SlotHits", g_G3SlotHits);
-        Trace(L"G3SlotMisses", g_G3SlotMisses);
-    }
+    if ((++g_G3Count & 63u) == 0u) InterlockedExchange(&g_G3PublishDue, 1);
 }
 
 static NTSTATUS F3Present(PSWGPU_DEVICE Dev, const SWGPU_BLIT_REQUEST *Req)

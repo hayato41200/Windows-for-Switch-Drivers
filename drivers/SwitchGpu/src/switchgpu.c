@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001705u   /* 0.23.5: device ACL also lets interactive users open it (apps on GM20B) */
+#define SWGPU_VERSION      0x0000170Du   /* 0.23.13: statistics once a minute (StatsMs); 0.23.12: statistics go to the registry from the 1 s timer, not on the frame path; 0.23.11: H3Wait pauses 0.5 ms on a high-resolution timer (H3WaitUs); 0.23.10: wait / L2 flush / gate / clock statistics (H3Stats), no behaviour change; 0.23.9: bind pte_kind bit 8 = volatile (L2 uncached) PTE; 0.23.8: CE copies (panel present, H1) flush L2 after completion is seen */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u
@@ -8524,6 +8524,7 @@ VOID SwGpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                      IoControlCode == SWGPU_IOCTL_H3_CTX_DESTROY || IoControlCode == SWGPU_IOCTL_H3_EXEC;
         ULONG i;
         BOOLEAN got = FALSE;
+        LONGLONG tg = H3SNow();
         for (i = 0u; h3 && i < 2200u && !got; ++i) {
             if (i < 200u) Us(10u); else Ms(1u);
             got = InterlockedCompareExchange(&dev->BlitGate, 1, 0) == 0;
@@ -8532,6 +8533,7 @@ VOID SwGpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
             return;
         }
+        ++g_H3S.IoctlGateWaits; g_H3S.IoctlGateUs += H3SUs(tg); H3SMax(&g_H3S.IoctlGateMaxUs, H3SUs(tg));   /* gate held */
     }
     SwGpuDispatchIoctl(Queue, Request, OutputBufferLength, InputBufferLength, IoControlCode);
     InterlockedExchange(&dev->BlitGate, 0);
@@ -8560,13 +8562,15 @@ static NTSTATUS SwGpuBlitInternal(WDFDEVICE Device, PIRP Irp)
         } else {
             status = STATUS_DEVICE_BUSY;
             if (InterlockedCompareExchange(&dev->BlitGate, 1, 0) == 0) {
+                LONGLONG tp = H3SNow();
                 status = InterlockedCompareExchange(&dev->BlitOnline, 0, 0) != 0
                     ? F3Present(dev, (const SWGPU_BLIT_REQUEST *)Irp->AssociatedIrp.SystemBuffer)
                     : STATUS_DEVICE_NOT_READY;
                 if (NT_SUCCESS(status))
                     InterlockedExchange64(&dev->LastBlitTime, (LONG64)KeQueryInterruptTime());
+                ++g_H3S.Presents; g_H3S.PresentUs += H3SUs(tp); H3SMax(&g_H3S.PresentMaxUs, H3SUs(tp));
                 InterlockedExchange(&dev->BlitGate, 0);
-            }
+            } else InterlockedIncrement((volatile LONG *)&g_H3S.PresentRefused);
         }
     }
     Irp->IoStatus.Status = status;
@@ -8768,6 +8772,7 @@ NTSTATUS SwGpuEvtSelfManagedIoInit(WDFDEVICE Device)
     BOOLEAN autoResident;
 
     g_Verbose = ReadParam(L"Verbose", 0u) != 0u;
+    g_StatsMs = ReadParam(L"StatsMs", 60000u);
     Trace(L"E5VerboseActive", g_Verbose ? 1u : 0u);
     Trace(L"Version", SWGPU_VERSION);
     Trace(L"StartCount", ReadParam(L"StartCount", 0) + 1);

@@ -12,6 +12,9 @@ Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction Sil
   Where-Object { $_.CommandLine -like '*SwitchWOA-Watch\Watch.ps1*' } |
   ForEach-Object { Write-Host "stopping watcher pid $($_.ProcessId)"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 if (Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $Task -Confirm:$false }
+# 2026-12-14: the watchdog task (restarts a stuck watcher)
+$DogTask = 'SwitchWOA-WatchDog'
+if (Get-ScheduledTask -TaskName $DogTask -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $DogTask -Confirm:$false }
 
 if ($Remove) {
   Remove-Item (Join-Path $Dir 'pending.txt') -Force -ErrorAction SilentlyContinue
@@ -24,8 +27,12 @@ $share = Split-Path -Parent $here            # ...\SwitchShare\gpu
 if (-not (Test-Path (Join-Path $share 'render'))) { Write-Host "STOP: $share does not look like the gpu share." -ForegroundColor Red; exit 1 }
 New-Item -ItemType Directory -Force $Dir | Out-Null
 Copy-Item (Join-Path $here 'Watch.ps1') $Dir -Force
+Copy-Item (Join-Path $here 'WatchDog.ps1') $Dir -Force
 Set-Content -Path (Join-Path $Dir 'share.txt') -Value $share -Encoding ascii
-Remove-Item (Join-Path $Dir 'pending.txt') -Force -ErrorAction SilentlyContinue
+# 2026-12-16: a job that waits for a restart continues after Setup; only older leftovers go.
+$pend = Join-Path $Dir 'pending.txt'
+if ((Test-Path $pend) -and (Get-Item $pend).LastWriteTime -gt (Get-Date).AddHours(-2)) { Write-Host 'a waiting job is kept and continues now' }
+else { Remove-Item $pend -Force -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force (Join-Path $share 'ctl') | Out-Null
 
 $user = "$env:USERDOMAIN\$env:USERNAME"
@@ -36,8 +43,15 @@ $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -Ru
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $Task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'SwitchWOA: runs GPU test steps sent from the PC share (gpu\ctl\job.txt).' | Out-Null
 Start-ScheduledTask -TaskName $Task
+# Watchdog: as SYSTEM (no window on the screen), every 2 minutes, forever.
+$dogAction = New-ScheduledTaskAction -Execute $ps -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f (Join-Path $Dir 'WatchDog.ps1'))
+$dogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)
+$dogPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$dogSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName $DogTask -Action $dogAction -Trigger $dogTrigger -Principal $dogPrincipal -Settings $dogSettings -Description 'SwitchWOA: restarts the test watcher when it stops answering.' | Out-Null
 Start-Sleep -Seconds 3
 Write-Host ''
 Write-Host "The watcher is installed for $user and running (minimized window 'SwitchWOA-Watch')." -ForegroundColor Green
 Write-Host "It starts again at every sign-in. Share: $share"
+Write-Host 'A watchdog (task SwitchWOA-WatchDog) restarts it when it stops answering.'
 Write-Host 'To remove it: WatchRemove.cmd'

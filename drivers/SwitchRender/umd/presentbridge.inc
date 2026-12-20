@@ -51,6 +51,7 @@ static BOOL CALLBACK PickWnd(HWND h, LPARAM lp)
 }
 
 static LONG g_cpuPresents;
+static int g_noCpuPres = -1;   /* 0.34.0 */
 
 /* W7d: two staging textures. Each present copies the back buffer into one and
  * flushes, then reads the other (copied by the previous present, normally done
@@ -60,6 +61,171 @@ static LONG g_cpuPresents;
 static double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
 {
     return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+}
+
+/* 0.37.0 (W8b3 flicker): fl-0310 showed the flash frames are content seen only once, never an
+ * old or early frame: DWM composed while an app was writing the one shared buffer of its swap
+ * chain (apps present the same buffer every time). With swrumd-composelock.txt a semaphore
+ * (count 1) keeps the two apart: dwm.exe holds it while it composes and lets it go for a moment
+ * after each frame is done on the GPU (KmPresent); an app takes it only to copy its finished frame
+ * into the shared buffer and wait for that copy. Name: Local\swrumd-compose, made by dwm.exe; an
+ * AppContainer (Start menu) opens it by its full session path. 100 ms timeouts on both sides. */
+typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } SWR_USTR;
+typedef struct { ULONG Length; HANDLE RootDirectory; SWR_USTR *ObjectName; ULONG Attributes; PVOID Sd, Qos; } SWR_OBJATTR;
+typedef LONG (NTAPI *PFN_NTOPENSEM)(PHANDLE, ACCESS_MASK, SWR_OBJATTR *);
+typedef BOOL (WINAPI *PFN_SDDL2SD)(LPCSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+static int g_clOn = -1;
+static HANDLE g_cl;
+static ULONGLONG g_clTry;
+static BOOL g_clHeld;   /* dwm.exe: it holds the semaphore now */
+static volatile LONG g_clStats[4];   /* app: copies under the lock, timeouts; dwm: windows, re-take timeouts */
+static BOOL ComposeLockOn(void)
+{
+    if (g_clOn < 0) {
+        g_clOn = TestFile("C:\\Users\\Public\\swrumd-composelock.txt") != INVALID_FILE_ATTRIBUTES;
+        Log("compose lock: %s (swrumd-composelock.txt)", g_clOn ? "on" : "off");
+    }
+    return g_clOn == 1;
+}
+static HANDLE ComposeLockGet(void)
+{
+    if (g_cl || !ComposeLockOn()) return g_cl;
+    if (GetTickCount64() - g_clTry < 2000) return NULL;
+    g_clTry = GetTickCount64();
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0) {
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+        HMODULE adv = LoadLibraryA("advapi32.dll");
+        PFN_SDDL2SD f = adv ? (PFN_SDDL2SD)(void *)GetProcAddress(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorA") : NULL;
+        if (f) f("D:(A;;GA;;;WD)(A;;GA;;;S-1-15-2-1)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)", 1, &sa.lpSecurityDescriptor, NULL);
+        g_cl = CreateSemaphoreA(&sa, 0, 1, "Local\\swrumd-compose");   /* made taken: dwm holds it */
+        g_clHeld = g_cl != NULL;
+        Log("compose lock: dwm made Local\\swrumd-compose -> %p (error %lu, sd %p)", (void *)g_cl, g_cl ? 0 : GetLastError(), sa.lpSecurityDescriptor);
+        if (sa.lpSecurityDescriptor) LocalFree(sa.lpSecurityDescriptor);
+        return g_cl;
+    }
+    g_cl = OpenSemaphoreA(SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, "Local\\swrumd-compose");
+    if (!g_cl) {
+        DWORD err = GetLastError(), sess = 0;
+        WCHAR path[96];
+        SWR_USTR us;
+        SWR_OBJATTR oa;
+        LONG st = -1;
+        PFN_NTOPENSEM nos = (PFN_NTOPENSEM)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenSemaphore");
+        ProcessIdToSessionId(GetCurrentProcessId(), &sess);
+        _snwprintf(path, 96, L"\\Sessions\\%lu\\BaseNamedObjects\\swrumd-compose", sess);
+        path[95] = 0;
+        us.Buffer = path; us.Length = (USHORT)(wcslen(path) * 2); us.MaximumLength = us.Length + 2;
+        memset(&oa, 0, sizeof(oa)); oa.Length = sizeof(oa); oa.ObjectName = &us; oa.Attributes = 0x40;   /* OBJ_CASE_INSENSITIVE */
+        if (nos) st = nos(&g_cl, SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, &oa);
+        if (st < 0) g_cl = NULL;
+        Log("compose lock: Local open error %lu; %ls -> 0x%08lX (%p)", err, path, (unsigned long)st, (void *)g_cl);
+    } else Log("compose lock: opened Local\\swrumd-compose (%p)", (void *)g_cl);
+    return g_cl;
+}
+/* dwm.exe, after its frame is done on the GPU: let the apps copy now */
+static void ComposeLockDwmWindow(void)
+{
+    HANDLE h = ComposeLockGet();
+    if (!h) return;
+    if (g_clHeld) ReleaseSemaphore(h, 1, NULL);
+    InterlockedIncrement(&g_clStats[2]);
+    g_clHeld = WaitForSingleObject(h, 100) == WAIT_OBJECT_0;
+    if (!g_clHeld) InterlockedIncrement(&g_clStats[3]);
+    if (g_clStats[2] % 600 == 0) Log("compose lock: dwm windows %ld, re-take timeouts %ld", g_clStats[2], g_clStats[3]);
+}
+/* app: returns TRUE if it took the lock (release with ComposeLockAppEnd) */
+static BOOL ComposeLockAppBegin(void)
+{
+    HANDLE h = ComposeLockGet();
+    if (!h) return FALSE;
+    if (WaitForSingleObject(h, 100) == WAIT_OBJECT_0) { InterlockedIncrement(&g_clStats[0]); return TRUE; }
+    InterlockedIncrement(&g_clStats[1]);
+    return FALSE;
+}
+static void ComposeLockAppEnd(BOOL took)
+{
+    LONG n = g_clStats[0] + g_clStats[1];
+    if (took) ReleaseSemaphore(g_cl, 1, NULL);
+    if (n % 300 == 0) Log("compose lock: app copies under the lock %ld, timeouts %ld", g_clStats[0], g_clStats[1]);
+}
+
+/* 0.36.0 (W8b3 flicker): an app's flip swap chain presents the SAME buffer every time (no
+ * RotateResourceIdentities reaches us for apps), so the app redrew the very texture DWM was
+ * composing from: DWM caught half-drawn frames (icons missing, old scroll offset). Now the app
+ * draws into a private texture (Res) and each present copies the finished frame into the shared
+ * one (Pres, the texture behind the kernel allocation DWM opens). swrumd-appdb-off.txt turns it off. */
+static int g_appDb = -1;
+static volatile LONG g_appDbLogs;
+static void AppDoubleBuf(SWR_DEV *d, SWR_RES *r)
+{
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D *priv = NULL;
+    HRESULT hr;
+    if (g_appDb < 0) {
+        g_appDb = TestFile("C:\\Users\\Public\\swrumd-appdb-off.txt") == INVALID_FILE_ATTRIBUTES;
+        Log("dxgi: app double buffer (private draw texture, copied at present): %s (swrumd-appdb-off.txt)", g_appDb ? "on" : "off");
+    }
+    if (g_appDb != 1 || !r->Res) return;
+    if (!r->Pres) {
+        ID3D11Texture2D_GetDesc((ID3D11Texture2D *)r->Res, &td);
+        td.MiscFlags &= ~(UINT)(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | 0x20000u);
+        td.CPUAccessFlags = 0;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        hr = ID3D11Device_CreateTexture2D(d->Dev, &td, NULL, &priv);
+        if (InterlockedIncrement(&g_appDbLogs) <= 20)
+            Log("dxgi: app double buffer for kernel alloc 0x%X %ux%u fmt %u bind 0x%X -> 0x%08lX", r->KmAlloc, td.Width, td.Height, (UINT)td.Format, td.BindFlags, (unsigned long)hr);
+        if (FAILED(hr) || !priv) return;
+        /* the frame just drawn is in the shared texture: it stays there, and the app goes on from a copy */
+        ID3D11DeviceContext_CopyResource(d->Ctx, (ID3D11Resource *)priv, r->Res);
+        r->Pres = r->Res;            /* keeps its reference */
+        r->Res = (ID3D11Resource *)priv;
+        return;
+    }
+    ID3D11DeviceContext_CopyResource(d->Ctx, r->Pres, r->Res);
+}
+
+/* 0.39.1 (W8b3 flicker): is the torn menu already in the app's own frame? With
+ * C:\Users\Public\swrumd-appsave.txt, mspaint.exe saves the shared buffer (what DWM reads)
+ * right after each present's copy has finished on the GPU: the first 12 presents of each of
+ * the first 6 buffers, as C:\Users\Public\swidd\app-BB-PP.bmp. */
+static int g_appSave = -1;
+static struct { UINT Alloc; UINT Count; } g_asBuf[6];
+static void AppSave(SWR_DEV *d, SWR_RES *r)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *stg = NULL;
+    ID3D11Resource *src;
+    UINT b;
+    char name[40];
+    if (g_appSave < 0) {
+        g_appSave = lstrcmpiA(g_exe, "mspaint.exe") == 0 &&
+                    TestFile("C:\\Users\\Public\\swrumd-appsave.txt") != INVALID_FILE_ATTRIBUTES;
+        if (lstrcmpiA(g_exe, "mspaint.exe") == 0) Log("dxgi: app frame save %s (swrumd-appsave.txt)", g_appSave ? "on" : "off");
+    }
+    if (g_appSave != 1 || !r) return;
+    src = r->Pres ? r->Pres : r->Res;
+    if (!src) return;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)src, &td);
+    if (td.Width != 960 || td.Height != 576) return;   /* 0.39.2: the context menu popups only */
+    for (b = 0; b < 6 && g_asBuf[b].Alloc && g_asBuf[b].Alloc != r->KmAlloc; b++) ;
+    if (b >= 6) return;
+    g_asBuf[b].Alloc = r->KmAlloc;
+    if (g_asBuf[b].Count >= 12) return;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)src, &td);
+    if (SpBpp(td.Format) != 4) return;
+    td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1; td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
+    if (FAILED(ID3D11Device_CreateTexture2D(d->Dev, &td, NULL, &stg)) || !stg) return;
+    ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)stg, 0, 0, 0, 0, src, 0, NULL);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(d->Ctx, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &m))) {
+        wsprintfA(name, "app-%02u-%02u", b, g_asBuf[b].Count);
+        SpSaveBmp(name, (const UCHAR *)m.pData, m.RowPitch, td.Width, td.Height, (UINT)td.Format);
+        ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)stg, 0);
+        Log("dxgi: app frame saved %s (alloc 0x%X %ux%u, %s)", name, r->KmAlloc, td.Width, td.Height, r->Pres ? "shared buffer" : "first present");
+    }
+    g_asBuf[b].Count++;
+    ID3D11Texture2D_Release(stg);
 }
 
 static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
@@ -76,6 +242,41 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     BOOL same = FALSE, prev = FALSE, vk = FALSE;
     LONG n = InterlockedIncrement(&g_cpuPresents);
     if (!r || !r->Res || r->Dim != D3D10DDIRESOURCE_TEXTURE2D) return S_OK;
+    /* 0.34.0 (W8b3 flicker): with swrumd-nocpupresent.txt a swap chain buffer that has a kernel
+     * allocation (DWM composes it through the shared texture) is not read back and painted into
+     * the app's biggest window with GDI any more: that W7d path paints the PREVIOUS frame, into
+     * a window DWM also composes. The app's work is flushed (and waited for, as at Flush). */
+    if (g_noCpuPres < 0) {
+        /* 0.35.0: off by default (nc-0307: Explorer and Paint show fine without it); the AppContainer
+         * Start menu cannot even read flag files. swrumd-cpupresent-on.txt brings it back. */
+        g_noCpuPres = TestFile("C:\\Users\\Public\\swrumd-cpupresent-on.txt") == INVALID_FILE_ATTRIBUTES;
+        Log("dxgi: CPU present for shared swap chain buffers: %s (default off, swrumd-cpupresent-on.txt)", g_noCpuPres ? "OFF" : "on");
+    }
+    if (g_noCpuPres == 1 && r->KmAlloc) {
+        /* 0.38.0: which presents run under the compose lock (first present of a buffer has no Pres yet) */
+        {
+            static volatile LONG q;
+            if (LogQuota(&q, 80))
+                Log("dxgi: app present #%ld alloc 0x%X %s, compose lock %s", n, r->KmAlloc,
+                    r->Pres ? "copy from private texture" : "first present of this buffer",
+                    ComposeLockOn() ? (r->Pres ? "used" : "not used (no private texture yet)") : "off");
+        }
+        if (ComposeLockOn() && r->Pres) {
+            /* the app's own drawing first (outside the lock), then only the copy inside it */
+            BOOL took;
+            WaitDxvkIdle(d, 0x7FFFFFFF);
+            took = ComposeLockAppBegin();
+            AppDoubleBuf(d, r);
+            WaitDxvkIdle(d, 0x7FFFFFFF);
+            ComposeLockAppEnd(took);
+        } else {
+            AppDoubleBuf(d, r);
+            if (AppSyncOn()) WaitDxvkIdle(d, 0x7FFFFFFF); else ID3D11DeviceContext_Flush(d->Ctx);
+        }
+        AppSave(d, r);   /* 0.39.1 */
+        if (n <= 5) Log("dxgi: present #%ld: CPU present skipped (kernel allocation 0x%X), GPU work %s", n, r->KmAlloc, AppSyncOn() ? "waited for" : "flushed");
+        return S_OK;
+    }
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
     ID3D11Texture2D_GetDesc((ID3D11Texture2D *)r->Res, &td);
@@ -191,6 +392,114 @@ static BOOL KmPresentWanted(SWR_RES *r)
     return r && r->KmAlloc && lstrcmpiA(g_exe, "dwm.exe") == 0;
 }
 
+
+/* 0.45.2 (W8b3 flicker): swrumd-dwmtexhash.txt (with swrumd-dwmtrace.txt): after the GPU is idle
+ * at a kernel present, the menu textures DWM sampled in this frame (960x576 app popup, 1004x273
+ * shadow, 608x608 Start atlas) are copied to staging, read back and hashed, plus the back buffer
+ * strip under the menu. The "ft frame" line gets " T<w>x<h>.<ptr>#<hash>". In frames that go
+ * back, same texture hashes = the textures were fine and the draw result was wrong. */
+static int g_ftTexOn = -1;
+static ULONG FtGpuHash2(SWR_DEV *d, ID3D11Resource *res, const RECT *rc, int words)
+{
+    static ID3D11Texture2D *stg[8]; static UINT sw[8], sh[8], sf[8];
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *s = NULL;
+    ULONG h = 2166136261u;
+    UINT i, y, x0, x1, y0, y1;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)res, &td);
+    if (td.SampleDesc.Count != 1 || SpBpp(td.Format) != 4) return 0;
+    for (i = 0; i < 8; i++) if (stg[i] && sw[i] == td.Width && sh[i] == td.Height && sf[i] == (UINT)td.Format) { s = stg[i]; break; }
+    if (!s) {
+        for (i = 0; i < 8 && stg[i]; i++) ;
+        if (i == 8) { ID3D11Texture2D_Release(stg[7]); stg[7] = NULL; i = 7; }
+        stg[i] = SpStaging(d, td.Width, td.Height, td.Format);
+        sw[i] = td.Width; sh[i] = td.Height; sf[i] = td.Format;
+        s = stg[i];
+        if (!s) return 1;
+    }
+    ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)s, 0, 0, 0, 0, res, 0, NULL);
+    if (FAILED(ID3D11DeviceContext_Map(d->Ctx, (ID3D11Resource *)s, 0, D3D11_MAP_READ, 0, &m))) return 2;
+    x0 = 0; y0 = 0; x1 = td.Width; y1 = td.Height;
+    if (rc) { x0 = rc->left; y0 = rc->top; x1 = rc->right < (LONG)td.Width ? rc->right : td.Width; y1 = rc->bottom < (LONG)td.Height ? rc->bottom : td.Height; }
+    for (y = y0; y < y1; y++) {
+        const UCHAR *row = (const UCHAR *)m.pData + (SIZE_T)y * m.RowPitch + x0 * 4;
+        if (words) { UINT x; for (x = 0; x < x1 - x0; x++) h = (h ^ ((const ULONG *)row)[x]) * 16777619u; }   /* same hash as the upload (drawbridge.inc) */
+        else h = FtHashBytes(h, row, (x1 - x0) * 4);
+    }
+    ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)s, 0);
+    return h;
+}
+static ULONG FtGpuHash(SWR_DEV *d, ID3D11Resource *res, const RECT *rc) { return FtGpuHash2(d, res, rc, 0); }
+static void FtTexHashes(SWR_DEV *d, ID3D11Resource *backbuf)
+{
+    UINT f, i, n = 0, len = 0;
+    void *seen[8];
+    BOOL menu = FALSE;
+    if (g_ftTexOn < 0) {
+        g_ftTexOn = FtOn() && TestFile("C:\\Users\\Public\\swrumd-dwmtexhash.txt") != INVALID_FILE_ATTRIBUTES;
+        if (lstrcmpiA(g_exe, "dwm.exe") == 0) Log("dwm trace: menu texture GPU hashes %s (swrumd-dwmtexhash.txt)", g_ftTexOn ? "on" : "off");
+    }
+    g_ftTex[0] = 0;
+    if (g_ftTexOn != 1) return;
+    f = (UINT)(g_ft.Frame % FT_FRAMES);
+    for (i = 0; i < g_ft.Cnt[f] && n < 8 && len < 130; i++) {
+        FT_E *e = &g_ft.E[f][i];
+        UINT k;
+        if (e->Op != 'P' || !e->Res) continue;
+        /* 0.46.1: only the textures of the menu strip frames (0.45.3 "all" crashed DWM) */
+        if (!((e->W == 960 && e->H == 576) || (e->W == 1004 && e->H == 273) || (e->W == 1024 && e->H == 480))) continue;
+        for (k = 0; k < n && seen[k] != e->Res; k++) ;
+        if (k < n) continue;
+        seen[n++] = e->Res;
+        if (e->W == 960) menu = TRUE;
+        len += wsprintfA(g_ftTex + len, " T%ux%u.%04X#%04lX", e->W, e->H, (UINT)((ULONG_PTR)e->Res & 0xFFFF), FtGpuHash(d, (ID3D11Resource *)e->Res, NULL) & 0xFFFF);
+    }
+    /* 0.46.2: did the 1004x273 uploads of this frame land? c = hash of the bytes DWM gave,
+       g = the same box read back from the GPU texture after the frame */
+    for (i = 0; i < g_ft.Cnt[f] && len < 175; i++) {
+        FT_E *e = &g_ft.E[f][i];
+        if (e->Op != 'U' || !e->Res || e->W != 1004 || e->H != 273 || e->R < 0) continue;
+        {
+            RECT rb = { e->L, e->Tp, e->R, e->B };
+            ULONG g = FtGpuHash2(d, (ID3D11Resource *)e->Res, &rb, 1);
+            len += wsprintfA(g_ftTex + len, " Uk%04X:%ld,%ld..%ld,%ld%s", (UINT)((ULONG_PTR)e->Res & 0xFFFF), e->L, e->Tp, e->R, e->B,
+                             g == (ULONG)e->N ? "=ok" : "=DIFF");
+        }
+    }
+    /* 0.46.3: which buffer DWM drew into (last render target), which one is presented, copies/Blts */
+    {
+        void *rt = NULL; UINT kc = 0, lc = 0, cc = 0;
+        for (i = 0; i < g_ft.Cnt[f]; i++) {
+            FT_E *e = &g_ft.E[f][i];
+            if (e->Op == 'T' && e->W == 720) rt = e->Res;
+            else if (e->Op == 'K') kc++;
+            else if (e->Op == 'L') lc++;
+            else if (e->Op == 'C' && e->W == 720) cc++;
+        }
+        len += wsprintfA(g_ftTex + len, " RT%04X PR%04X k%u l%u c%u", (UINT)((ULONG_PTR)rt & 0xFFFF), (UINT)((ULONG_PTR)backbuf & 0xFFFF), kc, lc, cc);
+    }
+    /* 0.46.4: the back buffer copies themselves (DWM keeps the regions it does not redraw by
+       copying them from another buffer): dst<src@x,y:wxh, logged on their own line */
+    {
+        char cl[600]; int cn = 0;
+        static ULONGLONG t0; static LONG lines;
+        if (!t0) t0 = GetTickCount64();
+        for (i = 0; i < g_ft.Cnt[f] && cn < 560; i++) {
+            FT_E *e = &g_ft.E[f][i];
+            if (e->Op == 'C' && e->W == 720)
+                cn += wsprintfA(cl + cn, " %04X<%04X@%ld,%ld:%ldx%ld(from %u,%u)", (UINT)((ULONG_PTR)e->Res & 0xFFFF), (UINT)((ULONG_PTR)e->Src & 0xFFFF), e->L, e->Tp, e->R, e->B, e->N >> 16, e->N & 0xFFFF);
+        }
+        if (cn && GetTickCount64() - t0 > 60000 && lines < 8000) { lines++; Log("ft copies frame %llu:%s", g_ft.Frame, cl); }
+    }
+    if (menu && backbuf && len < 200) {   /* the back buffer under the Paint menu (portrait: x 320..512 y 448..768) */
+        /* 0.46.1: the menu area split at the strip's dirty rect (x 341): outside (kept from the
+           buffer's old content) and inside (drawn again this frame) */
+        RECT ro = { 320, 448, 341, 768 }, ri = { 341, 448, 512, 768 };
+        len += wsprintfA(g_ftTex + len, " BBo#%04lX BBi#%04lX", FtGpuHash(d, backbuf, &ro) & 0xFFFF, FtGpuHash(d, backbuf, &ri) & 0xFFFF);
+    }
+}
+
 static void WaitDxvkIdle(SWR_DEV *d, LONG n)
 {
     HRESULT hr;
@@ -202,6 +511,16 @@ static void WaitDxvkIdle(SWR_DEV *d, LONG n)
         if (FAILED(hr)) { Log("dxgi: kernel present: CreateQuery -> 0x%08lX", (unsigned long)hr); d->PresQuery = NULL; }
     }
     if (!d->PresQuery) { ID3D11DeviceContext_Flush(d->Ctx); return; }
+    /* 0.49.0: Sleep(1) sleeps 1-2 ms, or a whole ~15.6 ms tick in a process that did not raise the
+     * timer resolution (SwitchIdd 0.1.27 had the same). Poll every 0.25 ms with a high-resolution
+     * waitable timer instead; swrumd-hrwait-off.txt goes back to Sleep(1). */
+    if (!d->HrTried) {
+        d->HrTried = 1;
+        if (TestFile("C:\\Users\\Public\\swrumd-hrwait-off.txt") == INVALID_FILE_ATTRIBUTES)
+            d->HrTimer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                                TIMER_ALL_ACCESS);
+        Log("dxgi: GPU wait polls with %s", d->HrTimer ? "a high-resolution timer (0.25 ms)" : "Sleep(1)");
+    }
     ID3D11DeviceContext_End(d->Ctx, (ID3D11Asynchronous *)d->PresQuery);
     ID3D11DeviceContext_Flush(d->Ctx);
     for (;;) {
@@ -211,7 +530,12 @@ static void WaitDxvkIdle(SWR_DEV *d, LONG n)
             Log("dxgi: kernel present #%ld: GPU wait gave up after %lu ms (0x%08lX)", n, GetTickCount() - t0, (unsigned long)hr);
             return;
         }
-        if (++spins > 50) Sleep(1); else YieldProcessor();
+        if (++spins > 50) {
+            LARGE_INTEGER due;
+            due.QuadPart = -2500;   /* 0.25 ms, relative, 100 ns units */
+            if (d->HrTimer && SetWaitableTimer(d->HrTimer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(d->HrTimer, 5);
+            else Sleep(1);
+        } else YieldProcessor();
     }
     if (n <= 5) Log("dxgi: kernel present #%ld: GPU idle after %lu ms", n, GetTickCount() - t0);
 }
@@ -505,14 +829,14 @@ static DWORD WINAPI ProfThread(LPVOID p)
     if (!g_profPc || !g_profLr || !g_profTh) return 0;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     if (app) {
-        while (GetFileAttributesA("C:\\Users\\Public\\swgpu-prof-go.txt") == INVALID_FILE_ATTRIBUTES) Sleep(250);
+        while (TestFile("C:\\Users\\Public\\swgpu-prof-go.txt") == INVALID_FILE_ATTRIBUTES) Sleep(250);
     } else {
         Sleep(20000);
     }
     Log("prof: sampling %s threads for %u s", g_exe, app ? 240 : 60);
     t0 = GetTickCount();
     while (GetTickCount() - t0 < (app ? 240000u : 60000u) && n + PROF_THREADS < PROF_MAX) {
-        if (app && GetFileAttributesA("C:\\Users\\Public\\swgpu-prof-go.txt") == INVALID_FILE_ATTRIBUTES) break;
+        if (app && TestFile("C:\\Users\\Public\\swgpu-prof-go.txt") == INVALID_FILE_ATTRIBUTES) break;
         for (t = 0; t < PROF_THREADS; t++) {
             CONTEXT c;
             DWORD tid = (DWORD)g_profTid[t];
@@ -634,7 +958,8 @@ static void ProfNote(void)
     int i;
     HANDLE t;
     if (g_profApp < 0) {
-        if (lstrcmpiA(g_exe, "dwm.exe") == 0) g_profApp = 1;
+        if (!SwrDebug()) g_profApp = 0;   /* 0.59.0 */
+        else if (lstrcmpiA(g_exe, "dwm.exe") == 0) g_profApp = 1;
         else if (lstrcmpiA(g_exe, "explorer.exe") == 0 || lstrcmpiA(g_exe, "mspaint.exe") == 0) g_profApp = 2;
         else g_profApp = 0;
     }
@@ -652,6 +977,10 @@ static void ProfNote(void)
     if (t) CloseHandle(t);
 }
 
+#include "dwmrev.inc"   /* 0.41.0 */
+#include "mergedpanel.inc"   /* 0.50.0: step 2a */
+#include "flipemu.inc"   /* 0.56.0: DWM's flips finished here */
+
 static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
 {
     ProfNote();
@@ -665,6 +994,17 @@ static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
     }
     KmContextEnsure(d, "kernel present");
     if (!d->KmCtx) return S_OK;
+    /* 0.33.0: single draw buffer mode: the frame goes into this allocation's texture now */
+    if (MergedPanelOn()) {      /* 0.50.0 (step 2a); 0.53.1: only what was drawn */
+        struct MP_SRC *s = &g_mp.S[r->VidPn > 1 ? 0 : r->VidPn];
+        BOOL need = MpNeed(r);
+        ApPoll(d);   /* 0.57.0 */
+        if (!g_ap.NoPres && r->Pres && r->Res && r->Pres != r->Res && (need || s->LastAlloc != r->KmAlloc))
+            ID3D11DeviceContext_CopyResource(d->Ctx, r->Pres, r->Res);
+        s->LastAlloc = g_ap.NoPres ? 0 : r->KmAlloc;
+        if (need) MergedPanelSend(d, r->Pres && !(g_ap.NoPres && r->Res) ? r->Pres : r->Res, r);
+    } else if (r->Pres && r->Res && r->Pres != r->Res) ID3D11DeviceContext_CopyResource(d->Ctx, r->Pres, r->Res);
+    SpFrame(d, r->Pres ? r->Pres : r->Res);   /* 0.38.0 */
     {
         SWR_KMA *k = KmaGet(d);
         if (k && k->Thread) {
@@ -684,19 +1024,79 @@ static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
             return S_OK;
         }
     }
+    if (MergedPanelOn() && ApOn(d)) {   /* 0.57.0: nothing here may wait for the GPU (the diagnostics below do) */
+        if (g_dr.On != 1) FtFrameEnd(FALSE, 0, 0, 0, 0, 0);
+        goto present;
+    }
+    DrQueue(d, r->Pres ? r->Pres : r->Res);   /* 0.41.0 */
     WaitDxvkIdle(d, n);
+    FtTexHashes(d, r->Pres ? r->Pres : r->Res);   /* 0.45.2 */
+    DhFlush(d, g_ft.Frame);   /* 0.47.0 */
+    VcFlush(d, g_ft.Frame);   /* 0.48.1 */
+    DrCheck(d);
+    if (g_dr.On != 1) FtFrameEnd(FALSE, 0, 0, 0, 0, 0);   /* 0.42.4: trace without the readback */
+    if (ComposeLockOn()) ComposeLockDwmWindow();   /* 0.37.0 */
+present:
     tWaited = KmNow();
+    /* GPU mode: the frame is already on its way to the screens (escape). The flip still goes to the kernel:
+     * dxgkrnl refuses it (PRESENT_MODE_CHANGED) and DWM goes on at 60 fps. 0.55.0 did not hand it over:
+     * DWM then waited for it and drew one frame every ~6 s (2026-12-20). Accepted flips (swrumd-setmode.txt)
+     * never finish on an adapter without an interrupt. Test: C:\\Users\\Public\\swrumd-nokmflip.txt */
+    if (MergedPanelOn()) {
+        static int km = -1;
+        if (km < 0) {
+            km = TestFile("C:\\Users\\Public\\swrumd-nokmflip.txt") == INVALID_FILE_ATTRIBUTES;
+            Log("dxgi: kernel flips of the merged panel %s (swrumd-nokmflip.txt)", km ? "on" : "off");
+        }
+        if (!km) { KmTimes(n, tStart, tWaited, KmNow()); return S_OK; }
+    }
     memset(&p, 0, sizeof(p));
     p.hSrcAllocation = r->KmAlloc;
     p.hDstAllocation = 0;
     p.pDXGIContext = dxgiCtx;
     p.hContext = d->KmCtx;
     hr = d->DxgiCb->pfnPresentCb(d->RtDevice, &p);
+    { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_ftCbUs = (KmNow() - tWaited) * 1000000 / f.QuadPart; }
     KmTimes(n, tStart, tWaited, KmNow());
     if (n <= 10 || FAILED(hr) || n % 300 == 0)
         Log("dxgi: kernel present #%ld alloc 0x%X ctx %p -> 0x%08lX (composition %u)", n, r->KmAlloc, d->KmCtx,
             (unsigned long)hr, (UINT)p.bOptimizeForComposition);
     return hr;
+}
+
+/* 0.39.0 (W8b3 flicker): apps never handed their presents to the kernel (CpuPresent only
+ * copied the frame into the shared buffer), so DWM was never told that an app's surface
+ * changed and recomposed only the regions it had other reasons to redraw: parts of a menu
+ * stayed at an older animation frame. swrumd-appkmpresent.txt: after the copy, the app's
+ * present goes to the kernel too (pfnPresentCb, the app's own DXGI context). */
+static int g_appKm = -1;
+static HRESULT AppKmPresent(SWR_DEV *d, SWR_RES *r, UINT sub, void *dxgiCtx)
+{
+    DXGIDDICB_PRESENT p;
+    HRESULT hr;
+    static volatile LONG q;
+    CpuPresent(d, r, sub);   /* copy into the shared buffer (compose lock), GPU work waited for */
+    if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) return S_OK;
+    KmContextEnsure(d, "app kernel present");
+    if (!d->KmCtx) return S_OK;
+    memset(&p, 0, sizeof(p));
+    p.hSrcAllocation = r->KmAlloc;
+    p.hDstAllocation = 0;
+    p.pDXGIContext = dxgiCtx;
+    p.hContext = d->KmCtx;
+    hr = d->DxgiCb->pfnPresentCb(d->RtDevice, &p);
+    if (LogQuota(&q, 40) || FAILED(hr))
+        Log("dxgi: app kernel present alloc 0x%X ctx %p -> 0x%08lX", r->KmAlloc, d->KmCtx, (unsigned long)hr);
+    return hr;
+}
+static BOOL AppKmWanted(SWR_RES *r)
+{
+    if (g_appKm < 0) {
+        g_appKm = lstrcmpiA(g_exe, "dwm.exe") != 0 &&
+                  TestFile("C:\\Users\\Public\\swrumd-appkmpresent.txt") != INVALID_FILE_ATTRIBUTES;
+        if (lstrcmpiA(g_exe, "dwm.exe") != 0) Log("dxgi: app kernel present: %s (swrumd-appkmpresent.txt)", g_appKm ? "on" : "off");
+    }
+    return g_appKm == 1 && r && r->KmAlloc;
 }
 
 static HRESULT APIENTRY BrDxgiPresent(DXGI_DDI_ARG_PRESENT *a)
@@ -708,6 +1108,8 @@ static HRESULT APIENTRY BrDxgiPresent(DXGI_DDI_ARG_PRESENT *a)
             a->DstSubResourceIndex, a->Flags.Value, (UINT)a->FlipInterval, a->pDXGIContext);
     if (!a->hDstResource && KmPresentWanted((SWR_RES *)a->hSurfaceToPresent))
         return KmPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->hSurfaceToPresent, a->pDXGIContext);
+    if (!a->hDstResource && AppKmWanted((SWR_RES *)a->hSurfaceToPresent))
+        return AppKmPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->hSurfaceToPresent, a->SrcSubResourceIndex, a->pDXGIContext);
     if (!a->hDstResource) return CpuPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->hSurfaceToPresent, a->SrcSubResourceIndex);
     return S_OK;
 }
@@ -719,17 +1121,42 @@ static HRESULT APIENTRY BrDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *a)
         Log("dxgi: Present1 %u surfaces, first %s -> dst %s flags 0x%X interval %u dirty %u",
             a->SurfacesToPresent, ResDesc(a->SurfacesToPresent ? a->phSurfacesToPresent[0].hSurface : 0, s, sizeof(s)),
             ResDesc(a->hDstResource, t, sizeof(t)), a->Flags.Value, (UINT)a->FlipInterval, a->DirtyRects);
+    if (!a->hDstResource && a->SurfacesToPresent && KmPresentWanted((SWR_RES *)a->phSurfacesToPresent[0].hSurface)) {
+        g_ftDirtyN = a->DirtyRects; g_ftPFlags = a->Flags.Value;
+        if (a->DirtyRects && a->pDirtyRects) g_ftDirty = a->pDirtyRects[0]; else memset(&g_ftDirty, 0, sizeof(g_ftDirty));
+    }
     if (!a->hDstResource && a->SurfacesToPresent && KmPresentWanted((SWR_RES *)a->phSurfacesToPresent[0].hSurface))
         return KmPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->phSurfacesToPresent[0].hSurface, a->pDXGIContext);
-    if (!a->hDstResource && a->SurfacesToPresent)
-        return CpuPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->phSurfacesToPresent[0].hSurface,
-                          a->phSurfacesToPresent[0].SubResourceIndex);
+    if (!a->hDstResource && a->SurfacesToPresent && AppKmWanted((SWR_RES *)a->phSurfacesToPresent[0].hSurface))
+        return AppKmPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->phSurfacesToPresent[0].hSurface,
+                            a->phSurfacesToPresent[0].SubResourceIndex, a->pDXGIContext);
+    if (!a->hDstResource && a->SurfacesToPresent) {
+        HRESULT hr = CpuPresent((SWR_DEV *)a->hDevice, (SWR_RES *)a->phSurfacesToPresent[0].hSurface,
+                                a->phSurfacesToPresent[0].SubResourceIndex);
+        UINT i;
+        /* 0.48.8: DirectComposition presents several atlases in one call (the Start menu: the A8 text
+         * atlas and the BGRA icon atlas). Only the first one was copied into the texture DWM reads, so
+         * DWM sampled old text with new coordinates: garbled text until the next present (hover). */
+        for (i = 1; i < a->SurfacesToPresent; i++) {
+            SWR_RES *r = (SWR_RES *)a->phSurfacesToPresent[i].hSurface;
+            static volatile LONG more;
+            LONG k;
+            HRESULT h2;
+            if (!r || !r->KmAlloc) continue;
+            h2 = CpuPresent((SWR_DEV *)a->hDevice, r, a->phSurfacesToPresent[i].SubResourceIndex);
+            if (SUCCEEDED(hr)) hr = h2;
+            k = InterlockedIncrement(&more);
+            if (k <= 10 || k % 200 == 0) Log("dxgi: Present1 extra surface %u of %u alloc 0x%X done (#%ld)", i + 1, a->SurfacesToPresent, r->KmAlloc, k);
+        }
+        return hr;
+    }
     return S_OK;
 }
 
 static HRESULT APIENTRY BrDxgiBlt(DXGI_DDI_ARG_BLT *a)
 {
     char s[160], t[160];
+    FtAdd('L', NULL, NULL, a->DstLeft, a->DstTop, a->DstRight, a->DstBottom, 0);   /* 0.46.3: a Blt we do NOT carry out */
     if (InterlockedIncrement(&g_presentLogs) <= 20)
         Log("dxgi: Blt src %s sub %u -> dst %s sub %u rect %u,%u-%u,%u flags 0x%X rotate %u",
             ResDesc(a->hSrcResource, s, sizeof(s)), a->SrcSubresource, ResDesc(a->hDstResource, t, sizeof(t)),
@@ -751,7 +1178,97 @@ static HRESULT APIENTRY BrDxgiBlt1(DXGI_DDI_ARG_BLT1 *a)
  * of resource 1, ..., the last takes resource 0's. 0.13.0-0.21.0 only logged
  * it, so DWM presented the same allocation every time. Views follow lazily
  * (RtvGet). */
+/* 0.33.0 (W8b3 flicker): the flicker frames are DWM's newest dirty rects drawn over
+ * content that is several frames old (the Start menu's icons over the wallpaper from
+ * before the menu opened). Does DWM's idea of what each rotated buffer still holds
+ * differ from what it holds? swrumd-dwmsinglebuf.txt: dwm.exe draws into ONE texture
+ * that is never rotated (it always holds the last frame, right for any buffer age DWM
+ * assumes), copied into the rotated allocation's texture at each kernel present. */
+static HRESULT APIENTRY BrDxgiRotate0(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a);
+static int g_singleBuf = -1;
+static BOOL SingleBufSetup(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
+{
+    SWR_RES *first = (SWR_RES *)a->pResources[0];
+    ID3D11Device *dev = NULL;
+    ID3D11Texture2D *draw = NULL;
+    D3D11_TEXTURE2D_DESC td;
+    HRESULT hr;
+    UINT i;
+    if (g_singleBuf < 0) {
+        g_singleBuf = lstrcmpiA(g_exe, "dwm.exe") == 0 &&
+                      (TestFile("C:\\Users\\Public\\swrumd-dwmsinglebuf.txt") != INVALID_FILE_ATTRIBUTES ||
+                       (MergedPanelOn() &&   /* 0.50.3 (step 2a): default on for the merged switchdisplay */
+                        TestFile("C:\\Users\\Public\\swrumd-dwmsinglebuf-off.txt") == INVALID_FILE_ATTRIBUTES));
+        if (lstrcmpiA(g_exe, "dwm.exe") == 0) Log("dxgi: single draw buffer %s (swrumd-dwmsinglebuf.txt)", g_singleBuf ? "on" : "off");
+    }
+    if (g_singleBuf != 1) return FALSE;
+    if (first->Pres) return TRUE;   /* set up already */
+    for (i = 0; i < a->Resources; i++) {
+        SWR_RES *r = (SWR_RES *)a->pResources[i];
+        if (!r || !r->Res || r->Dim != D3D10DDIRESOURCE_TEXTURE2D) { g_singleBuf = 0; Log("dxgi: single draw buffer: resource %u unusable, off", i); return FALSE; }
+    }
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)first->Res, &td);
+    td.MiscFlags = 0;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.CPUAccessFlags = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    ID3D11Resource_GetDevice(first->Res, &dev);
+    hr = dev ? ID3D11Device_CreateTexture2D(dev, &td, NULL, &draw) : E_FAIL;
+    if (dev) ID3D11Device_Release(dev);
+    if (FAILED(hr) || !draw) { g_singleBuf = 0; Log("dxgi: single draw buffer: CreateTexture2D -> 0x%08lX, off", (unsigned long)hr); return FALSE; }
+    for (i = 0; i < a->Resources; i++) {
+        SWR_RES *r = (SWR_RES *)a->pResources[i];
+        r->Pres = r->Res;            /* keeps its reference */
+        ID3D11Texture2D_AddRef(draw);
+        r->Res = (ID3D11Resource *)draw;
+    }
+    /* the draw texture starts as the frame DWM drew last (in resource 0 before this rotation) */
+    if (a->hDevice) ID3D11DeviceContext_CopyResource(((SWR_DEV *)a->hDevice)->Ctx, (ID3D11Resource *)draw, first->Pres);
+    ID3D11Texture2D_Release(draw);
+    Log("dxgi: single draw buffer on: %u resources %ux%u fmt %u", a->Resources, td.Width, td.Height, (UINT)td.Format);
+    return TRUE;
+}
+
+/* 0.40.0: after a rotation, bind again the render targets whose texture changed */
+static LONG g_rebinds, g_rebindChecks;
+static int g_noRebind = -1;
+static void RebindAfterRotate(DXGI_DDI_HDEVICE hDevice)
+{
+    ID3D11RenderTargetView *v[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    BOOL stale = FALSE;
+    UINT i;
+    LONG c;
+    if (g_noRebind < 0) {
+        g_noRebind = TestFile("C:\\Users\\Public\\swrumd-norebind.txt") != INVALID_FILE_ATTRIBUTES;
+        Log("dxgi: render targets bound again after a rotation: %s (swrumd-norebind.txt)", g_noRebind ? "off" : "on");
+    }
+    if (!hDevice || (void *)hDevice != g_rtDev || !g_rtN) return;
+    c = InterlockedIncrement(&g_rebindChecks);
+    for (i = 0; i < g_rtN; i++) {
+        SWR_RTV *r = g_rtBound[i];
+        if (r && r->Res && r->Res->Res && r->Res->Res != r->Made) stale = TRUE;
+    }
+    if (stale) {
+        LONG n = InterlockedIncrement(&g_rebinds);
+        if (n <= 10 || n % 500 == 0)
+            Log("dxgi: rotation left a stale render target bound (%ld of %ld rotations)%s", n, c, g_noRebind ? ", not fixed (off)" : ", bound again");
+        if (g_noRebind) return;
+        for (i = 0; i < g_rtN; i++) v[i] = g_rtBound[i] ? RtvGet(g_rtBound[i]) : NULL;
+        ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(((SWR_DEV *)hDevice)->Ctx, g_rtN, v, g_rtDsv,
+            0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, NULL, NULL);
+    } else if (c <= 3 || c % 1000 == 0) {
+        Log("dxgi: rotation %ld: bound render targets up to date (stale so far %ld)", c, g_rebinds);
+    }
+}
+
 static HRESULT APIENTRY BrDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
+{
+    HRESULT rr = BrDxgiRotate0(a);
+    RebindAfterRotate(a->hDevice);
+    return rr;
+}
+
+static HRESULT APIENTRY BrDxgiRotate0(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 {
     SWR_RES *first, *cur, *next;
     ID3D11Resource *res0;
@@ -761,6 +1278,20 @@ static HRESULT APIENTRY BrDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
     if (!a->pResources || a->Resources < 2) return S_OK;
     first = (SWR_RES *)a->pResources[0];
     if (!first) return S_OK;
+    if (SingleBufSetup(a)) {
+        /* only the allocation side rotates; Res (the draw texture) stays */
+        ID3D11Resource *p0 = first->Pres;
+        km0 = first->KmAlloc; kr0 = first->KmRes;
+        for (i = 0; i + 1 < a->Resources; i++) {
+            cur = (SWR_RES *)a->pResources[i];
+            next = (SWR_RES *)a->pResources[i + 1];
+            cur->Pres = next->Pres; cur->KmAlloc = next->KmAlloc; cur->KmRes = next->KmRes;
+        }
+        cur = (SWR_RES *)a->pResources[a->Resources - 1];
+        cur->Pres = p0; cur->KmAlloc = km0; cur->KmRes = kr0;
+        if (n <= 20) Log("dxgi: RotateResourceIdentities %u resources (single draw buffer): present alloc now 0x%X", a->Resources, first->KmAlloc);
+        return S_OK;
+    }
     res0 = first->Res; km0 = first->KmAlloc; kr0 = first->KmRes;
     for (i = 0; i + 1 < a->Resources; i++) {
         cur = (SWR_RES *)a->pResources[i];
@@ -774,11 +1305,38 @@ static HRESULT APIENTRY BrDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
     return S_OK;
 }
 
+/* 0.54.0: DXGI asks for the display mode of the (full screen) back buffer. Until D3DKMTSetDisplayMode
+ * has passed once for a VidPn source, dxgkrnl refuses every flip with 0xC01E0005 (PRESENT_MODE_CHANGED);
+ * this was a stub that returned S_OK. */
+static HRESULT APIENTRY BrDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *a)
+{
+    static volatile LONG n, bad;
+    static int off = -1;
+    SWR_DEV *d = (SWR_DEV *)a->hDevice;
+    SWR_RES *r = (SWR_RES *)a->hResource;
+    D3DDDICB_SETDISPLAYMODE cb;
+    HRESULT hr;
+    LONG k = InterlockedIncrement(&n);
+    /* 0.55.0: off by default again (swrumd-setmode.txt = on): accepted flips never finish without an interrupt */
+    if (off < 0) off = TestFile("C:\\Users\\Public\\swrumd-setmode.txt") == INVALID_FILE_ATTRIBUTES;
+    if (off || !d || !d->Kt || !d->Kt->pfnSetDisplayModeCb || !r || !r->KmAlloc) {
+        if (k <= 5) Log("dxgi: SetDisplayMode #%ld skipped (%s)", k, off ? "off, swrumd-setmode.txt turns it on" : "no callback or allocation");
+        return S_OK;
+    }
+    memset(&cb, 0, sizeof(cb));
+    cb.hPrimaryAllocation = r->KmAlloc;
+    hr = d->Kt->pfnSetDisplayModeCb(d->RtDevice, &cb);
+    if (k <= 10 || k % 1000 == 0 || (FAILED(hr) && InterlockedIncrement(&bad) <= 20))
+        Log("dxgi: SetDisplayMode #%ld alloc 0x%X source %u -> 0x%08lX", k, r->KmAlloc, r->VidPn, (unsigned long)hr);
+    return hr;
+}
+
 static void PresentBridgeInstall(DXGI1_3_DDI_BASE_FUNCTIONS *x)
 {
     if (!x) return;
     x->pfnPresent = BrDxgiPresent;
     x->pfnPresent1 = BrDxgiPresent1;
+    x->pfnSetDisplayMode = BrDxgiSetDisplayMode;
     x->pfnBlt = BrDxgiBlt;
     x->pfnBlt1 = BrDxgiBlt1;
     x->pfnRotateResourceIdentities = BrDxgiRotate;

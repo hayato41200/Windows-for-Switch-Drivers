@@ -6,6 +6,10 @@
 #define G1_D0_WAIT_MS 5000u
 #define G1_DRAIN_MS 20000u
 
+static volatile LONG g_H3SPublishDue;               /* 0.23.12 */
+static VOID H3SPublish(PSWGPU_DEVICE Dev);          /* swgpu-h3.inc */
+static ULONG g_StatsMs = 60000u;                    /* Parameters StatsMs */
+static VOID G3Publish(VOID);                        /* swgpu-blit.inc */
 static BOOLEAN H2RecoverFromG1(PSWGPU_DEVICE Dev);   /* swgpu-h2.inc (0.18.0) */
 
 static BOOLEAN G1AllowedLocked(PSWGPU_DEVICE Dev)
@@ -124,6 +128,16 @@ static VOID G1Timer(WDFTIMER Timer)
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(G1_TICK_MS));
     }
     KeReleaseSpinLock(&dev->PowerLock, oldIrql);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {   /* 0.23.12: no gate and no lock held here */
+        /* 0.23.13: the test counters once a minute, not every second (StatsMs: another period) */
+        static ULONGLONG next;
+        ULONGLONG now = KeQueryInterruptTime();
+        if (now >= next) {
+            next = now + (ULONGLONG)g_StatsMs * 10000ull;
+            G3Publish();
+            H3SPublish(dev);
+        }
+    }
 }
 
 /* A volatile registry child retains the lockout across a device/driver

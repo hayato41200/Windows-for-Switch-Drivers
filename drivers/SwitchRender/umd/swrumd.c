@@ -57,49 +57,95 @@
 #include <stdarg.h>
 #include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.27.0"
+#define SWRUMD_VERSION "0.59.0"
 
-static CRITICAL_SECTION g_logLock;
 static char g_exe[MAX_PATH];
+
+/* 0.59.0 (step 2e, release): no log, no trace and no test files unless an administrator sets
+ * Services\\switchdisplay\\Parameters RenderDebug = 1 (read once per process). The test files are in
+ * C:\\Users\\Public, which every user can write, so they must not steer dwm.exe on a user's machine. */
+static DWORD DisplayParam(const char *name)
+{
+    DWORD v = 0, cb = sizeof(v);
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\switchdisplay\\Parameters",
+                     name, RRF_RT_REG_DWORD, NULL, &v, &cb) != ERROR_SUCCESS) return 0;
+    return v;
+}
+static volatile LONG g_debug = -1;
+static BOOL SwrDebug(void)
+{
+    if (g_debug < 0) InterlockedExchange(&g_debug, DisplayParam("RenderDebug") == 1);
+    return g_debug == 1;
+}
+static DWORD TestFile(const char *path) { return SwrDebug() ? GetFileAttributesA(path) : INVALID_FILE_ATTRIBUTES; }
+
+/* 0.58.0: lines go to memory and a thread pool callback writes them (see alog.h): one line written
+ * from the frame path stopped DWM for 8.3 s while the SD card was busy.
+ * Test: C:\\Users\\Public\\swrumd-synclog.txt writes each line at once again (for a crash). */
+#include "alog.h"
+
+#define LOG_PATH "C:\\Users\\Public\\swrumd.log"
+#define LOG_OLD "C:\\Users\\Public\\swrumd-old.log"
+#define LOG_MAX (16u * 1024u * 1024u)
 
 static HANDLE g_logFile;
 static ULONGLONG g_logOpened;
+static int g_logSync = -1;
+
+static void LogOpen(void)
+{
+    LARGE_INTEGER size;
+    int i;
+    for (i = 0; i < 2; i++) {
+        g_logOpened = GetTickCount64();
+        g_logFile = CreateFileA(LOG_PATH, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, NULL);
+        if (g_logFile == INVALID_HANDLE_VALUE || i == 1 || !GetFileSizeEx(g_logFile, &size) || size.QuadPart < LOG_MAX) return;
+        /* too big: keep it as the old log and start a new one */
+        CloseHandle(g_logFile);
+        (void)MoveFileExA(LOG_PATH, LOG_OLD, MOVEFILE_REPLACE_EXISTING);
+    }
+}
+
+static void LogWrite(const char *data, DWORD n)
+{
+    DWORD w;
+    /* 0.25.0 (W8b3 speed): the file stays open (0.24.1 profile: opening and closing it for
+     * every line was ~20 % of DWM's present thread); closed again 500 ms after it was opened,
+     * so the kit can delete or clear the log */
+    if (g_logFile && g_logFile != INVALID_HANDLE_VALUE && GetTickCount64() - g_logOpened > 500) { CloseHandle(g_logFile); g_logFile = NULL; }
+    if (g_logFile == NULL || g_logFile == INVALID_HANDLE_VALUE) LogOpen();
+    if (g_logFile != INVALID_HANDLE_VALUE && !WriteFile(g_logFile, data, n, &w, NULL)) {
+        CloseHandle(g_logFile);   /* the kit deleted or moved it: open it again next time */
+        g_logFile = NULL;
+    }
+}
+
+static char g_logBuf[2][ALOG_SIZE];
+static struct alog g_log = { .lock = SRWLOCK_INIT, .write = LogWrite, .buf = g_logBuf };
 
 static void Log(const char *fmt, ...)
 {
     char line[1024];
-    int n;
+    int n, k;
     va_list ap;
     SYSTEMTIME st;
-    HANDLE h;
-    DWORD w;
+    if (!SwrDebug()) return;
     GetLocalTime(&st);
     n = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u %5lu %s: ", st.wHour, st.wMinute, st.wSecond,
                  st.wMilliseconds, GetCurrentProcessId(), g_exe);
+    if (n < 0 || n > (int)sizeof(line) - 3) return;
     va_start(ap, fmt);
-    n += vsnprintf(line + n, sizeof(line) - (size_t)n - 2, fmt, ap);
+    k = vsnprintf(line + n, sizeof(line) - (size_t)n - 2, fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
+    if (k > 0) n += k;
+    if (n > (int)sizeof(line) - 3) n = (int)sizeof(line) - 3;
     line[n++] = '\r';
     line[n++] = '\n';
-    /* 0.25.0 (W8b3 speed): the file stays open (0.24.1 profile: opening and closing it for
-     * every line was ~20 % of DWM's present thread), and OutputDebugString only under a
-     * debugger. */
-    EnterCriticalSection(&g_logLock);
-    /* closed again 500 ms after it was opened, so the kit can delete or clear the log */
-    if (g_logFile && g_logFile != INVALID_HANDLE_VALUE && GetTickCount64() - g_logOpened > 500) { CloseHandle(g_logFile); g_logFile = NULL; }
-    h = g_logFile;
-    if (h == NULL || h == INVALID_HANDLE_VALUE) {
-        g_logOpened = GetTickCount64();
-        g_logFile = h = CreateFileA("C:\\Users\\Public\\swrumd.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    }
-    if (h != INVALID_HANDLE_VALUE && !WriteFile(h, line, (DWORD)n, &w, NULL)) {
-        CloseHandle(h);   /* the kit deleted or moved it: open it again next time */
-        g_logFile = NULL;
-    }
-    LeaveCriticalSection(&g_logLock);
-    if (IsDebuggerPresent()) OutputDebugStringA(line);
+    if (g_logSync < 0) g_logSync = TestFile("C:\\Users\\Public\\swrumd-synclog.txt") != INVALID_FILE_ATTRIBUTES;
+    alog_put(&g_log, line, (unsigned)n);
+    if (g_logSync) alog_wait(&g_log, 2000);
+    if (IsDebuggerPresent()) { line[n < (int)sizeof(line) ? n : (int)sizeof(line) - 1] = 0; OutputDebugStringA(line); }
 }
 
 /* 0.25.0: per-call lines (Map, Flush, view creation, kmt calls) are logged the first
@@ -316,7 +362,8 @@ static void ReadVariant(void)
 {
     char buf[16] = { 0 };
     DWORD got = 0;
-    HANDLE h = CreateFileA("C:\\Users\\Public\\swrumd.cfg", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+    HANDLE h = !SwrDebug() ? INVALID_HANDLE_VALUE :
+               CreateFileA("C:\\Users\\Public\\swrumd.cfg", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     g_variant = 0;
     if (h != INVALID_HANDLE_VALUE) {
@@ -415,8 +462,18 @@ static BOOL DwmAllowed(void)
     char buf[32];
     DWORD got = 0, put = 0;
     long left;
-    HANDLE h = CreateFileA(SWR_DWM_FILE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    HANDLE h = !SwrDebug() ? INVALID_HANDLE_VALUE : CreateFileA(SWR_DWM_FILE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        /* 0.51.0 (step 2b): in GPU mode (switchdisplay ModeNow = 1, switched by SwitchCenter)
+         * DWM always composes here; the driver itself falls back to display-only after a
+         * GPU-mode boot that failed. swrumd-nodwm.txt keeps DWM off for a test. */
+        DWORD mode = 0, cb = sizeof(mode);
+        BOOL on = RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\switchdisplay\\Parameters",
+                               "ModeNow", RRF_RT_REG_DWORD, NULL, &mode, &cb) == ERROR_SUCCESS && mode == 1 &&
+                  TestFile("C:\\Users\\Public\\swrumd-nodwm.txt") == INVALID_FILE_ATTRIBUTES;
+        Log("dwm.exe open: GPU mode %s (switchdisplay ModeNow %lu)", on ? "allowed" : "refused", mode);
+        return on;
+    }
     if (!ReadFile(h, buf, sizeof(buf) - 1, &got, NULL)) got = 0;
     buf[got] = 0;
     left = strtol(buf, NULL, 10);
@@ -462,6 +519,51 @@ static BOOL GpuOpenable(void)
     return TRUE;
 }
 
+/* 0.51.1 (step 2b): in GPU mode Explorer must draw here too: its XAML parts (tabs, command bar,
+ * Home) keep retrying the DWM adapter and never go to WARP, so a refusal leaves them blank. The
+ * old kit listed explorer.exe in swrumd-allow.txt; in GPU mode nothing writes that file.
+ * Guard (apps-0283: Explorer crash loop): the 4th Explorer process within 120 s is refused, and
+ * so are all later ones until the next restart. swrumd-noexplorer.txt turns this off. */
+#define SWR_EXPL_FILE "C:\\Users\\Public\\swrumd-explorer-guard.txt"
+static BOOL g_explOk;
+static BOOL CALLBACK ExplorerDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    char buf[128];
+    DWORD got = 0, put = 0, boot = DisplayParam("BootDecisions"), now = (DWORD)(GetTickCount64() / 1000);
+    unsigned long fb = 0, t[3] = { 0, 0, 0 }, blocked = 0;
+    int n, recent = 0;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    (void)once; (void)param; (void)ctx;
+    if (DisplayParam("ModeNow") != 1 ||
+        TestFile("C:\\Users\\Public\\swrumd-noexplorer.txt") != INVALID_FILE_ATTRIBUTES) return TRUE;
+    for (int i = 0; i < 20 && h == INVALID_HANDLE_VALUE; i++) {
+        h = CreateFileA(SWR_EXPL_FILE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) Sleep(10);
+    }
+    if (h == INVALID_HANDLE_VALUE) { Log("explorer guard: no guard file (error %lu): refused", GetLastError()); return TRUE; }
+    if (!ReadFile(h, buf, sizeof(buf) - 1, &got, NULL)) got = 0;
+    buf[got] = 0;
+    if (sscanf(buf, "%lu %lu %lu %lu %lu", &fb, &blocked, &t[0], &t[1], &t[2]) != 5 || fb != boot) {
+        blocked = 0; t[0] = t[1] = t[2] = 0;   /* another boot: start again */
+    }
+    for (int i = 0; i < 3; i++) if (t[i] && now - t[i] < 120) recent++;
+    if (recent >= 3) blocked = 1;
+    g_explOk = !blocked;
+    n = wsprintfA(buf, "%lu %lu %lu %lu %lu\r\n", boot, blocked, t[1], t[2], (unsigned long)(now ? now : 1));
+    SetFilePointer(h, 0, NULL, FILE_BEGIN);
+    WriteFile(h, buf, (DWORD)n, &put, NULL);
+    SetEndOfFile(h);
+    CloseHandle(h);
+    Log("explorer in GPU mode: %s (%d other starts in the last 120 s)", g_explOk ? "allowed" : "REFUSED until the next restart", recent);
+    return TRUE;
+}
+static BOOL ExplorerAllowed(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, ExplorerDecide, NULL, NULL);
+    return g_explOk;
+}
+
 static BOOL AllowedList(void);
 static BOOL Allowed(void)
 {
@@ -475,6 +577,7 @@ static BOOL AllowedList(void)
     DWORD got = 0;
     HANDLE h;
     if (lstrcmpiA(g_exe, "dwm.exe") == 0) return DwmAllowed();
+    if (lstrcmpiA(g_exe, "explorer.exe") == 0 && ExplorerAllowed()) return TRUE;   /* 0.51.1 */
     if (lstrcmpiA(g_exe, "d3dprobe.exe") == 0) return TRUE;
     if (lstrcmpiA(g_exe, "d3dh6.exe") == 0 || lstrcmpiA(g_exe, "d3dh6w.exe") == 0) return TRUE;   /* 0.13.0 (W7a) */
     h = CreateFileA("C:\\Users\\Public\\swrumd-allow.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -490,16 +593,50 @@ static BOOL AllowedList(void)
     return FALSE;
 }
 
+/* 0.49.1 (W8b3 explorer): which modules asked for the adapter in a refused
+ * program, and how often (a program that retries instead of going to WARP
+ * shows up here many times). First 40 refusals per process. */
+static void RefusedCallers(const char *name)
+{
+    static volatile LONG n;
+    void *fr[48];
+    char out[900];
+    char seen[16][40];
+    int ns = 0, pos = 0;
+    USHORT got;
+    LONG k = InterlockedIncrement(&n);
+    if (k > 40) return;
+    got = CaptureStackBackTrace(1, 48, fr, NULL);
+    out[0] = 0;
+    for (USHORT i = 0; i < got && ns < 16; i++) {
+        HMODULE m = NULL;
+        char path[MAX_PATH], *base;
+        int dup = 0;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)fr[i], &m) || !m) continue;
+        if (!GetModuleFileNameA(m, path, sizeof(path))) continue;
+        base = strrchr(path, '\\');
+        base = base ? base + 1 : path;
+        for (int j = 0; j < ns; j++) if (lstrcmpiA(seen[j], base) == 0) dup = 1;
+        if (dup) continue;
+        lstrcpynA(seen[ns++], base, 40);
+        pos += _snprintf(out + pos, sizeof(out) - pos - 1, "%s%s", pos ? " < " : "", base);
+        if (pos >= (int)sizeof(out) - 60) break;
+    }
+    Log("%s refused #%ld, called from: %s", name, k, out);
+}
+
 static HRESULT OpenAdapterCommon(D3D10DDIARG_OPENADAPTER *a, const char *name)
 {
     SWRUMD_ADAPTER *ad;
     if (!Allowed()) {
         static LONG once;
         if (InterlockedExchange(&once, 1) == 0) Log("%s refused (swrumd " SWRUMD_VERSION ": only test programs)", name);
+        RefusedCallers(name);
         return E_FAIL;
     }
     ReadVariant();
     KhInstall();
+    FeInstall();
     Log("%s Interface 0x%08X Version 0x%08X (swrumd " SWRUMD_VERSION ")", name, a->Interface, a->Version);
     ad = (SWRUMD_ADAPTER *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ad));
     if (ad == NULL) return E_OUTOFMEMORY;
@@ -520,11 +657,42 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *
     return OpenAdapterCommon(a, "OpenAdapter10_2");
 }
 
-/* D3D10.0 runtime entry: not supported (no GetSupportedVersions table). */
+/* D3D10.0 runtime entry: not supported (no GetSupportedVersions table).
+ * 0.49.2 (W8b3 explorer): on the GPU desktop Explorer's D3D10.1 users retried
+ * this 300+ times a second on E_NOTIMPL and drew nothing (top bar and file
+ * list blank). C:\Users\Public\swrumd-umd10.txt picks the answer to try:
+ * 0 = E_NOTIMPL (old), 2 = DXGI_ERROR_UNSUPPORTED, anything else = E_FAIL (0.49.3). Logged: the first 20 calls with callers,
+ * then every 1000th. */
+static HRESULT Umd10Answer(const char **txt)
+{
+    char buf[8];
+    DWORD got = 0;
+    HANDLE h = !SwrDebug() ? INVALID_HANDLE_VALUE :
+               CreateFileA("C:\\Users\\Public\\swrumd-umd10.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        if (!ReadFile(h, buf, sizeof(buf) - 1, &got, NULL)) got = 0;
+        CloseHandle(h);
+    }
+    buf[got] = 0;
+    if (buf[0] == '0') { *txt = "E_NOTIMPL"; return E_NOTIMPL; }
+    if (buf[0] == '2') { *txt = "DXGI_ERROR_UNSUPPORTED"; return (HRESULT)0x887A0004L; }
+    /* 0.49.3: E_FAIL is the default (Explorer's file list drew again on the GPU desktop) */
+    *txt = "E_FAIL";
+    return E_FAIL;
+}
+
 __declspec(dllexport) HRESULT APIENTRY OpenAdapter10(D3D10DDIARG_OPENADAPTER *a)
 {
-    Log("OpenAdapter10 Interface 0x%08X Version 0x%08X -> E_NOTIMPL", a->Interface, a->Version);
-    return E_NOTIMPL;
+    static volatile LONG n;
+    const char *txt;
+    HRESULT hr = Umd10Answer(&txt);
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 20 || k % 1000 == 0) {
+        Log("OpenAdapter10 #%ld Interface 0x%08X Version 0x%08X -> %s", k, a->Interface, a->Version, txt);
+        if (k <= 20) RefusedCallers("OpenAdapter10");
+    }
+    return hr;
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
@@ -533,13 +701,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_ATTACH) {
         char path[MAX_PATH];
         const char *base;
-        InitializeCriticalSection(&g_logLock);
         GetModuleFileNameA(NULL, path, sizeof(path));
         base = strrchr(path, '\\');
         lstrcpynA(g_exe, base ? base + 1 : path, sizeof(g_exe));
         if (lstrcmpiA(g_exe, "dwm.exe") != 0) Log("loaded");
     } else if (reason == DLL_PROCESS_DETACH) {
-        DeleteCriticalSection(&g_logLock);
+        alog_exit(&g_log);
     }
     return TRUE;
 }

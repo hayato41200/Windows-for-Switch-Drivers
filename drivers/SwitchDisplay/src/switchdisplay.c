@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010B05u   /* 1.11.5 (W8b3 speed: unrotated whole IDD frames copied by the GPU copy engine) */
+#define SWD_VERSION        0x00010D2Bu   /* 1.13.43: no test logs or traces without RenderDebug = 1 (release), swrumd 0.59.0; 1.13.42: the packet thread no longer waits for the GPU at boot (blue screen 0x116), its state in the watchdog dump; 1.13.41: no registry/file writes on the frame path (swd-render.inc SwrRegPut); 1.13.40: shader store in NVK, log lines written by their own thread, swrumd 0.58.0; 1.13.37: frames without dxgkrnl's adapter lock (gFrameGate), swrumd 0.57.3; 1.13.36: IddSlow* (phases of the slowest frame), swrumd 0.57.2; 1.13.35: swrumd 0.57.1 (async panel is the default); 1.13.34: kit with swrumd 0.57.0 (async panel); 1.13.33: CloneFix 16..1024 (more source sizes etc. in Duplicate); 1.13.32: CloneTrace/CloneFix (Duplicate fails with 1610 in GPU mode); 1.13.31: backlight off in "TV only"; 1.13.30: kit with swrumd 0.56.1 (flipemu); 1.13.28: soft vsync 120/240 Hz, one notify at a time; 1.13.27: swrumd 0.55.1 hands flips to the kernel again; 1.13.26: MMIO flips by default again (1.13.25 hung the Switch), swrumd 0.55.0 keeps DWM's flips out of the kernel; 1.13.25: command-buffer flips (no interrupt: MMIO flips never ran); 1.13.24: primaries at 60/1 by default (SetDisplayMode, flips); 1.13.23: panel sleeps in "TV only"; 1.13.22: kit with swrumd 0.53.2; 1.13.21: PrimDescLive (flip presents refused); 1.13.20: kit with swrumd 0.53.1; 1.13.19: the boot-loop guard is cleared by the clock (DP notes kept it set with a TV); 1.13.18: flips of GPU-mode frames posted (latch checked before the next frame), TV buffers reserved and kept over a re-plug, no stale panel copy on the TV; 1.13.17: TV in GPU mode (frames routed by VidPn source, escape 'SWDT'); 1.13.16: swrumd 0.51.1 (Explorer on the GPU in GPU mode); 1.13.15: boot screen copied at Present (shadow), no more primary scan; 1.13.14: Present names src/dst in the patch-location list (shadow made resident); 1.13.13: CDD shadow copied to the panel at Patch time (boot screen in GPU mode); 1.13.12: Pres* diagnostics of CDD presents; 1.13.11: boot record hash fixed (FNV) + BootScanLit; 1.13.10: boot record (BootScan*: spinner moving, how long the boot lived, first DWM frame); 1.13.9: INF carries swrumd + DXVK/NVK (step 2b); 1.13.8: scan stops for good at the first DWM frame; 1.13.7: scan thread copies the CDD-drawn primary to the panel until DWM frames come; 1.13.6: CDD blts (boot animation) copied to the panel by the CPU; 1.13.5: aperture segment CpuVisible; 1.13.4: Seq flushed at most 4/s; 1.13.3: display DDIs + primaries in the GPU-mode Seq; 1.13.2: real 60 Hz signal info in GPU mode; 1.13.1: GPU-mode DDI counters in Parameters\Render; 1.13.0: step 2a, GPU mode = full WDDM 1.3 display + render adapter (render half from switchrender 0.7.4, swd-render.inc); 1.12.1: decide once per boot (a driver reload in the same boot set FullTry again); 1.12.0 (GPU mode safety: a failed GPU-mode start falls back to display-only next boot); 1.11.7 (W8b3 speed: flip wait on a high-resolution timer); 1.11.6: a busy GPU gate is retried, no 1 s CPU fallback */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 
@@ -183,6 +183,8 @@ typedef struct _SWD_FLIP {
     PHYSICAL_ADDRESS FirstPhys;
     PMDL FirstMdl;
     volatile LONG Front, Pending;
+    LONG PostIndex;                 /* 1.13.18: a flip asked for, latch not checked yet */
+    BOOLEAN Posted;
     ULONG Flips, Timeouts, MaxUs, Polls, GpuForward, CpuForward, Fallbacks, Retained, Status;
 } SWD_FLIP;
 
@@ -205,6 +207,8 @@ typedef struct _SWD_CONTEXT {
     volatile LONG        F4LockTimeouts;
     KEVENT               FbLock;
     SWD_FLIP             FbFlip, TvFlip;
+    PUCHAR               TvPark[2];     /* 1.13.18: TV buffers kept while unplugged */
+    SIZE_T               TvParkSize[2];
     PFILE_OBJECT         GpuFile;
     PDEVICE_OBJECT volatile GpuTarget;
     volatile LONG        GpuPresents, GpuFailures, GpuFallbacks, GpuStreak, GpuLastStatus;
@@ -225,6 +229,7 @@ typedef struct _SWD_CONTEXT {
     BOOLEAN              Active;        /* the panel shows a source */
     BOOLEAN              Visible[2];
     BOOLEAN              MonitorOff;
+    BOOLEAN              TvOnly;        /* 1.13.23: the TV shows a source, the panel none: panel asleep */
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;   /* of the panel path */
     ULONG                SrcW[2];
     ULONG                SrcH[2];
@@ -247,6 +252,10 @@ typedef struct _SWD_CONTEXT {
     volatile LONG        PowerCalls;
     volatile LONG        LastPower;     /* (uid << 8) | Dx */
     volatile LONG        PanelOffs;
+    PUCHAR               PwmVa;         /* 1.13.31: PWM block; CSR_0 is the panel backlight (owner: switchfan) */
+    volatile LONG        BlHeld;        /* the backlight is kept off ("TV only") */
+    volatile LONG        BlSaved;       /* CSR_0 to put back */
+    volatile LONG        BlAgain;       /* switchfan lit it meanwhile: times it was put out again */
     volatile LONG        PanelOns;
     volatile LONG        DcStops;
     volatile LONG        VsyncInts;
@@ -276,6 +285,14 @@ typedef struct _SWD_CONTEXT {
     PVOID                DpCbHandle;
     ULONG                DpFails;       /* bring-up failures since the last unplug */
     volatile LONG        DpUps, DpDowns, DpNotes;
+    /* 1.13.0 (step 2a): GPU mode, full WDDM display + render adapter */
+    struct _SWR_ADAPTER *Render;          /* render half (swd-render.inc), NULL in display-only mode */
+    PHYSICAL_ADDRESS     ScanAddr[2];     /* last SetVidPnSourceAddress per source (flip completion) */
+    volatile LONG        SrcAddrCalls, SrcAddrFlips, FullPresents;
+    PEX_TIMER            SoftVsyncTimer;  /* CRTC vsync without the DC interrupt (1.13.28: high-resolution timer) */
+    LONG                 SoftVsyncUs;     /* period now */
+    LONG                 SoftVsyncParam;  /* Parameters\\SoftVsyncUs, 0 = automatic */
+    volatile LONG        SoftVsyncOn, SoftVsyncs;
 } SWD_CONTEXT, *PSWD_CONTEXT;
 
 static WCHAR  gParamPathBuf[512];
@@ -292,8 +309,20 @@ static volatile LONG gIsrCalls, gIsrUnclaimed, gEarlyIntStatus, gEarlyIntMask, g
 static const PCWSTR gNameN[D_COUNT] = { L"N_QueryChildRelations", L"N_QueryChildStatus", L"N_QueryDeviceDescriptor", L"N_QueryAdapterInfo", L"N_IsSupportedVidPn", L"N_RecommendFunctionalVidPn", L"N_EnumVidPnCofuncModality", L"N_SetVidPnSourceVisibility", L"N_CommitVidPn", L"N_UpdateActiveVidPnPresentPath", L"N_RecommendMonitorModes", L"N_QueryVidPnHWCapability", L"N_SetPowerState", L"N_SystemDisplayEnable", L"N_SetPointerPosition", L"N_Escape" };
 static const PCWSTR gNameS[D_COUNT] = { L"S_QueryChildRelations", L"S_QueryChildStatus", L"S_QueryDeviceDescriptor", L"S_QueryAdapterInfo", L"S_IsSupportedVidPn", L"S_RecommendFunctionalVidPn", L"S_EnumVidPnCofuncModality", L"S_SetVidPnSourceVisibility", L"S_CommitVidPn", L"S_UpdateActiveVidPnPresentPath", L"S_RecommendMonitorModes", L"S_QueryVidPnHWCapability", L"S_SetPowerState", L"S_SystemDisplayEnable", L"S_SetPointerPosition", L"S_Escape" };
 static const PCWSTR gNameF[D_COUNT] = { L"F_QueryChildRelations", L"F_QueryChildStatus", L"F_QueryDeviceDescriptor", L"F_QueryAdapterInfo", L"F_IsSupportedVidPn", L"F_RecommendFunctionalVidPn", L"F_EnumVidPnCofuncModality", L"F_SetVidPnSourceVisibility", L"F_CommitVidPn", L"F_UpdateActiveVidPnPresentPath", L"F_RecommendMonitorModes", L"F_QueryVidPnHWCapability", L"F_SetPowerState", L"F_SystemDisplayEnable", L"F_SetPointerPosition", L"F_Escape" };
+static EXT_CALLBACK SwdSoftVsyncTick;
+static VOID BlOn(PSWD_CONTEXT Ctx);
+static VOID SwrTrace(UCHAR Id);   /* swd-render.inc */
+/* 1.13.28: without an interrupt DxgkCbSynchronizeExecution fails, so the soft vsync and the render
+ * half's fence report call DxgkCbNotifyInterrupt themselves: one at a time under this lock. */
+static KSPIN_LOCK gNotifyLock;
+static struct _SWD_CONTEXT *gSwdFullCtx;   /* 1.13.6: GPU mode, for CDD blts to the panel */
+static volatile LONG gKernFrames, gKernSkips;
+static VOID SwdScanStart(struct _SWD_CONTEXT *Ctx);   /* 1.13.7, after swd-idd.inc */
+static VOID SwdScanStop(VOID);
+static ULONG gModeNow;
 static NTSTATUS Note(int i, NTSTATUS st)
 {
+    if (gModeNow) SwrTrace((UCHAR)(100 + i + (NT_SUCCESS(st) ? 0 : 20)));   /* 1.13.3: display DDIs in the GPU-mode Seq (120+ = failed) */
     InterlockedIncrement(&gCalls[i]);
     if (!NT_SUCCESS(st)) InterlockedIncrement(&gFails[i]);
     InterlockedExchange(&gLastSt[i], (LONG)st);
@@ -333,15 +362,153 @@ static ULONG RegGetDword(PCWSTR Name, ULONG Default)
     return value;
 }
 
+/* 1.12.0 (step 1 of the full WDDM driver): GPU mode safety.
+ *   FullWanted = 1   asks for the GPU (full WDDM) mode. Today GPU mode still draws like
+ *                    display-only; the full driver comes in the next steps.
+ *   FullTry          1 = a GPU-mode start that has not yet run for SWD_CONFIRM_S seconds.
+ *                    Seen at DriverEntry, the last GPU-mode start did not get there (BSOD,
+ *                    hang, black screen and power off): this start is display-only and
+ *                    FullWanted goes back to 0 (FallbackCount + 1, FallbackAt = StartCount).
+ *   ModeNow          0 display-only, 1 GPU mode (this boot)
+ *   FullConfirmed    GPU-mode starts that ran SWD_CONFIRM_S seconds
+ *   TestCrashFull = 1 (test, one shot): BSOD in StartDevice in GPU mode, to test the fallback.
+ * The values are flushed to disk at once (a BSOD right after must still see them). */
+#define SWD_CONFIRM_S 90
+static volatile LONG gModeTryOpen;
+static ULONGLONG gModeStartTime;
+
+static VOID RegFlushParams(VOID)
+{
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    if (gParamPath.Length == 0) return;
+    InitializeObjectAttributes(&oa, &gParamPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&key, KEY_WRITE, &oa))) { (VOID)ZwFlushKey(key); ZwClose(key); }
+}
+
+/* 1.12.1: a volatile key (gone at the next boot) marks that this boot has decided. On
+ * hardware the driver was loaded again within one boot after the GPU-mode start was
+ * confirmed; that second DriverEntry set FullTry again, and the next boot fell back. */
+static BOOLEAN SwdModeDecidedThisBoot(VOID)
+{
+    static WCHAR path[600];
+    static const WCHAR sub[] = L"\\ThisBoot";
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    ULONG disp = 0;
+    if (gParamPath.Length == 0 || gParamPath.Length + sizeof(sub) > sizeof(path)) return FALSE;
+    RtlCopyMemory(path, gParamPath.Buffer, gParamPath.Length);
+    RtlCopyMemory((PUCHAR)path + gParamPath.Length, sub, sizeof(sub));
+    RtlInitUnicodeString(&us, path);
+    InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_ALL_ACCESS, &oa, 0, NULL, REG_OPTION_VOLATILE, &disp))) return FALSE;
+    ZwClose(key);
+    return disp == REG_OPENED_EXISTING_KEY;
+}
+
+static VOID SwdModeDecide(VOID)
+{
+    ULONG want, tries;
+    RegPutDword(L"DriverLoads", RegGetDword(L"DriverLoads", 0) + 1);
+    if (SwdModeDecidedThisBoot()) {
+        /* loaded again in the same boot: keep this boot's mode, touch nothing else */
+        gModeNow = RegGetDword(L"ModeNow", 0);
+        if (gModeNow && RegGetDword(L"FullTry", 0)) gModeTryOpen = 1;   /* not confirmed yet: this load may confirm it */
+        RegPutDword(L"ReloadsInBoot", RegGetDword(L"ReloadsInBoot", 0) + 1);
+        RegFlushParams();
+        return;
+    }
+    RegPutDword(L"BootDecisions", RegGetDword(L"BootDecisions", 0) + 1);
+    want = RegGetDword(L"FullWanted", 0);
+    tries = RegGetDword(L"FullTry", 0);
+    gModeNow = 0;
+    if (want) {
+        if (tries) {
+            RegPutDword(L"FullWanted", 0);
+            RegPutDword(L"FullTry", 0);
+            RegPutDword(L"FallbackCount", RegGetDword(L"FallbackCount", 0) + 1);
+            RegPutDword(L"FallbackAt", RegGetDword(L"StartCount", 0) + 1);
+        } else {
+            RegPutDword(L"FullTry", 1);
+            gModeNow = 1;
+            gModeTryOpen = 1;
+        }
+    }
+    RegPutDword(L"ModeNow", gModeNow);
+    RegFlushParams();
+}
+
+/* PASSIVE_LEVEL (Present, Escape): the GPU-mode start ran long enough; it is good. */
+static VOID SwdModeConfirmCheck(VOID)
+{
+    if (!gModeTryOpen || gModeStartTime == 0) return;
+    if (KeQueryInterruptTime() - gModeStartTime < (ULONGLONG)SWD_CONFIRM_S * 10000000ull) return;
+    if (InterlockedExchange(&gModeTryOpen, 0) == 0) return;
+    RegPutDword(L"FullTry", 0);
+    RegPutDword(L"FullConfirmed", RegGetDword(L"FullConfirmed", 0) + 1);
+    RegFlushParams();
+}
+
 #include "swd-gpu-present.inc"
 #include "swd-flip.inc"
 #include "swd-g2a.inc"
+static volatile LONG gFlipShown;   /* 1.13.25 */
+#include "swd-render.inc"   /* 1.13.0 */
 
 static VOID SwdIddFlushCounters(VOID);   /* swd-idd.inc */
 
-static VOID FlushCounters(PSWD_CONTEXT Ctx)
+/* 1.13.37: see SwdIddFrameGated. gFrameOpen: TRUE from a mode commit until stop / adapter off. */
+static EX_PUSH_LOCK gFrameGate;   /* zero = free; nothing to delete at unload (an ERESOURCE would have to be) */
+static BOOLEAN gFrameOpen;
+static volatile LONG gFrameNoSync, gFrameClosed;
+static VOID GateEnter(VOID) { KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gFrameGate); }
+static VOID GateLeave(VOID) { ExReleasePushLockExclusive(&gFrameGate); KeLeaveCriticalRegion(); }
+
+/* 1.13.43 (step 2e, release): ~300 values were written every 10 s for the tests. Without
+ * Parameters RenderDebug = 1 everything is written only when the boot guard clears and when the
+ * device stops (All); in between just the values SwitchCenter shows, when they changed. */
+static VOID FlushCounters(PSWD_CONTEXT Ctx, BOOLEAN All)
 {
+    static LONG last[3];
+    if (!All && RegGetDword(L"RenderDebug", 0) != 1) {
+        LONG now[3];
+        now[0] = Ctx->GpuPresents; now[1] = Ctx->GpuFallbacks; now[2] = Ctx->GpuFailures;
+        if (Ctx->GpuPresent && now[0] != last[0]) RegPutDword(L"GpuPresents", (ULONG)(last[0] = now[0]));
+        if (Ctx->GpuPresent && now[1] != last[1]) RegPutDword(L"GpuFallbacks", (ULONG)(last[1] = now[1]));
+        if (Ctx->GpuPresent && now[2] != last[2]) RegPutDword(L"GpuFailures", (ULONG)(last[2] = now[2]));
+        return;
+    }
     SwdIddFlushCounters();
+    if (Ctx->Render) {   /* 1.13.0 */
+        RegPutDword(L"FullSrcAddrCalls", (ULONG)Ctx->SrcAddrCalls);
+        RegPutDword(L"FullSrcAddrFlips", (ULONG)Ctx->SrcAddrFlips);
+        RegPutDword(L"FullFlipPresents", (ULONG)gSwrFlipPresents);
+        RegPutDword(L"FullFlipShown", (ULONG)gFlipShown);
+        RegPutDword(L"FullFlipLastPa", (ULONG)Ctx->ScanAddr[0].LowPart);
+        RegPutDword(L"FullSoftVsyncs", (ULONG)Ctx->SoftVsyncs);
+        RegPutDword(L"SoftVsyncPeriod", (ULONG)Ctx->SoftVsyncUs);
+        RegPutDword(L"FullKernFrames", (ULONG)gKernFrames);
+        RegPutDword(L"FullKernSkips", (ULONG)gKernSkips);
+        RegPutDword(L"FullVsyncInts", (ULONG)Ctx->VsyncInts);
+        {   /* 1.13.1: the display DDI counters of the GPU-mode boot, kept apart (CPU boots rewrite the main ones) */
+            int i;
+            for (i = 0; i < D_COUNT; i++) {
+                SwrRegWrite(gNameN[i], (ULONG)gCalls[i]);
+                SwrRegWrite(gNameF[i], (ULONG)gFails[i]);
+                SwrRegWrite(gNameS[i], (ULONG)gLastSt[i]);
+            }
+            SwrRegWrite(L"D_SrcAddrCalls", (ULONG)Ctx->SrcAddrCalls);
+            SwrRegWrite(L"D_SoftVsyncs", (ULONG)Ctx->SoftVsyncs);
+            SwrRegWrite(L"D_HasInterrupt", (ULONG)Ctx->HasInterrupt);
+            SwrRegWrite(L"D_CiCalls", (ULONG)gCiCalls);
+            SwrRegWrite(L"D_CiTypes", (ULONG)gCiTypes);
+            SwrRegWrite(L"D_CiLast", (ULONG)gCiLast);
+            SwrRegWrite(L"D_NotSupported", (ULONG)gNotSupported);
+            SwrRegWrite(L"D_RejCode", (ULONG)gRejCode);
+        }
+        SwrFlushNow();
+    }
     if (Ctx->GpuPresent) SwdGpuFlushCounters(Ctx);
     if (Ctx->DoubleBuffer) SwdFlipFlush(Ctx);
     RegPutDword(L"Presents", (ULONG)Ctx->Presents);
@@ -351,6 +518,9 @@ static VOID FlushCounters(PSWD_CONTEXT Ctx)
     RegPutDword(L"PowerCalls", (ULONG)Ctx->PowerCalls);
     RegPutDword(L"LastPower", (ULONG)Ctx->LastPower);
     RegPutDword(L"PanelOffs", (ULONG)Ctx->PanelOffs);
+    RegPutDword(L"BlHeld", (ULONG)Ctx->BlHeld);
+    RegPutDword(L"BlSaved", (ULONG)Ctx->BlSaved);
+    RegPutDword(L"BlAgain", (ULONG)Ctx->BlAgain);
     RegPutDword(L"PanelOns", (ULONG)Ctx->PanelOns);
     RegPutDword(L"DcStops", (ULONG)Ctx->DcStops);
     RegPutDword(L"VsyncInts", (ULONG)Ctx->VsyncInts);
@@ -395,34 +565,40 @@ static VOID GuardThread(PVOID Context)
 {
     PSWD_CONTEXT ctx = (PSWD_CONTEXT)Context;
     LARGE_INTEGER timeout;
-    LONG elapsed = 0;
+    ULONGLONG started = KeQueryInterruptTime();
     BOOLEAN cleared = FALSE;
 
     timeout.QuadPart = -(LONGLONG)FLUSH_SECONDS * 10 * 1000 * 1000;
     for (;;) {
         PVOID objs[2];
         NTSTATUS st;
+        BOOLEAN all = FALSE;
         objs[0] = &ctx->StopEvent;
         objs[1] = &ctx->DpEvent;            /* 1.4.0: DP Alt plug / unplug */
         st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+        /* 1.13.19: by the clock, on every wake. It used to count timeouts only, and with a TV
+         * attached the DP notes keep the timeout from firing: StartPending was never cleared and
+         * the guard refused a later start (seen on hardware 2026-12-19, GuardTripped 8). */
+        if (!cleared && st != STATUS_WAIT_0 &&
+            KeQueryInterruptTime() - started >= (ULONGLONG)GUARD_SECONDS * 10000000ull) {
+            RegPutDword(L"StartPending", 0);
+            cleared = TRUE;
+            all = TRUE;
+        }
+        if (st != STATUS_WAIT_0 && ctx->Render) gSwrPrimDesc = (LONG)(RegGetDword(L"PrimDescLive", 0) & 15);
         if (st == STATUS_WAIT_1) {
             DpHandle(ctx);
-            FlushCounters(ctx);             /* 1.4.1: the 5 s notes kept the timeout from firing */
+            FlushCounters(ctx, all);        /* 1.4.1: the 5 s notes kept the timeout from firing */
             /* Claude 1.7.3: with the TV attached the DP notes never let the
              * timeout fire, so 1.7.2 never connected to the GPU (connected 0).
              * Connect here too; it returns at once once connected. */
             if (ctx->GpuPresent || ctx->IddGpu) SwdGpuConnect(ctx);
             continue;
         }
-        FlushCounters(ctx);
+        FlushCounters(ctx, (BOOLEAN)(all || st != STATUS_TIMEOUT));
         if (st != STATUS_TIMEOUT) break;
         if (ctx->GpuPresent || ctx->IddGpu) SwdGpuConnect(ctx);
         if (ctx->GpuPresent) G2aMaybeRun(ctx);      /* Claude 1.9.0: G2a test, once, when asked */
-        elapsed += FLUSH_SECONDS;
-        if (!cleared && elapsed >= GUARD_SECONDS) {
-            RegPutDword(L"StartPending", 0);
-            cleared = TRUE;
-        }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -555,6 +731,16 @@ static VOID FillSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *s, ULONG W, ULONG H)
     s->HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     s->PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     s->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;   /* VSyncFreqDivider stays 0 (not Miracast) */
+    if (gModeNow) {
+        /* 1.13.2: a full WDDM adapter must give real frequencies: 1.13.0/1.13.1 left them
+         * unspecified and every EnumVidPnCofuncModality failed with
+         * STATUS_GRAPHICS_INVALID_FREQUENCY, so no mode was ever committed (no desktop). */
+        s->VSyncFreq.Numerator = 60;
+        s->VSyncFreq.Denominator = 1;
+        s->HSyncFreq.Numerator = 60 * H;
+        s->HSyncFreq.Denominator = 1;
+        s->PixelRate = (UINT64)W * H * 60;
+    }
 }
 /* 1.7.0: target 0 is the panel, target 1 the TV (its buffer size; 1280x720
  * before the first plug-in). */
@@ -617,6 +803,12 @@ static VOID UnmapFb(PSWD_CONTEXT Ctx)
     if (Ctx->DcVa) {
         MmUnmapIoSpace(Ctx->DcVa, DC_MAP_SIZE);
         Ctx->DcVa = NULL;
+    }
+    if (Ctx->PwmVa) {           /* 1.13.31; the soft vsync timer is stopped */
+        PUCHAR va = Ctx->PwmVa;
+        BlOn(Ctx);
+        Ctx->PwmVa = NULL;
+        MmUnmapIoSpace(va, 0x1000);
     }
 }
 
@@ -888,7 +1080,8 @@ static VOID TvStartLocked(PSWD_CONTEXT Ctx)
     if (RegGetDword(L"TvNative", 1) == 0) { Ctx->TvW = TV_W; Ctx->TvH = TV_H; }
     Ctx->TvPitch = Ctx->TvW * 4u;
     Ctx->TvSize = (SIZE_T)Ctx->TvPitch * Ctx->TvH;
-    Ctx->TvVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(Ctx->TvSize, lo, hi, skip, MmWriteCombined);
+    Ctx->TvVa = Ctx->DoubleBuffer ? SwdTvBufGet(Ctx, Ctx->TvSize) :
+        (PUCHAR)MmAllocateContiguousMemorySpecifyCache(Ctx->TvSize, lo, hi, skip, MmWriteCombined);
     if (!Ctx->TvVa && Ctx->TvW != TV_W) {
         Ctx->TvW = TV_W; Ctx->TvH = TV_H; Ctx->TvPitch = TV_PITCH;
         Ctx->TvSize = (SIZE_T)TV_PITCH * TV_H;
@@ -905,12 +1098,16 @@ static VOID TvStartLocked(PSWD_CONTEXT Ctx)
     else if (Ctx->GpuPresent && !gGpuDisabled)
         Ctx->TvMdl = SwdGpuScanoutMdl(Ctx->TvVa, Ctx->TvPhys, Ctx->TvSize);
     TvClear(Ctx);
-    /* Until the desktop draws: the boot image, as UEFI showed it. */
-    if (Ctx->FbVa) {
+    /* Until the desktop draws: the boot image, as UEFI showed it. 1.13.18: not once Windows
+     * drives the panel: that picture is sideways and would stay (TV plugged in while
+     * "PC screen only" is set); the TV stays black until Windows uses it. */
+    if (Ctx->FbVa && !(Ctx->Extend && Ctx->Active)) {
         RECT all;
         all.left = 0; all.top = 0; all.right = (LONG)Ctx->FbWidth; all.bottom = (LONG)Ctx->FbHeight;
         if (!Ctx->DoubleBuffer || SwdFlipLock(&Ctx->FbLock)) {
-            PUCHAR panel = SwdFlipVa(Ctx, FALSE, Ctx->FbFlip.Front);
+            PUCHAR panel;
+            if (Ctx->DoubleBuffer) SwdFlipSettle(Ctx, FALSE);
+            panel = SwdFlipVa(Ctx, FALSE, Ctx->FbFlip.Front);
             if (!Ctx->DoubleBuffer || !Ctx->FbDmaUnsafe)
                 TvBlt(Ctx, Ctx->TvVa, NULL, panel, 0, (LONG)Ctx->FbPitch, all, (LONG)Ctx->FbWidth, (LONG)Ctx->FbHeight, D3DKMDT_VPPR_IDENTITY);
             if (Ctx->DoubleBuffer) SwdFlipUnlock(&Ctx->FbLock);
@@ -984,10 +1181,16 @@ static BOOLEAN TvStop(PSWD_CONTEXT Ctx)
                 saved != (ULONGLONG)Ctx->TvPhys.QuadPart &&
                 (!flip->Second || saved != (ULONGLONG)flip->Phys.QuadPart);
         }
+        if (safe && flip->Second && !flip->Mapped) {    /* 1.13.18: keep both buffers for the next plug */
+            if (flip->Mdl) IoFreeMdl(flip->Mdl);
+            flip->Mdl = NULL;
+            SwdTvBufPut(Ctx, flip->Second, flip->Bytes);
+            flip->Second = NULL;
+        }
         SwdFlipFree(flip, safe);
         if (safe) {
             if (Ctx->TvMdl) IoFreeMdl(Ctx->TvMdl);
-            if (Ctx->TvVa) MmFreeContiguousMemorySpecifyCache(Ctx->TvVa, Ctx->TvSize, MmWriteCombined);
+            if (Ctx->TvVa) SwdTvBufPut(Ctx, Ctx->TvVa, Ctx->TvSize);
         }
         Ctx->TvVa = NULL;
         Ctx->TvMdl = NULL;
@@ -1387,9 +1590,10 @@ static VOID DcSetMode(PSWD_CONTEXT Ctx, ULONG Mode)
 /* Display off + sleep in. The DC keeps scanning and the DSI link stays in HS
  * video mode, so waking needs no panel init (stage 2a). switchfan.sys turns
  * the backlight off on its own. */
-static VOID PanelSleep(PSWD_CONTEXT Ctx)
+static VOID PanelSleep(PSWD_CONTEXT Ctx, BOOLEAN StopDc)
 {
     if (!Ctx->DsiVa || Ctx->PanelAsleep || RegGetDword(L"PanelPower", 1) == 0) return;
+    if (Ctx->DoubleBuffer) SwdFlipSettle(Ctx, FALSE);   /* 1.13.18: while the DC still runs */
     RegPutDword(L"DsiStatusBeforeOff", READ_REGISTER_ULONG((PULONG)(Ctx->DsiVa + DSI_STATUS_REG)));
     WRITE_REGISTER_ULONG((PULONG)(Ctx->DsiVa + DSI_VIDEO_MODE_CTL), DSI_CMD_PKT_VID_ENABLE);
     DsiDcs(Ctx, DCS_DISPLAY_OFF, 20);
@@ -1398,7 +1602,7 @@ static VOID PanelSleep(PSWD_CONTEXT Ctx)
     Ctx->PanelAsleep = TRUE;
     /* Stage 2b (1.0.12): with the panel asleep, stop the DC so it no longer
      * reads the framebuffer from memory 60 times a second. */
-    if (Ctx->DcVa && RegGetDword(L"DcStop", 1) != 0) {
+    if (StopDc && Ctx->DcVa && RegGetDword(L"DcStop", 1) != 0) {
         SleepMs(20);
         DcSetMode(Ctx, DISP_CTRL_MODE_STOP);
         Ctx->DcStopped = TRUE;
@@ -1431,6 +1635,68 @@ static VOID PanelWake(PSWD_CONTEXT Ctx)
     RegPutDword(L"DsiStatusAfterOn", READ_REGISTER_ULONG((PULONG)(Ctx->DsiVa + DSI_STATUS_REG)));
 }
 
+/* 1.13.31: switchfan.sys drives the backlight and puts it out only when Windows turns the displays
+ * off; with the TV on they are on, and a sleeping panel stayed lit (2026-12-20). In "TV only" CSR_0
+ * is held at duty 0. What switchfan writes meanwhile (brightness, dimmed) is kept for later. */
+#define SWD_PWM_PHYS    0x7000A000ll
+#define SWD_PWM_EN      0x80000000u
+#define SWD_PWM_DUTY    0x7FFF0000u
+static KSPIN_LOCK gBlLock;
+
+static VOID BlHold(PSWD_CONTEXT Ctx)
+{
+    KIRQL old;
+    KeAcquireSpinLock(&gBlLock, &old);
+    if (Ctx->BlHeld && Ctx->PwmVa) {
+        ULONG v = READ_REGISTER_ULONG((PULONG)Ctx->PwmVa);
+        if (v & SWD_PWM_DUTY) {
+            Ctx->BlSaved = (LONG)v;
+            WRITE_REGISTER_ULONG((PULONG)Ctx->PwmVa, SWD_PWM_EN);
+            InterlockedIncrement(&Ctx->BlAgain);
+        }
+    }
+    KeReleaseSpinLock(&gBlLock, old);
+}
+
+static VOID BlOff(PSWD_CONTEXT Ctx)
+{
+    if (!Ctx->PwmVa) return;
+    InterlockedExchange(&Ctx->BlHeld, 1);
+    BlHold(Ctx);
+}
+
+static VOID BlOn(PSWD_CONTEXT Ctx)
+{
+    KIRQL old;
+    KeAcquireSpinLock(&gBlLock, &old);
+    if (Ctx->BlHeld && Ctx->PwmVa) {
+        Ctx->BlHeld = 0;
+        /* displays off: switchfan lights it again by itself */
+        if (!Ctx->MonitorOff)
+            WRITE_REGISTER_ULONG((PULONG)Ctx->PwmVa, Ctx->BlSaved ? (ULONG)Ctx->BlSaved : (SWD_PWM_EN | (255u << 16)));
+    }
+    KeReleaseSpinLock(&gBlLock, old);
+}
+
+/* 1.13.23: "TV only" (the topology gives the TV a source and the panel none): the panel goes to
+ * sleep and wakes when it gets a source again. The DC keeps running: without the GPU mode its
+ * vblank paces the TV. Parameters\TvOnlyPanelOff = 0 turns this off. After a successful commit. */
+static VOID TvOnlyApply(PSWD_CONTEXT Ctx)
+{
+    BOOLEAN on = Ctx->Extend && Ctx->PanelSrc == SWD_NOSRC && Ctx->TvSrc != SWD_NOSRC && Ctx->TvConnected &&
+                 RegGetDword(L"TvOnlyPanelOff", 1) != 0;
+    if (on == Ctx->TvOnly) return;
+    if (Ctx->DoubleBuffer && !SwdFlipLock(&Ctx->FbLock)) {
+        InterlockedIncrement(&Ctx->F4LockTimeouts);
+        return;
+    }
+    Ctx->TvOnly = on;
+    if (on) { BlOff(Ctx); PanelSleep(Ctx, FALSE); }
+    else { if (!Ctx->MonitorOff) PanelWake(Ctx); BlOn(Ctx); }
+    if (Ctx->DoubleBuffer) SwdFlipUnlock(&Ctx->FbLock);
+    RegPutDword(L"TvOnly", on ? 1 : 0);
+}
+
 /* ------------------------------------------------------------ DDIs */
 
 DXGKDDI_ADD_DEVICE SwdAddDevice;
@@ -1448,6 +1714,12 @@ NTSTATUS SwdAddDevice(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT_PPVOID M
     KeInitializeEvent(&ctx->DpEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&ctx->TvLock, SynchronizationEvent, TRUE);
     KeInitializeEvent(&ctx->FbLock, SynchronizationEvent, TRUE);
+    KeInitializeSpinLock(&gNotifyLock);
+    ctx->SoftVsyncTimer = ExAllocateTimer(SwdSoftVsyncTick, ctx, EX_TIMER_HIGH_RESOLUTION);
+    if (ctx->SoftVsyncTimer == NULL) {
+        ExFreePoolWithTag(ctx, SWD_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     /* 1.2.1: dxgkrnl may connect the DC-A interrupt (level, UEFI R409) before
      * StartDevice. 1.2.0 masked the DC interrupts only in StartDevice, and the
      * device failed with problem 43 right after starting. Map DC-A here and
@@ -1463,6 +1735,31 @@ NTSTATUS SwdAddDevice(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT_PPVOID M
             WRITE_REGISTER_ULONG((PULONG)(ctx->IrqDc + DC_CMD_INT_MASK_REG), 0);
             WRITE_REGISTER_ULONG((PULONG)(ctx->IrqDc + DC_CMD_INT_ENABLE_REG), 0);
             WRITE_REGISTER_ULONG((PULONG)(ctx->IrqDc + DC_CMD_INT_STATUS_REG), 0xFFFFFFFFu);
+        }
+    }
+    /* 1.13.0: GPU mode = full WDDM adapter with the render half and the UMD (swrumd.dll, put in
+     * System32 by the render kit). The UMD name is in the driver key only in GPU mode, so the
+     * display-only mode stays exactly as before. */
+    {
+        HANDLE dk = NULL;
+        static const WCHAR umd[] = L"swrumd.dll\0swrumd.dll\0swrumd.dll\0swrumd.dll\0";
+        UNICODE_STRING n1, n2;
+        RtlInitUnicodeString(&n1, L"UserModeDriverName");
+        RtlInitUnicodeString(&n2, L"UserModeDriverNameWow");
+        if (NT_SUCCESS(IoOpenDeviceRegistryKey(PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_ALL_ACCESS, &dk))) {
+            if (gModeNow) {
+                (VOID)ZwSetValueKey(dk, &n1, 0, REG_MULTI_SZ, (PVOID)umd, sizeof(umd));
+                (VOID)ZwSetValueKey(dk, &n2, 0, REG_MULTI_SZ, (PVOID)umd, sizeof(umd));
+            } else {
+                (VOID)ZwDeleteValueKey(dk, &n1);
+                (VOID)ZwDeleteValueKey(dk, &n2);
+            }
+            ZwClose(dk);
+        }
+        if (gModeNow) {
+            NTSTATUS rs = SwrRenderAdd(PhysicalDeviceObject, &ctx->Render);
+            RegPutDword(L"RenderAddStatus", (ULONG)rs);
+            if (NT_SUCCESS(rs)) gSwdFullCtx = ctx;
         }
     }
     *MiniportDeviceContext = ctx;
@@ -1484,6 +1781,13 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
     ctx->Dxgk = *DxgkInterface;
 
     RegPutDword(L"Version", SWD_VERSION);
+    gModeStartTime = KeQueryInterruptTime();
+    if (gModeNow && RegGetDword(L"TestCrashFull", 0)) {
+        RegPutDword(L"TestCrashFull", 0);          /* one shot: never a BSOD loop */
+        RegPutDword(L"TestCrashedAt", RegGetDword(L"StartCount", 0) + 1);
+        RegFlushParams();
+        KeBugCheckEx(0xDEADDEAD, 0x53574430, 1, 0, 0);   /* 'SWD0': GPU-mode fallback test */
+    }
     RegPutDword(L"TvAudioState", 0);        /* 1.6.1: switchaudio reads it (6 = TV audio on) */
     {
         /* Values only the 1.0.x test builds wrote. */
@@ -1498,6 +1802,7 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
     RegPutDword(L"EdidGiven", gUseEdid ? 1 : 0);
     starts = RegGetDword(L"StartCount", 0) + 1;
     RegPutDword(L"StartCount", starts);
+    RegPutDword(L"PrimDescLive", 0);     /* 1.13.21: never survives a restart */
 
     /* Boot-loop guard. */
     pending = RegGetDword(L"StartPending", 0);
@@ -1508,6 +1813,8 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
          * itself (the clear needs a start that runs 60 s), so after a few
          * quick restarts the driver stayed off for good. */
         RegPutDword(L"StartPending", 0);
+        /* 1.13.19: GPU mode was not tried in this boot: the next boot must not fall back */
+        if (gModeNow) { gModeTryOpen = 0; RegPutDword(L"FullTry", 0); RegFlushParams(); }
         return STATUS_UNSUCCESSFUL;
     }
     RegPutDword(L"StartPending", pending + 1);
@@ -1521,6 +1828,11 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
         ctx->DcVa = (PUCHAR)MmMapIoSpaceEx(pa, DC_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
         ctx->DcStopped = FALSE;
         ctx->PanelAsleep = FALSE;
+        ctx->TvOnly = FALSE;
+        pa.QuadPart = SWD_PWM_PHYS;
+        ctx->BlHeld = 0;
+        if (!ctx->PwmVa) ctx->PwmVa = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+        RegPutDword(L"PwmMapped", ctx->PwmVa ? 1 : 0);
         RegPutDword(L"DsiMapped", ctx->DsiVa ? 1 : 0);
     }
 
@@ -1554,6 +1866,7 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
         RegPutDword(L"ResCount", total);
         RegPutDword(L"HasInterrupt", ctx->HasInterrupt ? 1 : 0);
         ctx->VsyncAllowed = RegGetDword(L"Vsync", 1) != 0;
+        ctx->SoftVsyncParam = (LONG)RegGetDword(L"SoftVsyncUs", 0);
         if (ctx->DcVa) {
             /* Nothing delivered until Windows asks for vsync (ControlInterrupt). */
             WRITE_REGISTER_ULONG((PULONG)(ctx->DcVa + DC_CMD_INT_MASK_REG), 0);
@@ -1631,6 +1944,14 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
     ctx->Active = TRUE;      /* the boot image stays until the first commit */
     ctx->Visible[0] = TRUE;
     ctx->Visible[1] = TRUE;
+    if (ctx->Render && ctx->Extend && ctx->DoubleBuffer) {
+        /* 1.13.18: GPU mode: reserve the TV's buffers now, while contiguous memory is easy to get */
+        SIZE_T bytes = (SIZE_T)1920 * 4 * 1080;
+        PUCHAR a = SwdTvBufGet(ctx, bytes), b = SwdTvBufGet(ctx, bytes);
+        if (a) SwdTvBufPut(ctx, a, bytes);
+        if (b) SwdTvBufPut(ctx, b, bytes);
+        RegPutDword(L"TvReserved", (a ? 1u : 0u) + (b ? 1u : 0u));
+    }
     TvStart(ctx);
 
     KeClearEvent(&ctx->StopEvent);
@@ -1650,6 +1971,7 @@ NTSTATUS SwdStartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_START_INF
     ctx->Started = TRUE;
     RegPutDword(L"F4Active", ctx->DoubleBuffer);
     RegPutDword(L"LastStartStatus", 0);
+    if (ctx->Render) { SwrRenderStart(ctx->Render, DxgkInterface); SwdScanStart(ctx); }   /* 1.13.0, 1.13.7 */
     UNREFERENCED_PARAMETER(DxgkStartInfo);
     return STATUS_SUCCESS;
 }
@@ -1658,12 +1980,15 @@ static VOID VsyncSet(PSWD_CONTEXT Ctx, BOOLEAN On);
 
 static VOID StopCommon(PSWD_CONTEXT Ctx)
 {
+    if (InterlockedExchange(&Ctx->SoftVsyncOn, 0)) { (VOID)ExCancelTimer(Ctx->SoftVsyncTimer, NULL); KeFlushQueuedDpcs(); }
+    if (Ctx->Render) { SwdScanStop(); SwrRenderStop(Ctx->Render); }   /* 1.13.0, 1.13.7 */
     VsyncSet(Ctx, FALSE);
     DpUnregister(Ctx);
     StopGuardThread(Ctx);
-    FlushCounters(Ctx);
+    FlushCounters(Ctx, TRUE);
     if (Ctx->GpuPresent || Ctx->IddGpu) SwdGpuDisconnect(Ctx);
     TvStop(Ctx);
+    SwdTvBufFreeAll(Ctx);
     DpUnmap();
     UnmapFb(Ctx);
     Ctx->Started = FALSE;
@@ -1675,6 +2000,9 @@ DXGKDDI_STOP_DEVICE SwdStopDevice;
 NTSTATUS SwdStopDevice(IN_CONST_PVOID MiniportDeviceContext)
 {
     PSWD_CONTEXT ctx = (PSWD_CONTEXT)MiniportDeviceContext;
+    GateEnter();
+    gFrameOpen = FALSE;                 /* no frame runs and none starts from here on */
+    GateLeave();
     StopCommon(ctx);
     RegPutDword(L"StartPending", 0);    /* a clean stop is not a crash */
     return STATUS_SUCCESS;
@@ -1686,8 +2014,12 @@ NTSTATUS SwdStopAndRelease(PVOID MiniportDeviceContext, D3DDDI_VIDEO_PRESENT_TAR
 {
     PSWD_CONTEXT ctx = (PSWD_CONTEXT)MiniportDeviceContext;
     if (TargetId != 0 || !DisplayInfo) return STATUS_INVALID_PARAMETER;
+    GateEnter();
+    gFrameOpen = FALSE;
+    GateLeave();
     /* Hand back the framebuffer in its native layout, with the panel awake. */
     PanelWake(ctx);
+    BlOn(ctx);
     ctx->Rotation = D3DKMDT_VPPR_IDENTITY;
     if (ctx->DoubleBuffer && ctx->FbFlip.Second && !SwdPanelPrimary(ctx))
         return STATUS_IO_TIMEOUT;
@@ -1714,10 +2046,12 @@ NTSTATUS SwdRemoveDevice(IN_CONST_PVOID MiniportDeviceContext)
 {
     PSWD_CONTEXT ctx = (PSWD_CONTEXT)MiniportDeviceContext;
     if (ctx) {
+        if (ctx->Render) { SwrRenderFree(ctx->Render); ctx->Render = NULL; }   /* 1.13.0 */
         DpUnregister(ctx);
         StopGuardThread(ctx);
         if (ctx->GpuPresent || ctx->IddGpu) SwdGpuDisconnect(ctx);
         TvStop(ctx);
+        SwdTvBufFreeAll(ctx);
         DpUnmap();
         UnmapFb(ctx);
         if (ctx->IrqDc) {
@@ -1725,6 +2059,7 @@ NTSTATUS SwdRemoveDevice(IN_CONST_PVOID MiniportDeviceContext)
             MmUnmapIoSpace(ctx->IrqDc, DC_MAP_SIZE);
             ctx->IrqDc = NULL;
         }
+        (VOID)ExDeleteTimer(ctx->SoftVsyncTimer, TRUE, TRUE, NULL);
         ExFreePoolWithTag(ctx, SWD_TAG);
     }
     return STATUS_SUCCESS;
@@ -1738,6 +2073,24 @@ NTSTATUS SwdDispatchIoRequest(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG Vid
     UNREFERENCED_PARAMETER(VidPnSourceId);
     UNREFERENCED_PARAMETER(VideoRequestPacket);
     return STATUS_UNSUCCESSFUL;
+}
+
+/* 1.13.17: full WDDM: a flip is done when the vsync of a target reports the address of the
+ * source that drives it. In "TV only" the TV's source may be 0, so the address goes by the
+ * committed topology (PanelSrc / TvSrc), and a target without a source is not reported. */
+static VOID SwdNotifyCrtcVsyncs(PSWD_CONTEXT Ctx)
+{
+    ULONG t;
+    for (t = 0; t < (Ctx->Extend ? 2u : 1u); t++) {
+        ULONG s = t == 0 ? Ctx->PanelSrc : Ctx->TvSrc;
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA d;
+        if (s > 1) continue;
+        RtlZeroMemory(&d, sizeof(d));
+        d.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        d.CrtcVsync.VidPnTargetId = t;
+        d.CrtcVsync.PhysicalAddress = Ctx->ScanAddr[s];
+        Ctx->Dxgk.DxgkCbNotifyInterrupt(Ctx->Dxgk.DeviceHandle, &d);
+    }
 }
 
 DXGKDDI_INTERRUPT_ROUTINE SwdInterruptRoutine;
@@ -1755,10 +2108,14 @@ BOOLEAN SwdInterruptRoutine(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG Messa
     if (st & DC_INT_V_BLANK) {
         DXGKARGCB_NOTIFY_INTERRUPT_DATA d;
         RtlZeroMemory(&d, sizeof(d));
-        d.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
-        d.DisplayOnlyVsync.VidPnTargetId = 0;
-        ctx->Dxgk.DxgkCbNotifyInterrupt(ctx->Dxgk.DeviceHandle, &d);
-        if (ctx->Extend && ctx->TvSrc != SWD_NOSRC && ctx->TvConnected) {
+        if (ctx->Render) {
+            SwdNotifyCrtcVsyncs(ctx);   /* 1.13.0 / 1.13.17: full WDDM */
+        } else {
+            d.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
+            d.DisplayOnlyVsync.VidPnTargetId = 0;
+            ctx->Dxgk.DxgkCbNotifyInterrupt(ctx->Dxgk.DeviceHandle, &d);
+        }
+        if (!ctx->Render && ctx->Extend && ctx->TvSrc != SWD_NOSRC && ctx->TvConnected) {
             /* 1.7.0: the TV has no interrupt of its own here; DC-B runs at
              * 60 Hz too, so the panel's vblank paces it. */
             RtlZeroMemory(&d, sizeof(d));
@@ -1809,6 +2166,51 @@ static VOID VsyncSet(PSWD_CONTEXT Ctx, BOOLEAN On)
     (VOID)Ctx->Dxgk.DxgkCbSynchronizeExecution(Ctx->Dxgk.DeviceHandle, SyncVsync, Ctx, 0, &ret);
 }
 
+/* 1.13.0: soft CRTC vsync (GPU mode without the DC interrupt) */
+static BOOLEAN SwdSoftVsyncSync(PVOID Context)
+{
+    PSWD_CONTEXT ctx = (PSWD_CONTEXT)Context;
+    SwdNotifyCrtcVsyncs(ctx);
+    ctx->Dxgk.DxgkCbQueueDpc(ctx->Dxgk.DeviceHandle);
+    return TRUE;
+}
+
+/* 1.13.28: dxgkrnl refuses each flip of DWM (no interrupt), so DWM presents every frame twice, one
+ * present per vsync and source: at 60 Hz that was ~30 new frames a second on one screen and ~15
+ * with the TV (video 2026-12-20). The reports are faster than the panel: 120 Hz, 240 Hz with the TV. */
+static LONG SwdSoftVsyncPeriod(PSWD_CONTEXT Ctx)
+{
+    if (Ctx->SoftVsyncParam >= 2000 && Ctx->SoftVsyncParam <= 33333) return Ctx->SoftVsyncParam;
+    return (Ctx->Extend && Ctx->TvSrc <= 1 && Ctx->TvSrc != Ctx->PanelSrc && Ctx->PanelSrc <= 1) ? 4167 : 8333;
+}
+
+static VOID SwdSoftVsyncArm(PSWD_CONTEXT Ctx, LONG Us)
+{
+    Ctx->SoftVsyncUs = Us;
+    (VOID)ExSetTimer(Ctx->SoftVsyncTimer, -10ll * Us, 10ll * Us, NULL);
+}
+
+static VOID SwdSoftVsyncTick(PEX_TIMER Timer, PVOID Context)
+{
+    PSWD_CONTEXT ctx = (PSWD_CONTEXT)Context;
+    BOOLEAN ret = FALSE;
+    LONG us;
+    if (!ctx->SoftVsyncOn || !ctx->Started) return;
+    us = SwdSoftVsyncPeriod(ctx);
+    if (us != ctx->SoftVsyncUs) {   /* the TV came or went */
+        SwdSoftVsyncArm(ctx, us);
+        if (!ctx->SoftVsyncOn) { (VOID)ExCancelTimer(Timer, NULL); return; }   /* turned off meanwhile */
+    }
+    if (ctx->BlHeld && (InterlockedIncrement(&ctx->SoftVsyncs) & 7) == 0) BlHold(ctx);
+    else if (!ctx->BlHeld) InterlockedIncrement(&ctx->SoftVsyncs);
+    if (!NT_SUCCESS(ctx->Dxgk.DxgkCbSynchronizeExecution(ctx->Dxgk.DeviceHandle, SwdSoftVsyncSync, ctx, 0, &ret))) {
+        KIRQL old;
+        KeAcquireSpinLock(&gNotifyLock, &old);
+        (VOID)SwdSoftVsyncSync(ctx);
+        KeReleaseSpinLock(&gNotifyLock, old);
+    }
+}
+
 /* Stage 3: Windows turns the display-only vsync interrupt on and off. Without
  * the DSDT interrupt (UEFI R408) or with Vsync=0, say "not implemented" and
  * Windows keeps pacing by its timer as before. */
@@ -1821,6 +2223,22 @@ NTSTATUS SwdControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INTERRUPT_T
     InterlockedIncrement(&gCiCalls);
     InterlockedExchange(&gCiLast, (LONG)(((ULONG)InterruptType << 8) | (EnableInterrupt ? 1u : 0u)));
     if ((ULONG)InterruptType < 32) InterlockedOr(&gCiTypes, (LONG)(1u << (ULONG)InterruptType));
+    if (ctx->Render) SwrTrace((UCHAR)(EnableInterrupt ? 152 : 153));
+    if (ctx->Render && vsyncType && (!ctx->HasInterrupt || !ctx->VsyncAllowed || !ctx->IrqDc)) {
+        /* 1.13.0: full WDDM needs CRTC vsyncs to finish flips: without the DC interrupt a
+         * 60 Hz timer reports them. */
+        if (EnableInterrupt) {
+            if (InterlockedExchange(&ctx->SoftVsyncOn, 1) == 0) {
+                SwdSoftVsyncArm(ctx, SwdSoftVsyncPeriod(ctx));
+            }
+            InterlockedIncrement(&ctx->VsyncEnables);
+        } else if (InterlockedExchange(&ctx->SoftVsyncOn, 0)) {
+            (VOID)ExCancelTimer(ctx->SoftVsyncTimer, NULL);
+            InterlockedIncrement(&ctx->VsyncDisables);
+        }
+        InterlockedExchange(&gCiLastSt, 0);
+        return STATUS_SUCCESS;
+    }
     if (!EnableInterrupt) {
         /* 1.2.2: turning something off always succeeds. 1.2.0/1.2.1 answered
          * NOT_IMPLEMENTED to anything but DISPLAYONLY_VSYNC, and with the DSDT
@@ -1920,7 +2338,8 @@ static NTSTATUS ImplSetPowerState(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG
             InterlockedIncrement(&ctx->F4LockTimeouts);
             return STATUS_DEVICE_BUSY;
         }
-        if (DevicePowerState == PowerDeviceD0) PanelWake(ctx); else PanelSleep(ctx);
+        if (DevicePowerState != PowerDeviceD0) PanelSleep(ctx, TRUE);
+        else if (!ctx->TvOnly) PanelWake(ctx);      /* 1.13.23: stays asleep in "TV only" */
         if (ctx->DoubleBuffer) SwdFlipUnlock(&ctx->FbLock);
     }
     return STATUS_SUCCESS;
@@ -1967,7 +2386,25 @@ VOID SwdControlEtwLogging(IN_BOOLEAN Enable, IN_ULONG Flags, IN_UCHAR Level)
 
 static NTSTATUS ImplQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_QUERYADAPTERINFO pQueryAdapterInfo)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    /* 1.13.0: GPU mode: the render half answers (segments, UMD data, caps) and the display
+     * bits are added to its caps. Flips: dxgkrnl sets the address (SetVidPnSourceAddress) and
+     * waits for a CRTC vsync that reports it. */
+    if (((PSWD_CONTEXT)hAdapter)->Render) {
+        NTSTATUS st = SwrQueryAdapterInfo(hAdapter, pQueryAdapterInfo);
+        if (NT_SUCCESS(st) && pQueryAdapterInfo->Type == DXGKQAITYPE_DRIVERCAPS) {
+            DXGK_DRIVERCAPS *c = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
+            /* 1.13.25: MMIO flips cannot finish without an interrupt (refused ones are fine). Parameters\\FlipMode:
+             * 0 (default) = MMIO flips, 1 = command buffer. Never use 1: 1.13.25 hung within 2 s of the driver start, before any flip. */
+            if (RegGetDword(L"FlipMode", 0) == 1 && !((PSWD_CONTEXT)hAdapter)->HasInterrupt)
+                c->FlipCaps.FlipOnVSyncWithNoWait = 1;
+            else
+                c->FlipCaps.FlipOnVSyncMmIo = 1;
+            RegPutDword(L"FlipCapsUsed", c->FlipCaps.Value);
+            if (pQueryAdapterInfo->OutputDataSize >= FIELD_OFFSET(DXGK_DRIVERCAPS, SupportSmoothRotation) + sizeof(c->SupportSmoothRotation))
+                c->SupportSmoothRotation = TRUE;
+        }
+        return st;
+    }
     switch (pQueryAdapterInfo->Type) {
     case DXGKQAITYPE_DRIVERCAPS: {
         DXGK_DRIVERCAPS *caps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
@@ -2003,10 +2440,16 @@ static VOID SwdPresentForward(PSWD_CONTEXT Ctx, const DXGKARG_PRESENT_DISPLAYONL
                               BOOLEAN Tv, LONG Index, LONG W, LONG H,
                               D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation,
                               BOOLEAN IdentityGpu, BOOLEAN Full);
+static ULONG MaxSource(PSWD_CONTEXT Ctx);
 #include "swd-idd.inc"
 
 static NTSTATUS ImplEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE pEscape)
 {
+    /* 1.13.0: GPU mode: the render half's escapes ('SWRS', 'SWRV') */
+    if (((PSWD_CONTEXT)hAdapter)->Render && pEscape->pPrivateDriverData && pEscape->PrivateDriverDataSize >= sizeof(ULONG)) {
+        ULONG m = *(ULONG *)pEscape->pPrivateDriverData;
+        if (m == SWR_ESC_STATUS || m == SWR_ESC_VERSION) return SwrEscape(hAdapter, pEscape);
+    }
     /* 1.11.0 (W8b3a): SwitchIdd version query and frames */
     return SwdIddEscape((PSWD_CONTEXT)hAdapter, pEscape);
 }
@@ -2032,6 +2475,12 @@ static VOID SourceSizeFor(PSWD_CONTEXT Ctx, BOOLEAN DrivesPanel, ULONG *W, ULONG
 }
 
 static ULONG MaxSource(PSWD_CONTEXT Ctx) { return Ctx->Extend ? 1u : 0u; }
+
+/* 1.13.33: the extra CloneFix 64 sizes pass IsSupportedVidPn (CommitVidPn still refuses them) */
+static BOOLEAN SwdCloneSizeOk(ULONG W, ULONG H)
+{
+    return ((W == 1024 && H == 768) || (W == 800 && H == 600)) && (RegGetDword(L"CloneFix", 0) & 64);
+}
 
 static NTSTATUS CheckPinnedModes(PSWD_CONTEXT Ctx, D3DKMDT_HVIDPN hVidPn, const DXGK_VIDPN_INTERFACE *Vidpn,
                                  const D3DKMDT_VIDPN_PRESENT_PATH *Path, BOOLEAN *Ok)
@@ -2062,7 +2511,7 @@ static NTSTATUS CheckPinnedModes(PSWD_CONTEXT Ctx, D3DKMDT_HVIDPN hVidPn, const 
              srcMode->Format.Graphics.PixelFormat != D3DDDIFMT_X8R8G8B8)) {
             *Ok = FALSE;
             Reject(4, (LONG)srcMode->Type, (LONG)srcMode->Format.Graphics.PixelFormat);
-        } else if (!native && !swapped && !tv) {
+        } else if (!native && !swapped && !tv && !SwdCloneSizeOk(w, h)) {
             *Ok = FALSE; Reject(5, (LONG)((w << 16) | h), (LONG)r);
         }
         srcIf->pfnReleaseModeInfo(hSrc, srcMode);
@@ -2086,6 +2535,8 @@ static NTSTATUS CheckPinnedModes(PSWD_CONTEXT Ctx, D3DKMDT_HVIDPN hVidPn, const 
     Vidpn->pfnReleaseTargetModeSet(hVidPn, hTgt);
     return STATUS_SUCCESS;
 }
+
+#include "swd-clone.inc"   /* 1.13.32 */
 
 static NTSTATUS ImplIsSupportedVidPn(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_ISSUPPORTEDVIDPN pIsSupportedVidPn)
 {
@@ -2139,6 +2590,10 @@ static NTSTATUS ImplRecommendFunctionalVidPn(IN_CONST_HANDLE hAdapter,
     return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
 }
 
+static const struct { ULONG Bit; ULONG W, H; } gCloneSizes[] = {
+    { 16, 1280, 720 }, { 32, 1920, 1080 }, { 64, 1024, 768 }, { 64, 800, 600 }
+};
+
 static NTSTATUS EnsureSourceModes(PSWD_CONTEXT Ctx, D3DKMDT_HVIDPN hVidPn, const DXGK_VIDPN_INTERFACE *Vidpn,
                                   D3DKMDT_HVIDPNTOPOLOGY Topo, const DXGK_VIDPNTOPOLOGY_INTERFACE *TopoIf,
                                   const D3DKMDT_VIDPN_PRESENT_PATH *Path)
@@ -2169,13 +2624,26 @@ static NTSTATUS EnsureSourceModes(PSWD_CONTEXT Ctx, D3DKMDT_HVIDPN hVidPn, const
         st = setIf->pfnAddMode(hSet, mode);
         if (!NT_SUCCESS(st)) setIf->pfnReleaseModeInfo(hSet, mode);
     }
+    if (NT_SUCCESS(st) && SwdIsClone(Ctx, Topo, TopoIf)) {
+        ULONG fix = RegGetDword(L"CloneFix", 0), i;
+        for (i = 0; i < RTL_NUMBER_OF(gCloneSizes); i++) {
+            D3DKMDT_VIDPN_SOURCE_MODE *more = NULL;
+            NTSTATUS st2;
+            if (!(fix & gCloneSizes[i].Bit)) continue;
+            st2 = setIf->pfnCreateNewModeInfo(hSet, &more);
+            if (!NT_SUCCESS(st2)) continue;
+            FillSourceMode(more, gCloneSizes[i].W, gCloneSizes[i].H);
+            st2 = setIf->pfnAddMode(hSet, more);
+            if (!NT_SUCCESS(st2)) setIf->pfnReleaseModeInfo(hSet, more);
+        }
+    }
     if (NT_SUCCESS(st)) st = Vidpn->pfnAssignSourceModeSet(hVidPn, Path->VidPnSourceId, hSet);
     if (!NT_SUCCESS(st)) Vidpn->pfnReleaseSourceModeSet(hVidPn, hSet);
     return st;
 }
 
 static NTSTATUS EnsureTargetModes(PSWD_CONTEXT Ctx, D3DKMDT_HVIDPN hVidPn, const DXGK_VIDPN_INTERFACE *Vidpn,
-                                  const D3DKMDT_VIDPN_PRESENT_PATH *Path)
+                                  const D3DKMDT_VIDPN_PRESENT_PATH *Path, ULONG Fix)
 {
     D3DKMDT_HVIDPNTARGETMODESET hSet = NULL;
     const DXGK_VIDPNTARGETMODESET_INTERFACE *setIf = NULL;
@@ -2200,6 +2668,9 @@ static NTSTATUS EnsureTargetModes(PSWD_CONTEXT Ctx, D3DKMDT_HVIDPN hVidPn, const
     st = setIf->pfnCreateNewModeInfo(hSet, &mode);
     if (NT_SUCCESS(st)) {
         FillSignalInfo(&mode->VideoSignalInfo, w, h);
+        if (Fix & 128) {                 /* 1.13.33: the same 60 Hz written as 60000/1000 */
+            mode->VideoSignalInfo.VSyncFreq.Numerator = 60000; mode->VideoSignalInfo.VSyncFreq.Denominator = 1000;
+        }
         mode->Preference = D3DKMDT_MP_PREFERRED;
         st = setIf->pfnAddMode(hSet, mode);
         if (!NT_SUCCESS(st)) setIf->pfnReleaseModeInfo(hSet, mode);
@@ -2219,6 +2690,8 @@ static NTSTATUS ImplEnumVidPnCofuncModality(IN_CONST_HANDLE hAdapter,
     D3DKMDT_HVIDPNTOPOLOGY topo;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *topoIf;
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next = NULL;
+    BOOLEAN clone;
+    ULONG fix;
     NTSTATUS st;
 
     st = ctx->Dxgk.DxgkCbQueryVidPnInterface(hVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &vidpn);
@@ -2228,6 +2701,8 @@ static NTSTATUS ImplEnumVidPnCofuncModality(IN_CONST_HANDLE hAdapter,
 
     st = topoIf->pfnAcquireFirstPathInfo(topo, &path);
     if (st == STATUS_GRAPHICS_DATASET_IS_EMPTY) return STATUS_SUCCESS;
+    clone = SwdIsClone(ctx, topo, topoIf);
+    fix = clone ? RegGetDword(L"CloneFix", 0) : 0;
     while (NT_SUCCESS(st) && path) {
         BOOLEAN isPivotPath = (pEnumCofuncModality->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
                                pEnumCofuncModality->EnumPivot.VidPnTargetId == path->VidPnTargetId);
@@ -2240,7 +2715,7 @@ static NTSTATUS ImplEnumVidPnCofuncModality(IN_CONST_HANDLE hAdapter,
         }
         if (NT_SUCCESS(st) &&
             !(pivot == D3DKMDT_EPT_VIDPNTARGET && pEnumCofuncModality->EnumPivot.VidPnTargetId == path->VidPnTargetId)) {
-            st = EnsureTargetModes(ctx, hVidPn, vidpn, path);
+            st = EnsureTargetModes(ctx, hVidPn, vidpn, path, fix);
             if (!NT_SUCCESS(st)) InterlockedExchange(&gCofuncStep, 2);
         }
         if (NT_SUCCESS(st)) {
@@ -2256,6 +2731,18 @@ static NTSTATUS ImplEnumVidPnCofuncModality(IN_CONST_HANDLE hAdapter,
                     /* the TV copy fits any source into the TV buffer */
                     local.ContentTransformation.ScalingSupport.Centered = 1;
                     local.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;
+                    if (fix & 1) {
+                        ULONG sw, sh, tw, th;
+                        SourceSizeFor(ctx, TRUE, &sw, &sh);      /* a clone source also drives the panel */
+                        TargetSize(ctx, 1, &tw, &th);
+                        if (sw != tw || sh != th) local.ContentTransformation.ScalingSupport.Identity = 0;
+                    }
+                    if (fix & 2) local.ContentTransformation.ScalingSupport.Stretched = 1;
+                }
+                if (!tvPath && (fix & 256)) {      /* 1.13.33 */
+                    local.ContentTransformation.ScalingSupport.Centered = 1;
+                    local.ContentTransformation.ScalingSupport.Stretched = 1;
+                    local.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;
                 }
                 changed = TRUE;
             }
@@ -2265,7 +2752,8 @@ static NTSTATUS ImplEnumVidPnCofuncModality(IN_CONST_HANDLE hAdapter,
                 D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT want;
                 RtlZeroMemory(&want, sizeof(want));
                 want.Identity = 1;
-                if (allRot) { want.Rotate90 = 1; want.Rotate180 = 1; want.Rotate270 = 1; }
+                if (allRot && !(tvPath && (fix & 4)) && !(!tvPath && (fix & 512))) { want.Rotate90 = 1; want.Rotate180 = 1; want.Rotate270 = 1; }
+                if (fix & 8) *(ULONG *)&want |= 0x10;   /* Offset0: not in the headers for our DDI version */
                 if (RtlCompareMemory(&want, &local.ContentTransformation.RotationSupport, sizeof(want)) != sizeof(want)) {
                     local.ContentTransformation.RotationSupport = want;
                     changed = TRUE;
@@ -2467,6 +2955,7 @@ static NTSTATUS ImplQueryVidPnHWCapability(IN_CONST_HANDLE i_hAdapter, INOUT_PDX
     RtlZeroMemory(&io_pVidPnHWCaps->VidPnHWCaps, sizeof(io_pVidPnHWCaps->VidPnHWCaps));
     io_pVidPnHWCaps->VidPnHWCaps.DriverRotation = 1;   /* rotation is done in the copy */
     if (io_pVidPnHWCaps->TargetId == 1) io_pVidPnHWCaps->VidPnHWCaps.DriverScaling = 1;   /* the TV copy fits */
+    if (RegGetDword(L"CloneFix", 0) & 1024) io_pVidPnHWCaps->VidPnHWCaps.DriverCloning = 1;   /* 1.13.33 */
     return STATUS_SUCCESS;
 }
 
@@ -2531,6 +3020,7 @@ static VOID SwdPresentForward(PSWD_CONTEXT Ctx, const DXGKARG_PRESENT_DISPLAYONL
 DXGKDDI_PRESENTDISPLAYONLY SwdPresentDisplayOnly;
 NTSTATUS SwdPresentDisplayOnly(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PRESENT_DISPLAYONLY pPresent)
 {
+    SwdModeConfirmCheck();
     PSWD_CONTEXT ctx = (PSWD_CONTEXT)hAdapter;
     LONG top = MAXLONG, bottom = MINLONG;
     ULONG i, sid;
@@ -2738,7 +3228,22 @@ NTSTATUS SwdQueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG
 
 DXGKDDI_SET_POWER_STATE SwdSetPowerState;
 NTSTATUS SwdSetPowerState(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG DeviceUid, IN_DEVICE_POWER_STATE DevicePowerState, IN_POWER_ACTION ActionType)
-{ return Note(D_SetPowerState, ImplSetPowerState(MiniportDeviceContext, DeviceUid, DevicePowerState, ActionType)); }
+{
+    static BOOLEAN wasOpen;
+    NTSTATUS st;
+    GateEnter();
+    if (DeviceUid == DISPLAY_ADAPTER_HW_ID && DevicePowerState != PowerDeviceD0) {
+        if (gFrameOpen) wasOpen = TRUE;
+        gFrameOpen = FALSE;
+    }
+    st = ImplSetPowerState(MiniportDeviceContext, DeviceUid, DevicePowerState, ActionType);
+    if (DeviceUid == DISPLAY_ADAPTER_HW_ID && DevicePowerState == PowerDeviceD0 && wasOpen) {
+        wasOpen = FALSE;
+        gFrameOpen = TRUE;
+    }
+    GateLeave();
+    return Note(D_SetPowerState, st);
+}
 
 DXGKDDI_QUERYADAPTERINFO SwdQueryAdapterInfo;
 NTSTATUS SwdQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_QUERYADAPTERINFO pQueryAdapterInfo)
@@ -2752,13 +3257,14 @@ NTSTATUS SwdSetPointerPosition(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETPO
 
 DXGKDDI_ESCAPE SwdEscape;
 NTSTATUS SwdEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE pEscape)
-{ return Note(D_Escape, ImplEscape(hAdapter, pEscape)); }
+{ SwdModeConfirmCheck(); return Note(D_Escape, ImplEscape(hAdapter, pEscape)); }
 
 DXGKDDI_ISSUPPORTEDVIDPN SwdIsSupportedVidPn;
 NTSTATUS SwdIsSupportedVidPn(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_ISSUPPORTEDVIDPN pIsSupportedVidPn)
 {
     NTSTATUS st = ImplIsSupportedVidPn(hAdapter, pIsSupportedVidPn);
     if (NT_SUCCESS(st) && !pIsSupportedVidPn->IsVidPnSupported) InterlockedIncrement(&gNotSupported);
+    SwdCloneTrace((PSWD_CONTEXT)hAdapter, pIsSupportedVidPn->hDesiredVidPn, L"sup", 0, 0, 0, st, pIsSupportedVidPn->IsVidPnSupported);
     return Note(D_IsSupportedVidPn, st);
 }
 
@@ -2768,19 +3274,47 @@ NTSTATUS SwdRecommendFunctionalVidPn(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG
 
 DXGKDDI_ENUMVIDPNCOFUNCMODALITY SwdEnumVidPnCofuncModality;
 NTSTATUS SwdEnumVidPnCofuncModality(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ENUMVIDPNCOFUNCMODALITY_CONST p)
-{ return Note(D_EnumVidPnCofuncModality, ImplEnumVidPnCofuncModality(hAdapter, p)); }
+{
+    NTSTATUS st = ImplEnumVidPnCofuncModality(hAdapter, p);
+    SwdCloneTrace((PSWD_CONTEXT)hAdapter, p->hConstrainingVidPn, L"enum", (ULONG)p->EnumPivotType, p->EnumPivot.VidPnSourceId,
+                  p->EnumPivot.VidPnTargetId, st, 0);
+    return Note(D_EnumVidPnCofuncModality, st);
+}
 
 DXGKDDI_SETVIDPNSOURCEVISIBILITY SwdSetVidPnSourceVisibility;
 NTSTATUS SwdSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETVIDPNSOURCEVISIBILITY p)
-{ return Note(D_SetVidPnSourceVisibility, ImplSetVidPnSourceVisibility(hAdapter, p)); }
+{
+    NTSTATUS st;
+    GateEnter();
+    st = ImplSetVidPnSourceVisibility(hAdapter, p);
+    GateLeave();
+    return Note(D_SetVidPnSourceVisibility, st);
+}
 
 DXGKDDI_COMMITVIDPN SwdCommitVidPn;
 NTSTATUS SwdCommitVidPn(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_COMMITVIDPN_CONST p)
-{ return Note(D_CommitVidPn, ImplCommitVidPn(hAdapter, p)); }
+{
+    NTSTATUS st;
+    if (gModeNow) SwrTrace(p->hPrimaryAllocation ? 155 : 156);
+    GateEnter();
+    st = Note(D_CommitVidPn, ImplCommitVidPn(hAdapter, p));
+    if (NT_SUCCESS(st)) {
+        TvOnlyApply((PSWD_CONTEXT)hAdapter);
+        gFrameOpen = TRUE;
+    }
+    GateLeave();
+    return st;
+}
 
 DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH SwdUpdateActiveVidPnPresentPath;
 NTSTATUS SwdUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_UPDATEACTIVEVIDPNPRESENTPATH_CONST p)
-{ return Note(D_UpdateActiveVidPnPresentPath, ImplUpdateActiveVidPnPresentPath(hAdapter, p)); }
+{
+    NTSTATUS st;
+    GateEnter();
+    st = ImplUpdateActiveVidPnPresentPath(hAdapter, p);
+    GateLeave();
+    return Note(D_UpdateActiveVidPnPresentPath, st);
+}
 
 DXGKDDI_RECOMMENDMONITORMODES SwdRecommendMonitorModes;
 NTSTATUS SwdRecommendMonitorModes(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_RECOMMENDMONITORMODES_CONST p)
@@ -2794,6 +3328,302 @@ DXGKDDI_SYSTEM_DISPLAY_ENABLE SwdSystemDisplayEnable;
 NTSTATUS SwdSystemDisplayEnable(PVOID MiniportDeviceContext, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                 PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags, UINT *Width, UINT *Height, D3DDDIFORMAT *ColorFormat)
 { return Note(D_SystemDisplayEnable, ImplSystemDisplayEnable(MiniportDeviceContext, TargetId, Flags, Width, Height, ColorFormat)); }
+
+/* ------------------------------------------------------------ 1.13.0: full WDDM (GPU mode) */
+
+/* dxgkrnl flips by setting the source address (FlipOnVSyncMmIo) and waits for a CRTC vsync
+ * that reports the same address. Step 2a does not scan the allocation out: the frame reaches
+ * the panel through escape 'SWDF' from swrumd in dwm.exe (as SwitchIdd did). */
+static DXGKDDI_SETVIDPNSOURCEADDRESS SwdSetVidPnSourceAddress;
+static NTSTATUS SwdSetVidPnSourceAddress(HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p)
+{
+    PSWD_CONTEXT ctx = (PSWD_CONTEXT)hAdapter;
+    InterlockedIncrement(&ctx->SrcAddrCalls);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) SwrTrace(150);   /* 1.13.21: MMIO flips come at device IRQL */
+    if (p->VidPnSourceId > 1) return STATUS_INVALID_PARAMETER;
+    ctx->ScanAddr[p->VidPnSourceId] = p->PrimaryAddress;
+    if (p->Flags.FlipImmediate || p->Flags.FlipOnNextVSync) InterlockedIncrement(&ctx->SrcAddrFlips);
+    return STATUS_SUCCESS;
+}
+
+/* 1.13.7: until DWM sends frames (escape 'SWDF'), the panel shows the shared primary that CDD
+ * draws into with the CPU (boot animation, sign-in): ~30 copies a second by a system thread. */
+static PKTHREAD gScanThread;
+static volatile LONG gScanStopNow;
+/* 1.13.10: boot record (Parameters, flushed every 2 s, so it survives a hang or power-off):
+ *   BootScanState  1 = boot screen phase running, 2 = DWM took over, 3 = driver stopped
+ *   BootScanMs     ms since the GPU-mode start at the last record (how long the boot lived)
+ *   BootScanFrames / BootScanChanges   copies of the boot screen / copies that differed (spinner moving)
+ *   BootScanLastChangeMs   ms when the boot screen last changed (spinner froze after that)
+ *   BootFirstDwmMs  ms of the first DWM frame (0 = none) */
+static ULONG gScanChanges, gScanLastChangeMs, gScanSum, gScanLit;
+static volatile LONG gShadowFrames, gShadowNoMdl;
+static ULONG gPatchMaxList, gPatchSrcSeg, gPatchSrcW, gPatchSrcH;
+static ULONGLONG gScanT0;
+
+static ULONG SwdScanMs(VOID) { return (ULONG)((KeQueryInterruptTime() - gScanT0) / 10000ull); }
+
+static VOID SwdScanRecord(ULONG State, ULONG FirstDwmMs)
+{
+    RegPutDword(L"BootScanState", State);
+    RegPutDword(L"BootScanMs", SwdScanMs());
+    RegPutDword(L"BootScanFrames", (ULONG)gShadowFrames);
+    RegPutDword(L"BootScanChanges", gScanChanges);
+    RegPutDword(L"BootScanLastChangeMs", gScanLastChangeMs);
+    RegPutDword(L"BootScanLit", gScanLit);
+    RegPutDword(L"BootShadowFrames", (ULONG)gShadowFrames);
+    RegPutDword(L"BootShadowNoMdl", (ULONG)gShadowNoMdl);
+    RegPutDword(L"BootPatchMaxList", gPatchMaxList);
+    RegPutDword(L"BootPatchSrcSeg", gPatchSrcSeg);
+    RegPutDword(L"BootPatchSrcW", gPatchSrcW);
+    RegPutDword(L"BootPatchSrcH", gPatchSrcH);
+    RegPutDword(L"BootPresentPatched", (ULONG)gSwrPresentPatched);   /* sampled pixels (every 4th row/column) not black, last copy */
+    if (FirstDwmMs) RegPutDword(L"BootFirstDwmMs", FirstDwmMs);
+    RegFlushParams();
+}
+
+/* 1.13.13: CDD (boot screen, before DWM) draws into a shadow surface and presents it with a
+ * Blt to the primary; the render half has no engine to do that Blt, so the primary stays
+ * black. At Patch time (PASSIVE, the allocations are resident) copy the shadow to the panel
+ * with the CPU; the scan thread then stops copying the black primary. */
+
+/* 1.13.15: at Present (once the shadow is resident dxgkrnl skips Patch), else at Patch. */
+static BOOLEAN SwdShadowShow(const DXGK_ALLOCATIONLIST *l, BOOLEAN AtPatch)
+{
+    PSWR_ALLOCATION s, d;
+    BOOLEAN done = FALSE;
+    if (!gSwdFullCtx || !l) return FALSE;
+    if (InterlockedCompareExchange(&gIddFrames, 0, 0) > 0 || InterlockedCompareExchange64(&gIddLastTick, 0, 0) != 0) return FALSE;
+    s = (PSWR_ALLOCATION)l[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+    d = (PSWR_ALLOCATION)l[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+    if (!s || !d || s == d || !(d->Data.Format & SWR_FMT_PRIMARY) || (s->Data.Format & SWR_FMT_PRIMARY)) return FALSE;
+    gPatchSrcSeg = l[DXGK_PRESENT_SOURCE_INDEX].SegmentId;
+    gPatchSrcW = s->Data.Width; gPatchSrcH = s->Data.Height;
+    KeAcquireGuardedMutex(&gSwrScanLock);
+    if (s->Mdl && s->Data.Width && s->Data.Height && s->Data.Pitch >= s->Data.Width * 4u &&
+        (ULONGLONG)s->Data.Pitch * s->Data.Height <= (ULONGLONG)s->Pages * PAGE_SIZE) {
+        PUCHAR va = (PUCHAR)MmMapLockedPagesSpecifyCache(s->Mdl, KernelMode, MmCached, NULL, FALSE,
+                                                         NormalPagePriority | MdlMappingNoExecute);
+        if (va) {
+            PUCHAR src = va + (SIZE_T)s->MdlOffset * PAGE_SIZE;
+            ULONG x, y, sum = 2166136261u, lit = 0;
+            for (y = 0; y < s->Data.Height; y += 4)
+                for (x = 0; x < s->Data.Width; x += 4) {
+                    ULONG px = *(const ULONG *)(src + (SIZE_T)y * s->Data.Pitch + (SIZE_T)x * 4u);
+                    sum = (sum ^ px) * 16777619u;
+                    if (px & 0x00FFFFFFu) lit++;
+                }
+            gScanLit = lit;
+            if (sum != gScanSum) { gScanSum = sum; gScanChanges++; gScanLastChangeMs = SwdScanMs(); }
+            {
+                /* 1.13.17: to the screens this primary's source drives */
+                PSWD_CONTEXT c = (PSWD_CONTEXT)gSwdFullCtx;
+                ULONG sid = (d->Data.Format & SWR_FMT_SRC1) ? 1u : 0u;
+                if (c->PanelSrc == sid)
+                    SwdKernelFrame(c, src, (LONG)s->Data.Width, (LONG)s->Data.Height, (LONG)s->Data.Pitch);
+                if (c->TvSrc == sid && c->TvVa && !c->SystemDisplay) {
+                    SWD_IDD_ESCAPE e;
+                    BOOLEAN keep = FALSE;
+                    RtlZeroMemory(&e, sizeof(e));
+                    e.Width = s->Data.Width; e.Height = s->Data.Height; e.Pitch = s->Data.Pitch;
+                    e.Bottom = e.Height;
+                    (VOID)SwdTvFrame(c, &e, NULL, src, SwdBakedRotation(c, sid, e.Width, e.Height), &keep);
+                }
+            }
+            MmUnmapLockedPages(va, s->Mdl);
+            InterlockedIncrement(&gShadowFrames);
+            if (AtPatch) gPatchMaxList++;   /* BootPatchMaxList: copies made at Patch */
+            done = TRUE;
+        }
+    } else InterlockedIncrement(&gShadowNoMdl);
+    KeReleaseGuardedMutex(&gSwrScanLock);
+    return done;
+}
+
+static VOID SwdPatchPresent(const DXGKARG_PATCH *p)
+{
+    if (p->pAllocationList && p->AllocationListSize >= 2) (VOID)SwdShadowShow(p->pAllocationList, TRUE);
+}
+
+static VOID SwdScanThread(PVOID Context)
+{
+    LARGE_INTEGER d;
+    ULONG n = 0;
+    UNREFERENCED_PARAMETER(Context);
+    d.QuadPart = -333333ll;   /* 33 ms */
+    SwdScanRecord(1, 0);
+    while (!gScanStopNow) {
+        LONG64 last;
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        if (gScanStopNow) { SwdScanRecord(3, 0); break; }
+        /* 1.13.8: once DWM has sent a frame the primary is stale (DWM idles without
+         * sending when nothing changes): stop for good. */
+        last = InterlockedCompareExchange64(&gIddLastTick, 0, 0);
+        if (InterlockedCompareExchange(&gIddFrames, 0, 0) > 0 || last != 0) { SwdScanRecord(2, SwdScanMs()); break; }
+        /* 1.13.15: no more copies of the primary (always black in GPU mode, the render half
+         * does no Blt): the boot screen comes from the shadow at Present / Patch. */
+        if (++n % 60 == 0) SwdScanRecord(1, 0);   /* every 2 s */
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID SwdScanStart(PSWD_CONTEXT Ctx)
+{
+    HANDLE h;
+    if (gScanThread) return;
+    gScanStopNow = 0;
+    gScanT0 = KeQueryInterruptTime();
+    gScanChanges = 0; gScanLastChangeMs = 0; gScanSum = 0; gScanLit = 0;
+    RegPutDword(L"BootFirstDwmMs", 0);
+    if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, SwdScanThread, Ctx))) {
+        (VOID)ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&gScanThread, NULL);
+        ZwClose(h);
+    }
+}
+
+static VOID SwdScanStop(VOID)
+{
+    if (!gScanThread) return;
+    InterlockedExchange(&gScanStopNow, 1);
+    (VOID)KeWaitForSingleObject(gScanThread, Executive, KernelMode, FALSE, NULL);
+    ObDereferenceObject(gScanThread);
+    gScanThread = NULL;
+}
+
+/* 1.13.25: the worker finished the packets before a command-buffer flip: the next soft vsync
+ * reports this address, which ends the flip in dxgkrnl. */
+static VOID SwdFlipShown(ULONG Source, PHYSICAL_ADDRESS Addr)
+{
+    PSWD_CONTEXT ctx = (PSWD_CONTEXT)gSwdFullCtx;
+    if (!ctx || Source > 1) return;
+    InterlockedExchange64(&ctx->ScanAddr[Source].QuadPart, Addr.QuadPart);
+    InterlockedIncrement(&gFlipShown);
+}
+
+static DXGKDDI_PRESENT SwdFullPresent;
+static NTSTATUS SwdFullPresent(HANDLE hContext, DXGKARG_PRESENT *p)
+{
+    /* step 2a: blts and flips are done by the escape from swrumd; dxgkrnl only needs the packet */
+    SwrTrace(154);
+    /* 1.13.12: what CDD's boot-time presents look like (PresMask bits: 1 Blt, 2 Flip, 4 no list,
+     * 8 no source, 16 no dest, 32 dest primary, 64 source mapped, 128 source primary). */
+    {
+        static volatile LONG n;
+        static ULONG mask;
+        ULONG m2 = (p->Flags.Blt ? 1u : 0u) | (p->Flags.Flip ? 2u : 0u) | (p->pAllocationList ? 0u : 4u);
+        if (p->pAllocationList) {
+            PSWR_ALLOCATION s0 = (PSWR_ALLOCATION)p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+            PSWR_ALLOCATION d0 = (PSWR_ALLOCATION)p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+            m2 |= (s0 ? 0u : 8u) | (d0 ? 0u : 16u);
+            if (d0 && (d0->Data.Format & SWR_FMT_PRIMARY)) m2 |= 32u;
+            if (s0 && s0->Mdl) m2 |= 64u;
+            if (s0 && (s0->Data.Format & SWR_FMT_PRIMARY)) m2 |= 128u;
+            if (InterlockedIncrement(&n) % 25 == 1 && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                mask |= m2;
+                RegPutDword(L"PresMask", mask);
+                RegPutDword(L"PresLast", m2);
+                RegPutDword(L"PresFlags", p->Flags.Value);
+                RegPutDword(L"PresSrcSeg", p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].SegmentId);
+                RegPutDword(L"PresDstSeg", p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].SegmentId);
+                RegPutDword(L"PresSrcPa", p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].PhysicalAddress.LowPart);
+                if (s0) {
+                    RegPutDword(L"PresSrcW", s0->Data.Width);
+                    RegPutDword(L"PresSrcH", s0->Data.Height);
+                    RegPutDword(L"PresSrcFmt", (ULONG)s0->Data.Format);
+                    RegPutDword(L"PresSrcPitch", s0->Data.Pitch);
+                }
+                RegPutDword(L"PresRects", p->SubRectCnt);
+            }
+        }
+    }
+    /* 1.13.6/1.13.15: before DWM sends frames (boot animation, sign-in), CDD blts its GDI
+     * shadow surface to the primary: copy it to the panel with the CPU. */
+    if (p->Flags.Blt && p->pAllocationList && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        PSWR_ALLOCATION s0 = (PSWR_ALLOCATION)p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+        if (s0 && s0->Mdl) (VOID)SwdShadowShow(p->pAllocationList, FALSE);
+    }
+    return SwrPresent(hContext, p);
+}
+
+static DXGKDDI_SETPALETTE SwdSetPalette;
+static NTSTATUS SwdSetPalette(HANDLE hAdapter, const DXGKARG_SETPALETTE *p)
+{ UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static DXGKDDI_RECOMMENDVIDPNTOPOLOGY SwdRecommendVidPnTopology;
+static NTSTATUS SwdRecommendVidPnTopology(HANDLE hAdapter, const DXGKARG_RECOMMENDVIDPNTOPOLOGY *p)
+{ UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY; }
+
+static DXGKDDI_GETSCANLINE SwdGetScanLine;
+static NTSTATUS SwdGetScanLine(HANDLE hAdapter, DXGKARG_GETSCANLINE *p)
+{ UNREFERENCED_PARAMETER(hAdapter); UNREFERENCED_PARAMETER(p); return STATUS_NOT_SUPPORTED; }
+
+static NTSTATUS SwdInitializeFull(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    DRIVER_INITIALIZATION_DATA init;
+    SwrInitPath();
+    KeInitializeGuardedMutex(&gSwrScanLock);   /* 1.13.7 */
+    RtlZeroMemory(&init, sizeof(init));
+    init.Version = DXGKDDI_INTERFACE_VERSION;
+    init.DxgkDdiAddDevice = SwdAddDevice;
+    init.DxgkDdiStartDevice = SwdStartDevice;
+    init.DxgkDdiStopDevice = SwdStopDevice;
+    init.DxgkDdiRemoveDevice = SwdRemoveDevice;
+    init.DxgkDdiDispatchIoRequest = SwdDispatchIoRequest;
+    init.DxgkDdiInterruptRoutine = SwdInterruptRoutine;
+    init.DxgkDdiDpcRoutine = SwdDpcRoutine;
+    init.DxgkDdiQueryChildRelations = SwdQueryChildRelations;
+    init.DxgkDdiQueryChildStatus = SwdQueryChildStatus;
+    init.DxgkDdiQueryDeviceDescriptor = SwdQueryDeviceDescriptor;
+    init.DxgkDdiSetPowerState = SwdSetPowerState;
+    init.DxgkDdiNotifyAcpiEvent = SwdNotifyAcpiEvent;
+    init.DxgkDdiResetDevice = SwdResetDevice;
+    init.DxgkDdiUnload = SwdUnload;
+    init.DxgkDdiQueryInterface = SwdQueryInterface;
+    init.DxgkDdiControlEtwLogging = SwdControlEtwLogging;
+    init.DxgkDdiQueryAdapterInfo = SwdQueryAdapterInfo;
+    init.DxgkDdiCreateDevice = SwrCreateDevice;
+    init.DxgkDdiCreateAllocation = SwrCreateAllocation;
+    init.DxgkDdiDestroyAllocation = SwrDestroyAllocation;
+    init.DxgkDdiDescribeAllocation = SwrDescribeAllocation;
+    init.DxgkDdiGetStandardAllocationDriverData = SwrGetStandardAllocationDriverData;
+    init.DxgkDdiPatch = SwrPatch;
+    init.DxgkDdiSubmitCommand = SwrSubmitCommand;
+    init.DxgkDdiPreemptCommand = SwrPreemptCommand;
+    init.DxgkDdiBuildPagingBuffer = SwrBuildPagingBuffer;
+    init.DxgkDdiSetPalette = SwdSetPalette;
+    init.DxgkDdiSetPointerPosition = SwdSetPointerPosition;
+    init.DxgkDdiSetPointerShape = SwdSetPointerShape;
+    init.DxgkDdiResetFromTimeout = SwrResetFromTimeout;
+    init.DxgkDdiRestartFromTimeout = SwrRestartFromTimeout;
+    init.DxgkDdiEscape = SwdEscape;
+    init.DxgkDdiCollectDbgInfo = SwrCollectDbgInfo;
+    init.DxgkDdiQueryCurrentFence = SwrQueryCurrentFence;
+    init.DxgkDdiIsSupportedVidPn = SwdIsSupportedVidPn;
+    init.DxgkDdiRecommendFunctionalVidPn = SwdRecommendFunctionalVidPn;
+    init.DxgkDdiEnumVidPnCofuncModality = SwdEnumVidPnCofuncModality;
+    init.DxgkDdiSetVidPnSourceAddress = SwdSetVidPnSourceAddress;
+    init.DxgkDdiSetVidPnSourceVisibility = SwdSetVidPnSourceVisibility;
+    init.DxgkDdiCommitVidPn = SwdCommitVidPn;
+    init.DxgkDdiUpdateActiveVidPnPresentPath = SwdUpdateActiveVidPnPresentPath;
+    init.DxgkDdiRecommendMonitorModes = SwdRecommendMonitorModes;
+    init.DxgkDdiRecommendVidPnTopology = SwdRecommendVidPnTopology;
+    init.DxgkDdiGetScanLine = SwdGetScanLine;
+    init.DxgkDdiControlInterrupt = SwdControlInterrupt;
+    init.DxgkDdiCreateOverlay = NULL;
+    init.DxgkDdiDestroyDevice = SwrDestroyDevice;
+    init.DxgkDdiOpenAllocation = SwrOpenAllocation;
+    init.DxgkDdiCloseAllocation = SwrCloseAllocation;
+    init.DxgkDdiRender = SwrRender;
+    init.DxgkDdiPresent = SwdFullPresent;
+    init.DxgkDdiCreateContext = SwrCreateContext;
+    init.DxgkDdiDestroyContext = SwrDestroyContext;
+    init.DxgkDdiQueryVidPnHWCapability = SwdQueryVidPnHWCapability;
+    init.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = SwdStopAndRelease;
+    init.DxgkDdiSystemDisplayEnable = SwdSystemDisplayEnable;
+    init.DxgkDdiSystemDisplayWrite = SwdSystemDisplayWrite;
+    init.DxgkDdiGetNodeMetadata = SwrGetNodeMetadata;
+    return DxgkInitialize(DriverObject, RegistryPath, &init);
+}
 
 /* ------------------------------------------------------------ entry */
 
@@ -2809,7 +3639,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlInitUnicodeString(&gParamPath, gParamPathBuf);
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, gParamPathBuf);
     }
+    ExInitializePushLock(&gFrameGate);
+    SwdModeDecide();
     BuildEdid();
+    if (gModeNow) {
+        /* 1.13.0 (step 2a): GPU mode = full WDDM display + render adapter */
+        NTSTATUS fs = SwdInitializeFull(DriverObject, RegistryPath);
+        RegPutDword(L"FullInitStatus", (ULONG)fs);
+        RegFlushParams();
+        return fs;
+    }
 
     RtlZeroMemory(&init, sizeof(init));
     init.Version = DXGKDDI_INTERFACE_VERSION;
