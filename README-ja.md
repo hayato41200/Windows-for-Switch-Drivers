@@ -14,7 +14,7 @@ UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-fo
 | `tegra210i2c` | ACPI\SWOA0201 | R370 | I2C コントローラー（SpbCx）。I2C1 / I2C3 / I2C5 |
 | `switchbattery` | ACPI\SWOA0301 | R371（USB-C は R378、テレビは R440H、電源なしのアダプターは R444H） | バッテリー（battc）、USB-C の抜き差しに合わせた VBUS・充電の切り替え。1.0.0.7 から、DP Alt に対応したハブをつなぐと DP Alt Mode に入り、switchdisplay に知らせる。1.0.0.8 から、電源なしのアダプター（Switch が電気を送る側）でも入る。1.0.0.10 で、電池の電流・消費電力・残り容量を 10 秒ごとに記録する（電力の測定用） |
 | `switchfan` | ACPI\SWOA0401 | R372（明るさは R376） | 温度によるファンの制御、画面の明るさ、画面オフでのバックライトの消灯。1.0.0.3 から、コントロールセンターで手動にできる（再起動すると自動に戻る。68 ℃ 以上では手動でも 100%） |
-| `switchtouch` | ACPI\SWOA0501 | R373 | タッチパネル（VHF の HID マルチタッチ） |
+| `switchtouch` | ACPI\SWOA0501 | R373 | タッチパネル（VHF の HID マルチタッチ）。1.0.0.9 で、スクロールのあとに勝手にタップになる問題を直した |
 | `switchpwrbtn` | ACPI\SWOA0601 | R374 | 電源ボタン（VHF の HID）。1.0.2.0 から、Windows の再起動で hekate に戻り（reboot-to-payload、Erista）、シャットダウンで電源が切れる（MAX77620）。1.0.4.0 から、Windows の高速スタートアップを切っておき、「シャットダウン」が休止状態にならないようにする（残したいときは `switchpwrbtn\Parameters` の `FastStartup` = 1）。説明は `drivers/SwitchPowerButton`（[日本語](drivers/SwitchPowerButton/README-ja.md)・[English](drivers/SwitchPowerButton/README.md)） |
 | `switchcpu` | ACPI\SWOA0701 | R375 | CPU のクロックのプロファイル（614〜1766 MHz）、温度による制限。1.0.0.4 から、画面が消えている間は 614.4 MHz に下げる（`switchcpu\Parameters` の `ScreenOffLowPower` = 0 で止める） |
 | `switchrtc` | ACPI\SWOA0801 | R377 | 時計（MAX77620 の RTC を読み、ずれを覚えて時刻を合わせる） |
@@ -22,8 +22,8 @@ UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-fo
 | `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi。WPA2-Personal で接続、DHCP、インターネット接続、再起動後の自動接続。Wi-Fi 5（802.11ac）。速さは fast.com で下り約 55 Mbit/s・上り約 39 Mbit/s。本体の MAC アドレスを使う。ファームウェア `brcmfmac4356(A3)-pcie.bin/.txt` は各自で用意（動作確認済み 7.35.252.108） |
 | `switchaudio` | ACPI\SWOA0C01 | R403（R402 ならスピーカーだけ。hekate から起動するときは R445H 以降） | 音声。スピーカーとヘッドホンへの再生（PortCls WaveRT、48 kHz・16 ビット・ステレオ）。ヘッドホンを抜き差しすると自動で切り替わる。Windows に見える出力は「スピーカー」の1つで、音量も共通。マイクは無い。1.1.x で、USB-C のテレビへの出力「Digital Output」を別に加えた。テレビをつないでいるときだけ一覧に出る（Tegra の HDA、48 kHz・16 ビット・ステレオ。`switchdisplay` 1.6 が要る） |
 | `switchsensor` | ACPI\SWOA0901 | R379 | 傾きセンサー（画面の自動回転）。明るさセンサーは、この本体では見つからず使えていない |
-| `switchdisplay` | ACPI\SWOA0E01 | R408 | 内蔵パネルの表示（WDDM の表示専用ドライバー。Basic Display の代わり）。回転（設定と SwitchCenter の自動回転）。画面オフのときにパネルをスリープさせ、表示コントローラーも止める。入れ替えは次の起動のとき（`kits/Switch-Display`）。1.4.x で USB-C のテレビ出力。1.5.0 で、テレビが対応していれば 1920x1080 で出す。1.6.x で、テレビに音も送る（`switchaudio` 1.1 と組み合わせる）。1.7.0 で、テレビを2つ目の画面として使える（設定の「ディスプレイ」で、拡張・複製・テレビだけを選ぶ）。1.8.0 で、GPU のコピーエンジンで画面を送る道（`GpuPresent`）と、vblank で切り替えるダブルバッファ（`DoubleBuffer`）を足した（どちらも初期状態はオフ。コントロールセンターでオンにする）。1.10.1 で、ダブルバッファの 2 枚とも GPU から書けるメモリにした |
-| `switchgpu` | ACPI\SWOA0F01 | R447H | GPU（GM20B、Maxwell）。実験的で、初期状態はオフ。コントロールセンターの「画面」で「GPU で画面を描く」をオンにして再起動すると、画面の転送を GPU で行う。GPU を 10 秒使わないと電源を切り、必要になると入れ直す。GPU のファームウェア（linux-firmware の `nvidia/gm20b`）は各自で用意（配布しない）。アプリの描画（Direct3D・Vulkan）はまだ（開発中） |
+| `switchdisplay` | ACPI\SWOA0E01 | R408 | 内蔵パネルの表示（WDDM の表示専用ドライバー。Basic Display の代わり）。回転（設定と SwitchCenter の自動回転）。画面オフのときにパネルをスリープさせ、表示コントローラーも止める。入れ替えは次の起動のとき（`kits/Switch-Display`）。1.4.x で USB-C のテレビ出力。1.5.0 で、テレビが対応していれば 1920x1080 で出す。1.6.x で、テレビに音も送る（`switchaudio` 1.1 と組み合わせる）。1.7.0 で、テレビを2つ目の画面として使える（設定の「ディスプレイ」で、拡張・複製・テレビだけを選ぶ）。1.8.0 で、GPU のコピーエンジンで画面を送る道（`GpuPresent`）と、vblank で切り替えるダブルバッファ（`DoubleBuffer`）を足した（どちらも初期状態はオフ。コントロールセンターでオンにする）。1.10.1 で、ダブルバッファの 2 枚とも GPU から書けるメモリにした。1.13.43 で、デスクトップ全体を GPU で描く「GPU モード」を足した（初期状態はオフ。下の「GPU モード」） |
+| `switchgpu` | ACPI\SWOA0F01 | R447H | GPU（GM20B、Maxwell）。実験的で、初期状態はオフ。コントロールセンターの「画面」で「GPU で画面を描く」をオンにして再起動すると、画面の転送を GPU で行う。GPU を 10 秒使わないと電源を切り、必要になると入れ直す。GPU のファームウェア（linux-firmware の `nvidia/gm20b`）は各自で用意（配布しない）。0.23.13 から、GPU モードのデスクトップと ARM64 の Vulkan のアプリも GPU で描く（下の「GPU モード」）。入れ替えは次の起動のとき |
 | `swoadiag` | —（読み込んだときだけ） | — | USB（XUSB）のレジスタを読むだけの診断用 |
 | `nvtsdhc` | ACPI\NVDA0101 | —（SD のローダーがデバイスを足す） | Windows 11 を SD から起動するための SD ホスト（sdport）。SwitchPatcher が SD に入れる（`kits/Switch-Sd`）。起動できないときは、ブルースクリーンに診断用のコードを出す（下の「ブルースクリーンのストップコード」） |
 
@@ -36,37 +36,35 @@ UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-fo
   - 1920x1080 より大きい解像度（今のリンク、2 レーン・2.7 Gbps では 4K は送れない）
 - **切りたいとき:** `HKLM\SYSTEM\CurrentControlSet\Services\switchbattery\Parameters` の DWORD `DpAlt` = 0（DP Alt Mode に入らない）、`switchdisplay\Parameters` の `TvHotplug` = 0（抜き差しの処理をしない）、`TvMirror` = 0（テレビに写さない）。1.7.0 より前のように、画面を1つにしてテレビには同じ画面を写すだけにするときは `TvExtend` = 0（`kits/Switch-Display` の `ExtendOff.cmd`）。テレビの音だけ切るときは、`switchdisplay\Parameters` の `TvAudio` = 0、または `switchaudio\Parameters` の `TvAudioOff` = 1。
 
-## GPU で描くデスクトップ（開発中、リリースには入っていません）
+## GPU モード（実験的、初期状態はオフ）
 
-デスクトップとアプリを、CPU ではなく GM20B（GPU）で描けるようにしています。いまは試験用のキット（`kits/Switch-Render`）だけで動き、リリースにはまだ入っていません。
+drivers-2026.12.21 から、デスクトップ全体を CPU ではなく Switch の GPU（GM20B）で描けます。
 
-しくみ：
-- DWM が、`switchrender`（WDDM のレンダーアダプター）と `swrumd`（Direct3D 11 → DXVK → NVK）を通して、GM20B でデスクトップを組み立てます。
-- 間接ディスプレイ（`SwitchIdd`）が、組み立てたフレームを `switchdisplay` に渡します。
-- GPU のコピー機能が、そのフレームをパネルに送ります。
-- 許可リストにあるアプリ（いまはエクスプローラーとペイント）も GPU で描きます。ほかのアプリは、これまでどおり CPU（WARP）で描きます。
+**使い方：**
+1. 自分の Switchroot Linux から、GPU のファームウェア（`nvidia/gm20b`）を用意して入れる（下の「ファームウェア」）。
+2. コントロールセンターの「画面」で、「GPU で画面を描く」と「GPU モード（実験的）」をオンにする。
+3. Windows を再起動する。
 
-Switch 実機での計測（Windows 11 23H2、2026 年 12 月）：
+GPU モードで起動できなかったときは、次の起動で自動的に今までの表示に戻ります。
 
-| | CPU で描く（いまのリリース） | GPU で描く（試験キット 0.26.27） |
-|---|---|---|
-| パネルのデスクトップ | 60 Hz。DWM が CPU で組み立てる | 56〜58 fps（try-0281：120 秒の平均 56.4 fps、GPU の故障なし、DWM の再起動なし） |
-| ウィンドウが動いているときの DWM の CPU 使用率 | CPU 全体の 15〜22% | 約 12%（組み立ての処理そのものは GPU） |
-| ウィンドウを動かす、デスクトップで範囲を選ぶ | 滑らか | 滑らか |
-| エクスプローラーのスクロール、ペイントでの描画 | カクつく（アプリが CPU で描く） | 滑らか（実際に触って確認、apps-0284。エクスプローラーのスレッドはほとんど待っているだけ） |
+**GPU で描くもの：**
 
-GPU デスクトップの速さの移り変わり（パネルの fps）：
-1. 最初に動いた版：約 8〜11 fps
-2. `switchgpu` 0.23.4：28 fps。DWM の GPU フォールトを、ゼロのページを置いて止めた
-3. `switchdisplay` 1.11.5：32 fps。フレームを GPU のコピー機能で送るようにした
-4. `swrumd` 0.25.0：57〜58 fps。ログファイルの書き方を直した（DWM の present スレッドの時間の約 20% を使っていた）
+| | 描く場所 |
+|---|---|
+| デスクトップの合成（本体の画面とテレビ）、エクスプローラー | GPU |
+| ARM64 の Vulkan のアプリ | GPU |
+| ほかの Direct3D のアプリ | CPU（今までと同じ） |
+| x64 のアプリ用と OpenGL 用のファイル | 今のリリースには入っていない |
 
-わかっている問題：
-- スタートメニューや右クリックメニューの、すりガラス風（アクリル）の背景が、ときどき透明になったり暗くなったりする
-- GPU デスクトップのとき、タッチが見えていない方の画面に当たる
-- 毎回、始まってから約 30 秒は遅い
+**しくみ：** `switchdisplay` が、表示と描画の両方を受け持つ 1 つの WDDM ドライバーとして動きます。DWM の Direct3D 11 の命令は `swrumd` → DXVK → NVK（Mesa）と渡り、`switchgpu` が GM20B で実行します。必要な部品は `switchdisplay` に入っているので、別の zip は要りません。
 
-予定：これらを直してから、SwitchCenter に「GPU で描く（試験的）」のスイッチを付けます。
+**わかっている問題：**
+- まれにブルースクリーンや画面の停止が起きる可能性がある。作業は保存してから使う。
+- 「複製」（本体とテレビに同じ画面）は使えないことがある。拡張か、テレビだけの表示を使う。
+- テレビのアダプターを挿したまま再起動すると、UEFI で止まることがある。再起動の前に抜く。
+- タスクマネージャーに GPU の使用率は出ない（ドライバーが WDDM 1.3 のため）。描画には影響しない。
+
+**予定：** 安定性と速さの改善、ほかの Direct3D のアプリの GPU 対応、コントロールセンターでの GPU の使用率の表示、純正ドックに挿したときにテレビだけへ映す機能。
 
 ## 動作を確かめた OS
 
@@ -121,7 +119,7 @@ Switch の上で動くアプリ（.NET 8、WinForms、ARM64）。0.11.0 から�
 
 - **概要:** 主な状態の数値と、5 分間のグラフ
 - **パフォーマンス:** CPU のプロファイル、ファンの自動・手動
-- **画面:** 明るさ、自動回転、GPU（実験的）のオン・オフ
+- **画面:** 明るさ、自動回転、GPU（実験的）と GPU モード（実験的）のオン・オフ
 - **電源:** 電池と USB-C の状態、電源の設定
 - **ドライバー:** 入っているドライバーの一覧、ドライバー・コントロールセンター・UEFI の更新（OTA）、ファームウェアの取り込み
 - **記録:** 動作の記録
@@ -132,7 +130,7 @@ Switch の SD を PC に挿して、SD の Windows にドライバー、テス�
 - **入手:** リリースの `SwitchPatcher-<版>-x64.zip`
 - **使い方:** `kits/Switch-Patcher/README-ja.md`
 - **設計:** `docs/Design-SwitchPatcher-ja.md`
-- **状態:** 0.7.0 から、6 つのステップのウィザード（はじめに → SD カード → すること → 入れるもの → hekate → 確認と開始）。本物の SD と Switch では、0.6.1 で Windows 11 23H2 の新しい SD を作り、起動するところまで確かめた。0.7.0 の見た目は PC で確かめたが、0.7.0 で SD に書き込むことはまだ確かめていない。
+- **状態:** 0.7.0 から、6 つのステップのウィザード（はじめに → SD カード → すること → 入れるもの → hekate → 確認と開始）。本物の SD と Switch では、0.6.1 で Windows 11 23H2 の新しい SD を作り、起動するところまで確かめた。0.7.2 からは、毎回「はじめに」から始まる。0.7.2 で SD に書き込むことは、まだ確かめていない。
 
 ## ブルースクリーンのストップコード
 
@@ -207,7 +205,7 @@ GitHub CLI（`gh auth login` 済み）があれば、`-Publish` を付けると�
 
 使い方: コントロールセンターの「ドライバー」タブで「更新を確認」→ 青い行（更新できるもの）を見て「更新する」。コントロールセンター v0.5.0 以降で使える。
 
-GPIO と I2C は、ほかのドライバーが使っているので、その場では入れ替えない。Windows に登録して、次に起動したときに入れ替える（v0.5.1 以降）。
+GPIO と I2C（ほかのドライバーが使っている）、画面、GPU のドライバーは、その場では入れ替えない。Windows に登録して、次に起動したときに入れ替える（v0.5.1 以降）。
 
 コントロールセンター自身も、新しい版があれば同じタブから更新できる（v0.5.1 以降）。ZIP の SHA-256 を確かめてから、自分を上書きして起動し直す。
 

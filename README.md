@@ -14,7 +14,7 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 | `tegra210i2c` | ACPI\SWOA0201 | R370 | I2C controller (SpbCx). I2C1 / I2C3 / I2C5 |
 | `switchbattery` | ACPI\SWOA0301 | R371 (USB-C: R378, TV: R440H, unpowered adapters: R444H) | Battery (battc); switches VBUS and charging when a USB-C device is plugged in or removed. Since 1.0.0.7 it enters DP Alt Mode when a DP Alt hub is plugged in and tells switchdisplay; since 1.0.0.8 also with unpowered adapters (the Switch powers VBUS). 1.0.0.10 logs battery current, power and remaining capacity every 10 s (for power measurements) |
 | `switchfan` | ACPI\SWOA0401 | R372 (brightness: R376) | Fan control by temperature, screen brightness, backlight off when the screen turns off. Since 1.0.0.3 the fan can be set by hand in the control center (back to automatic at every restart; 100 % at 68 °C or more even in manual) |
-| `switchtouch` | ACPI\SWOA0501 | R373 | Touch screen (VHF HID multi-touch) |
+| `switchtouch` | ACPI\SWOA0501 | R373 | Touch screen (VHF HID multi-touch). 1.0.0.9: a scroll no longer ends in an unwanted tap |
 | `switchpwrbtn` | ACPI\SWOA0601 | R374 | Power button (VHF HID). Since 1.0.2.0 a Windows restart returns to hekate (reboot-to-payload, Erista) and shut down powers the console off (MAX77620). Since 1.0.4.0 it keeps Windows fast startup off so Shut down is not a hybrid hibernate (`FastStartup` = 1 under `switchpwrbtn\Parameters` leaves it alone). Details: `drivers/SwitchPowerButton` ([English](drivers/SwitchPowerButton/README.md), [日本語](drivers/SwitchPowerButton/README-ja.md)) |
 | `switchcpu` | ACPI\SWOA0701 | R375 | CPU clock profiles (614–1766 MHz), thermal limits. Since 1.0.0.4 the CPU drops to 614.4 MHz while the screen is off (`ScreenOffLowPower` = 0 under `switchcpu\Parameters` turns this off) |
 | `switchrtc` | ACPI\SWOA0801 | R377 | Clock (reads the MAX77620 RTC, remembers the offset and sets the time) |
@@ -22,8 +22,8 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 | `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi. WPA2-Personal, DHCP, internet access, reconnects after a restart. Wi-Fi 5 (802.11ac). About 55 Mbit/s down, 39 Mbit/s up on fast.com. Uses the console's own MAC address. Bring your own firmware `brcmfmac4356(A3)-pcie.bin/.txt` (tested with 7.35.252.108) |
 | `switchaudio` | ACPI\SWOA0C01 | R403 (R402: speaker only; R445H or later on the hekate chain) | Audio playback to the speakers and headphones (PortCls WaveRT, 48 kHz, 16-bit, stereo). Switches automatically when headphones are plugged in or removed. Windows sees one output, "Speakers", with one volume. No microphone. 1.1.x: a second output for the TV over USB-C, "Digital Output", listed only while the TV is connected (Tegra HDA, 48 kHz 16-bit stereo; needs `switchdisplay` 1.6) |
 | `switchsensor` | ACPI\SWOA0901 | R379 | Tilt sensor (automatic screen rotation). The light sensor was not found on this unit and is not used |
-| `switchdisplay` | ACPI\SWOA0E01 | R408 | Built-in panel (WDDM display-only driver, replaces Basic Display). Rotation (Settings and SwitchCenter auto-rotate). Puts the panel to sleep and stops the display controller when the screen turns off. Replaced at the next boot (`kits/Switch-Display`). 1.4.x: TV output over USB-C. 1.5.0: 1920x1080 when the TV takes it. 1.6.x: sound to the TV (with `switchaudio` 1.1). 1.7.0: the TV is a second display (Extend, Duplicate or TV only, in Settings > Display). 1.8.0: presents through the GPU copy engine (`GpuPresent`) and double buffering with flips at vblank (`DoubleBuffer`), both off by default and turned on in the control center. 1.10.1: both double-buffer surfaces are GPU-writable |
-| `switchgpu` | ACPI\SWOA0F01 | R447H | GPU (GM20B, Maxwell). Experimental, off by default. Turn on "Draw the screen with the GPU" under Display in the control center and restart: screen presents then go through the GPU. The GPU powers off after 10 s idle and back on when needed. Bring your own GPU firmware (linux-firmware `nvidia/gm20b`, not distributed). App drawing (Direct3D, Vulkan) is not there yet (in development) |
+| `switchdisplay` | ACPI\SWOA0E01 | R408 | Built-in panel (WDDM display-only driver, replaces Basic Display). Rotation (Settings and SwitchCenter auto-rotate). Puts the panel to sleep and stops the display controller when the screen turns off. Replaced at the next boot (`kits/Switch-Display`). 1.4.x: TV output over USB-C. 1.5.0: 1920x1080 when the TV takes it. 1.6.x: sound to the TV (with `switchaudio` 1.1). 1.7.0: the TV is a second display (Extend, Duplicate or TV only, in Settings > Display). 1.8.0: presents through the GPU copy engine (`GpuPresent`) and double buffering with flips at vblank (`DoubleBuffer`), both off by default and turned on in the control center. 1.10.1: both double-buffer surfaces are GPU-writable. 1.13.43: "GPU mode", which draws the whole desktop on the GPU (off by default; see "GPU mode" below) |
+| `switchgpu` | ACPI\SWOA0F01 | R447H | GPU (GM20B, Maxwell). Experimental, off by default. Turn on "Draw the screen with the GPU" under Display in the control center and restart: screen presents then go through the GPU. The GPU powers off after 10 s idle and back on when needed. Bring your own GPU firmware (linux-firmware `nvidia/gm20b`, not distributed). Since 0.23.13 the GPU mode desktop and ARM64 Vulkan programs run on the GPU too (see "GPU mode" below). Replaced at the next boot |
 | `swoadiag` | — (only while loaded) | — | Diagnostic: reads the USB (XUSB) registers |
 | `nvtsdhc` | ACPI\NVDA0101 | — (the SD loader adds the device) | SD host (sdport) for booting Windows 11 from SD. SwitchPatcher puts it on the SD (`kits/Switch-Sd`). If boot fails it shows a diagnostic code on a blue screen (see "Blue screen stop codes" below) |
 
@@ -34,22 +34,35 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 - **Planned:** a check with the official Nintendo dock; modes above 1920x1080 (the current link, two lanes at 2.7 Gbps, cannot carry 4K).
 - **Turning it off:** DWORD `DpAlt` = 0 under `HKLM\SYSTEM\CurrentControlSet\Services\switchbattery\Parameters` (no DP Alt Mode), `TvHotplug` = 0 or `TvMirror` = 0 under `switchdisplay\Parameters`; one display that always mirrors to the TV, as before 1.7.0: `TvExtend` = 0 (`ExtendOff.cmd` in `kits/Switch-Display`); TV sound only: `TvAudio` = 0 under `switchdisplay\Parameters`, or `TvAudioOff` = 1 under `switchaudio\Parameters`.
 
-## GPU desktop (in development, not in a release)
+## GPU mode (experimental, off by default)
 
-The desktop and apps can be drawn on the GM20B instead of the CPU. This is in the test kits only (`kits/Switch-Render`), not in a release yet. How it works: DWM composes the desktop on the GM20B through `switchrender` (WDDM render adapter) and `swrumd` (Direct3D 11 -> DXVK -> NVK), an indirect display (`SwitchIdd`) hands each frame to `switchdisplay`, and the GPU copy engine puts it on the panel. Apps on the allow list (so far File Explorer and Paint) draw on the GPU too; the others still draw on the CPU (WARP).
+Since drivers-2026.12.21 the whole desktop can be drawn on the Switch's GPU (GM20B) instead of the CPU.
 
-Measured on the Switch (Windows 11 23H2, December 2026):
+**How to use it:**
+1. Get the GPU firmware (`nvidia/gm20b`) from your own Switchroot Linux and add it (see "Firmware" below).
+2. On the control center's Display page, turn on "Draw the screen with the GPU" and "GPU mode (experimental)".
+3. Restart Windows.
 
-| | CPU drawing (today's release) | GPU drawing (test kit 0.26.27) |
-|---|---|---|
-| Desktop on the panel | 60 Hz, composed by DWM on the CPU | 56-58 fps (try-0281: 56.4 fps average over 120 s, no GPU faults, DWM never restarted) |
-| DWM's CPU use while a window animates | 15-22 % of the CPU | about 12 % (the composing itself runs on the GPU) |
-| Moving windows, selecting on the desktop | smooth | smooth |
-| Scrolling in File Explorer, drawing in Paint | stutters (the app draws on the CPU) | smooth (hands-on, apps-0284; File Explorer's threads are almost idle) |
+If Windows cannot start in GPU mode, the next start goes back to the usual drawing by itself.
 
-How the GPU desktop got there (panel frames per second): first working version about 8-11 fps -> 28 fps (DWM's GPU faults fixed with a zero page, `switchgpu` 0.23.4) -> 32 fps (frames copied by the GPU copy engine, `switchdisplay` 1.11.5) -> 57-58 fps (`swrumd` 0.25.0: the log file had taken about 20 % of DWM's present thread).
+**What the GPU draws:**
 
-Known problems: the acrylic (blurred) background of the Start menu and of context menus is sometimes transparent or dark; touch goes to the hidden display while the GPU desktop is on; the start of each run is slow for about 30 s. Planned: fix these, then an "experimental GPU drawing" switch in SwitchCenter.
+| | Drawn on |
+|---|---|
+| The desktop (built-in panel and TV) and File Explorer | GPU |
+| ARM64 Vulkan programs | GPU |
+| Other Direct3D programs | CPU, as before |
+| The files for x64 and OpenGL programs | not in the current release |
+
+**How it works:** `switchdisplay` runs as one WDDM driver for both display and rendering. DWM's Direct3D 11 calls go through `swrumd` -> DXVK -> NVK (Mesa), and `switchgpu` runs them on the GM20B. All the parts are in `switchdisplay`; no separate zip is needed.
+
+**Known problems:**
+- A blue screen or a frozen screen is possible, so save your work first.
+- "Duplicate" (the same picture on the panel and the TV) may not work. Use Extend or the TV only.
+- A restart with the TV adapter plugged in can hang in the UEFI. Unplug it before restarting.
+- Task Manager does not show the GPU usage (the driver is WDDM 1.3). Drawing is not affected.
+
+**Planned:** a faster and more stable GPU mode, the GPU for other Direct3D programs, the GPU usage in the control center, and TV-only output in the official dock.
 
 ## Tested OS
 
@@ -104,7 +117,7 @@ The app on the Switch (.NET 8, WinForms, ARM64). Since 0.11.0 it has a light loo
 
 - **Overview:** the main readings, with 5-minute graphs
 - **Performance:** CPU profile, automatic or manual fan
-- **Display:** brightness, auto-rotation, GPU (experimental) on/off
+- **Display:** brightness, auto-rotation, GPU (experimental) and GPU mode (experimental) on/off
 - **Power:** battery and USB-C state, power settings
 - **Drivers:** installed drivers, over-the-air updates of the drivers, the control center and the UEFI, firmware import
 - **Log:** activity log
@@ -115,7 +128,7 @@ Put the Switch's SD in a PC, and SwitchPatcher installs the drivers, test mode a
 - **Get it:** `SwitchPatcher-<version>-x64.zip` in the releases
 - **How to use:** `kits/Switch-Patcher/README-ja.md` (Japanese)
 - **Design:** `docs/Design-SwitchPatcher-ja.md` (Japanese)
-- **Status:** since 0.7.0 a 6-step wizard (Before you start, SD card, What to do, What to add, hekate, Check and start). On a real SD and Switch, 0.6.1 made a new Windows 11 23H2 SD that boots. The 0.7.0 screens were checked on a PC; writing an SD with 0.7.0 is not tested yet.
+- **Status:** since 0.7.0 a 6-step wizard (Before you start, SD card, What to do, What to add, hekate, Check and start). On a real SD and Switch, 0.6.1 made a new Windows 11 23H2 SD that boots. Since 0.7.2 it always opens on "Before you start". Writing an SD with 0.7.2 is not tested yet.
 
 ## Blue screen stop codes
 
@@ -190,7 +203,7 @@ Installing asks for administrator approval first. The control center, restarted 
 
 How to use: in the control center's "Drivers" tab, "Check for updates" → look at the blue rows (updates available) → "Update". Available from control center v0.5.0.
 
-GPIO and I2C are not replaced on the spot, since the other drivers sit on them. They are registered with Windows and replaced at the next boot (v0.5.1 and later).
+GPIO and I2C (the other drivers sit on them), the display driver and the GPU driver are not replaced on the spot. They are registered with Windows and replaced at the next boot (v0.5.1 and later).
 
 The control center can update itself from the same tab when a new version exists (v0.5.1 and later). It checks the ZIP's SHA-256, overwrites itself and restarts.
 
