@@ -1232,6 +1232,25 @@ static VOID H3Info(PSWGPU_DEVICE Dev, struct swgpu_h3_info *I)
     }
 }
 
+/* Caller context; no GPU access, no VM for the handle. */
+static VOID H3Usage(struct swgpu_h3_usage *U)
+{
+    KIRQL irql;
+    RtlZeroMemory(U, sizeof(*U));
+    U->version = SWGPU_UAPI_VERSION;
+    U->driver_version = SWGPU_VERSION;
+    KeAcquireSpinLock(&g_Usage.Lock, &irql);
+    g_Usage.Wanted = KeQueryInterruptTime();
+    U->resident = g_Usage.Resident;
+    U->percent = g_Usage.Percent;
+    U->busy_us = g_Usage.BusyUs;
+    U->sampled_us = g_Usage.SampledUs;
+    U->samples = g_Usage.Samples;
+    U->skipped = g_Usage.Skipped;
+    KeReleaseSpinLock(&g_Usage.Lock, irql);
+    if (U->resident != 0u) U->gpc_khz = g_H3S.GpcKhz;
+}
+
 /* File cleanup (owning process or attached): contexts first, then memory. */
 static VOID H3CleanupFile(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F)
 {
@@ -1320,13 +1339,14 @@ static BOOLEAN H3CallerContext(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, WDFREQUEST R
     case SWGPU_IOCTL_H3_MEM_EXPORT: need = sizeof(struct swgpu_h3_mem_export); break;
     case SWGPU_IOCTL_H3_MEM_IMPORT: need = sizeof(struct swgpu_h3_mem_import); break;
     case SWGPU_IOCTL_H3_SHARE_META: need = sizeof(struct swgpu_h3_share_meta); break;
+    case SWGPU_IOCTL_H3_USAGE:      need = sizeof(struct swgpu_h3_usage); break;
     default: return FALSE;
     }
-    status = Code == SWGPU_IOCTL_H3_INFO ?
+    status = Code == SWGPU_IOCTL_H3_INFO || Code == SWGPU_IOCTL_H3_USAGE ?
         WdfRequestRetrieveOutputBuffer(Request, need, &buf, NULL) :
         WdfRequestRetrieveInputBuffer(Request, need, &buf, NULL);
     if (NT_SUCCESS(status) && Code != SWGPU_IOCTL_H3_INFO && Code != SWGPU_IOCTL_H3_MEM_FREE &&
-        Code != SWGPU_IOCTL_H3_MEM_SYNC)
+        Code != SWGPU_IOCTL_H3_MEM_SYNC && Code != SWGPU_IOCTL_H3_USAGE)
         status = WdfRequestRetrieveOutputBuffer(Request, need, &buf, NULL);   /* same system buffer */
     if (!NT_SUCCESS(status)) { WdfRequestComplete(Request, status); return TRUE; }
     switch (Code) {
@@ -1338,6 +1358,10 @@ static BOOLEAN H3CallerContext(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, WDFREQUEST R
             H1Unlock();
         }
         H3Info(Dev, (struct swgpu_h3_info *)buf);
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, need);
+        break;
+    case SWGPU_IOCTL_H3_USAGE:
+        H3Usage((struct swgpu_h3_usage *)buf);
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, need);
         break;
     case SWGPU_IOCTL_H3_MEM_ALLOC:
@@ -1458,7 +1482,8 @@ static VOID H1EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
     if (code != IOCTL_SWGPU_H1_ALLOC && code != IOCTL_SWGPU_H1_FREE && code != IOCTL_SWGPU_H1_INFO &&
         code != IOCTL_SWGPU_H2_WAIT && code != SWGPU_IOCTL_H3_INFO && code != SWGPU_IOCTL_H3_MEM_ALLOC &&
         code != SWGPU_IOCTL_H3_MEM_FREE && code != SWGPU_IOCTL_H3_WAIT && code != SWGPU_IOCTL_H3_MEM_SYNC &&
-        code != SWGPU_IOCTL_H3_MEM_EXPORT && code != SWGPU_IOCTL_H3_MEM_IMPORT && code != SWGPU_IOCTL_H3_SHARE_META) {
+        code != SWGPU_IOCTL_H3_MEM_EXPORT && code != SWGPU_IOCTL_H3_MEM_IMPORT && code != SWGPU_IOCTL_H3_SHARE_META &&
+        code != SWGPU_IOCTL_H3_USAGE) {
         status = WdfDeviceEnqueueRequest(Device, Request);
         if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
         return;

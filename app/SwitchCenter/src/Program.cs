@@ -9,6 +9,7 @@ namespace SwitchCenter
     static class Program
     {
         /// <param name="args">--open: show the control center window right away.
+        /// --quick-menu: show the quick menu right away.
         /// --install-drivers &lt;tag&gt; &lt;service,...&gt;: the elevated driver installer.
         /// --self-update &lt;folder&gt; &lt;pid&gt;: an unpacked new version replacing the one in folder.
         /// --wifi-firmware &lt;folder&gt;: the elevated copy of the user's Wi-Fi firmware files.
@@ -16,6 +17,7 @@ namespace SwitchCenter
         /// --update-sd-loader &lt;tag&gt;: the elevated SD loader (EFI\Boot\bootaa64.efi) update.
         /// --gpu on|off: the elevated GPU drawing switch (applies at the next restart).
         /// --gpu-desktop on|off: the elevated GPU mode switch (switchdisplay FullWanted, 0.15.0).
+        /// --joycon-auto on|off: the elevated switch for registering a Joy-Con that is put on the rail.
         /// --restart-to windows|menu: the elevated choice of where hekate goes after a restart.</param>
         [STAThread]
         static void Main(string[] args)
@@ -81,6 +83,12 @@ namespace SwitchCenter
                 Environment.ExitCode = GpuDesktop.Apply(args[1] == "on");
                 return;
             }
+            if (args.Length == 2 && args[0] == "--joycon-auto" && (args[1] == "on" || args[1] == "off"))
+            {
+                // Elevated Joy-Con registration switch (JoyCons.RunElevatedAsync).
+                Environment.ExitCode = JoyCons.Apply(args[1] == "on");
+                return;
+            }
             if (args.Length == 2 && args[0] == "--restart-to" && (args[1] == "windows" || args[1] == "menu"))
             {
                 // Elevated restart target (RestartTarget.RunElevatedAsync).
@@ -100,7 +108,7 @@ namespace SwitchCenter
             Application.SetHighDpiMode(HighDpiMode.SystemAware);
             Lang.Load();
             Updater.CleanUpdates();
-            Application.Run(new TrayApp(Array.IndexOf(args, "--open") >= 0));
+            Application.Run(new TrayApp(Array.IndexOf(args, "--open") >= 0, Array.IndexOf(args, "--quick-menu") >= 0));
         }
     }
 }

@@ -1048,6 +1048,7 @@ present:
             km = TestFile("C:\\Users\\Public\\swrumd-nokmflip.txt") == INVALID_FILE_ATTRIBUTES;
             Log("dxgi: kernel flips of the merged panel %s (swrumd-nokmflip.txt)", km ? "on" : "off");
         }
+        FeWakeMode(r);   /* 0.59.2 */
         if (!km) { KmTimes(n, tStart, tWaited, KmNow()); return S_OK; }
     }
     memset(&p, 0, sizeof(p));

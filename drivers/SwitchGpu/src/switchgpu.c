@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x0000170Du   /* 0.23.13: statistics once a minute (StatsMs); 0.23.12: statistics go to the registry from the 1 s timer, not on the frame path; 0.23.11: H3Wait pauses 0.5 ms on a high-resolution timer (H3WaitUs); 0.23.10: wait / L2 flush / gate / clock statistics (H3Stats), no behaviour change; 0.23.9: bind pte_kind bit 8 = volatile (L2 uncached) PTE; 0.23.8: CE copies (panel present, H1) flush L2 after completion is seen */
+#define SWGPU_VERSION      0x00001713u   /* 0.23.19: idle slowdown off as in nouveau; clock registers of a slow copy recorded; 0.23.18: the usage counters are put back 10 s after the last read; 0.23.17: after the first wake the panel copy polls, it does not sleep again; 0.23.16: panel copy waits 500 ms, not 45 ms, before the GPU is reset; 0.23.15: usage counters only while somebody reads them; 0.23.14: GPU usage (SWGPU_IOCTL_H3_USAGE); 0.23.13: statistics once a minute (StatsMs); 0.23.12: statistics go to the registry from the 1 s timer, not on the frame path; 0.23.11: H3Wait pauses 0.5 ms on a high-resolution timer (H3WaitUs); 0.23.10: wait / L2 flush / gate / clock statistics (H3Stats), no behaviour change; 0.23.9: bind pte_kind bit 8 = volatile (L2 uncached) PTE; 0.23.8: CE copies (panel present, H1) flush L2 after completion is seen */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u
@@ -8147,6 +8147,15 @@ static NTSTATUS StartResident(PSWGPU_DEVICE Dev)
         Trace(L"F2cResidentLockPolls", clock.LockPolls);
         Trace(L"F2cResidentRampPolls", clock.RampPolls);
         TraceDurable(L"F2cResidentClockResult", clock.Result);
+        {
+            /* 0.23.19: as nouveau gm20b_clk_init(): no idle slowdown (therm_clk_slowdown_r(0),
+             * idle_factor [21:16]). With it every GPU job could run ~16 times slower for minutes
+             * (2026-12-20: 2.8 -> 46 ms per DWM frame). Parameters IdleSlowdown=1 keeps it. */
+            Trace(L"G3IdleSlowBoot", Rd(Dev->Bar0, 0x020160u));
+            if (ReadParam(L"IdleSlowdown", 0u) == 0u)
+                (VOID)F2cUpdate(Dev, 0x020160u, 0x003F0000u, 0u);
+            Trace(L"G3IdleSlowNow", Rd(Dev->Bar0, 0x020160u));
+        }
         {
             /* Claude 0.7.0: enable the GPU interrupt sources only once the GPU is
              * resident. A failure leaves them off (E3 then reports it); the

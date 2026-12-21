@@ -174,6 +174,7 @@ namespace SwitchCenter
             r.AppendLine($"Switch Control Center {Application.ProductVersion}  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             r.AppendLine($"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.OSArchitecture}), runtime {RuntimeInformation.FrameworkDescription}");
             r.AppendLine($"CPU usage: {usage.Total}%  per core: {string.Join(" ", usage.PerCore)}  memory: {usage.MemoryUsedMb}/{usage.MemoryTotalMb} MB");
+            r.AppendLine(GpuUsage.Available ? $"GPU usage: {GpuUsage.Percent}%  running: {GpuUsage.Running}  clock: {GpuUsage.Khz} kHz" : "GPU usage: not available");
             PowerStatus ps = SystemInformation.PowerStatus;
             r.AppendLine($"Windows power status: {ps.PowerLineStatus}, {ps.BatteryChargeStatus}, {ps.BatteryLifePercent:P0}");
             r.AppendLine();

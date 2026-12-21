@@ -329,6 +329,12 @@ static BOOLEAN F2L2(PSWGPU_DEVICE Dev, ULONG (*writes)[3], PULONG Polls)
     return TRUE;
 }
 
+/* 0.23.16: copies that took longer than the old 45 ms limit (published by G3Publish). */
+static volatile LONG g_F2Slow, g_F2SlowMaxUs;
+/* 0.23.17: copies whose first wait ended without an interrupt / with one that came before the copy was done. */
+static volatile LONG g_F2NoIrq, g_F2EarlyIrq, g_F2IrqStuck;
+static ULONG g_F2NoIrqRegs[4];      /* the last time: PMC nonstall status, its enable, FIFO_INTR_0, copy already done */
+
 static VOID F2SampleWait(F2_RUN *Run, LARGE_INTEGER Start, LONGLONG Frequency, ULONG Polls)
 {
     ULONGLONG us = (ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - Start.QuadPart)
@@ -346,7 +352,10 @@ static NTSTATUS F2SubmitPlan(PSWGPU_DEVICE Dev, const SWGPU_BLIT_REQUEST *Req,
     const BOOLEAN batch = Repeat > 1u || SplitLines;
     const ULONG pushOff = batch ? F2_BENCH_PUSH_OFF : GR_VM_F1_PUSH_OFF;
     const ULONG pushBytes = batch ? F2_BENCH_PUSH_BYTES : PAGE_SIZE;
-    const ULONG waitMs = batch ? 2000u : 45u;
+    /* 0.23.16: 500 ms. The copy channel shares the GPU with the 3D channels, and at 45 ms a
+     * copy behind a long draw during Windows start was aborted: GPU reset, DWM's device lost,
+     * black screen (2026-12-20). A hung channel is still aborted, only later. */
+    const ULONG waitMs = batch ? 2000u : 500u;
     const ULONG launchCount = SplitLines ? Req->Rect[0].Rows : Req->Count * Repeat;
     const ULONG pushVa = GR_VM_GPU_VA + pushOff;
     const ULONG ceSemVa = pushVa + pushBytes - 32u, hostSemVa = ceSemVa + 16u;
@@ -422,12 +431,35 @@ static NTSTATUS F2SubmitPlan(PSWGPU_DEVICE Dev, const SWGPU_BLIT_REQUEST *Req,
         F2SampleWait(Run, start, freq.QuadPart, polls);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    if (useIrq) {
+    if (useIrq && batch) {
         timeout.QuadPart = -(LONGLONG)waitMs * 10000ll;
         if (KeWaitForSingleObject(&Dev->E3Event, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS)
             ++Run->IrqWakes;
     }
-    for (i = 0u; i < (batch ? 2000u : 1000u); ++i) {
+    for (i = 0u; !batch || i < 2000u; ++i) {
+        if (!batch && useIrq && i == 0u) {
+            /* 0.23.17: sleep once, then poll every 10 us (below). Another channel's interrupt can
+             * end this wait early and ours can merge with it: sleeping again (0.23.16) then cost
+             * a whole timer tick, up to 20 ms a copy. */
+            timeout.QuadPart = -50000ll;
+            if (KeWaitForSingleObject(&Dev->E3Event, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS)
+                ++Run->IrqWakes;
+            else {
+                ULONG fifo = Rd(Dev->Bar0, FIFO_INTR_0);
+                InterlockedIncrement(&g_F2NoIrq);
+                g_F2NoIrqRegs[0] = Rd(Dev->Bar0, PMC_INTR_STATUS_NONSTALL);
+                g_F2NoIrqRegs[1] = Rd(Dev->Bar0, PMC_INTR_EN_NONSTALL);
+                g_F2NoIrqRegs[2] = fifo;
+                g_F2NoIrqRegs[3] = Rd(Dev->Bar1Cpu, getOffset) == next;
+                /* Latched but not delivered for 5 ms: clear it (W1C, as the ISR does), so that
+                 * the next copy raises the line again. */
+                if (fifo & FIFO_INTR_0_CHANNEL_INTR) {
+                    Wr(Dev->Bar0, FIFO_INTR_0, FIFO_INTR_0_CHANNEL_INTR);
+                    InterlockedIncrement(&g_F2IrqStuck);
+                }
+            }
+        }
+        if (!batch && useIrq && i == 1u && Run->IrqWakes != 0u) InterlockedIncrement(&g_F2EarlyIrq);
         if (!F2L2(Dev, writes, &l2Polls)) {
             polls += l2Polls;
             status = STATUS_DEVICE_HARDWARE_ERROR;
@@ -448,10 +480,17 @@ static NTSTATUS F2SubmitPlan(PSWGPU_DEVICE Dev, const SWGPU_BLIT_REQUEST *Req,
         if (Rd(Dev->Bar0, 0x0000259Cu) ||
             KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart >= freq.QuadPart * waitMs / 1000)
             break;
-        if (batch) Ms(1u);
+        if (batch || i >= 1000u) Ms(1u);
         else Us(10u);
     }
     F2SampleWait(Run, start, freq.QuadPart, polls);
+    if (!batch) {
+        LONG us = (LONG)((KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart) * 1000000ll / freq.QuadPart);
+        if (us > 45000) {
+            InterlockedIncrement(&g_F2Slow);
+            if (us > g_F2SlowMaxUs) InterlockedExchange(&g_F2SlowMaxUs, us);   /* BlitGate held: one writer */
+        }
+    }
     return status;
 }
 
@@ -871,6 +910,15 @@ done:
     TraceDurable(L"F2Result", Out->Result);
 }
 
+/* 0.23.19: the clock and slowdown registers after a quick copy and after a slow one (BlitGate
+ * held, the GPU is on), to tell what makes the whole GPU slow. Read only. */
+static const ULONG g_G3ClkReg[] = {
+    0x137000u, 0x137004u, 0x13701Cu, 0x137100u, 0x137250u, 0x137340u,   /* GPCPLL, bypass, out */
+    0x020160u, 0x020050u, 0x020130u, 0x0202C0u, 0x0202C4u, 0x0203C0u,   /* slowdown, config, stepping */
+    0x020700u, 0x020704u, 0x020708u, 0x020798u, 0x020200u };            /* external events, gating */
+static ULONG g_G3Clk[2][RTL_NUMBER_OF(g_G3ClkReg)], g_G3ClkUs[2], g_G3ClkN[2];
+static volatile LONG g_G3ClkDue;
+
 /* Claude 0.15.0 (G3a): where a present's ~1 ms goes. Sums of microseconds
  * for map, submit + wait, finish (unmap), and bytes; flushed every 64. */
 static ULONGLONG g_G3Us[3], g_G3Bytes;
@@ -885,6 +933,23 @@ static VOID G3Publish(VOID)
     ULONG n = g_G3Count;
     if (InterlockedExchange(&g_G3PublishDue, 0) == 0 || n == 0u) return;
     Trace(L"G3Count", n);
+    Trace(L"G3Over8ms", g_G3ClkN[1]);
+    if (InterlockedExchange(&g_G3ClkDue, 0)) {
+        (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, SwGpuParamsPath, L"G3ClkFast", REG_BINARY, g_G3Clk[0], sizeof(g_G3Clk[0]));
+        (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, SwGpuParamsPath, L"G3ClkSlow", REG_BINARY, g_G3Clk[1], sizeof(g_G3Clk[1]));
+        Trace(L"G3ClkFastUs", g_G3ClkUs[0]);
+        Trace(L"G3ClkSlowUs", g_G3ClkUs[1]);
+    }
+    Trace(L"G3SlowCopies", (ULONG)g_F2Slow);
+    Trace(L"G3SlowMaxUs", (ULONG)g_F2SlowMaxUs);
+    Trace(L"G3NoIrq", (ULONG)g_F2NoIrq);
+    Trace(L"G3EarlyIrq", (ULONG)g_F2EarlyIrq);
+    Trace(L"G3IrqStuck", (ULONG)g_F2IrqStuck);
+    Trace(L"G3NoIrqPmc", g_F2NoIrqRegs[0]);
+    Trace(L"G3NoIrqEn", g_F2NoIrqRegs[1]);
+    Trace(L"G3NoIrqFifo", g_F2NoIrqRegs[2]);
+    Trace(L"G3NoIrqDone", g_F2NoIrqRegs[3]);
+    if (g_ResidentOwner != NULL) Trace(L"G3IsrCount", (ULONG)g_ResidentOwner->E3NonstallCount);
     Trace(L"G3MapAvgUs", (ULONG)(g_G3Us[0] / n));
     Trace(L"G3SubmitAvgUs", (ULONG)(g_G3Us[1] / n));
     Trace(L"G3FinishAvgUs", (ULONG)(g_G3Us[2] / n));
@@ -894,6 +959,18 @@ static VOID G3Publish(VOID)
     Trace(L"G3AvgKB", (ULONG)(g_G3Bytes / n / 1024u));
     Trace(L"G3SlotHits", g_G3SlotHits);
     Trace(L"G3SlotMisses", g_G3SlotMisses);
+}
+
+static VOID G3ClockSnapshot(PSWGPU_DEVICE Dev, ULONG Us)
+{
+    const ULONG slow = Us > 8000u ? 1u : 0u;
+    ULONG i;
+    if (!slow && Us > 2500u) return;
+    /* the first quick one and every 1024th; the first slow one and every 32nd */
+    if ((g_G3ClkN[slow]++ & (slow ? 31u : 1023u)) != 0u) return;
+    for (i = 0u; i < RTL_NUMBER_OF(g_G3ClkReg); ++i) g_G3Clk[slow][i] = Rd(Dev->Bar0, g_G3ClkReg[i]);
+    g_G3ClkUs[slow] = Us;
+    InterlockedExchange(&g_G3ClkDue, 1);
 }
 
 static VOID G3Account(const SWGPU_BLIT_REQUEST *Req, LARGE_INTEGER T0, LARGE_INTEGER T1,
@@ -953,7 +1030,10 @@ static NTSTATUS F3Present(PSWGPU_DEVICE Dev, const SWGPU_BLIT_REQUEST *Req)
     t2 = KeQueryPerformanceCounter(NULL);
     status = F2Finish(Dev, &run, status);
     t3 = KeQueryPerformanceCounter(NULL);
-    if (NT_SUCCESS(status)) G3Account(Req, t0, t1, t2, t3, freq.QuadPart);
+    if (NT_SUCCESS(status)) {
+        G3Account(Req, t0, t1, t2, t3, freq.QuadPart);
+        G3ClockSnapshot(Dev, (ULONG)((t2.QuadPart - t1.QuadPart) * 1000000ll / freq.QuadPart));
+    }
     Dev->BlitLastWaitUs = run.MaxWaitUs;
     Dev->BlitLastPolls = run.MaxPolls + run.MapPolls + run.UnmapPolls + run.AbortPolls;
     return status;

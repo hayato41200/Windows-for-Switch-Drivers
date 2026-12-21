@@ -1,0 +1,81 @@
+;
+; switchjoy.inf - Joy-Con on the rails of the Nintendo Switch (UART-B right, UART-C left)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = switchjoy.cat
+DriverVer   = 12/21/2026,0.6.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+SwJoy_SvcCopy  = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+switchjoy.sys = 1
+switchjoysvc.exe = 1
+
+[Manufacturer]
+%Mfg% = Std, NTarm64
+
+[Std.NTarm64]
+%DeviceDesc% = SwJoy_Inst, ACPI\NVDA0100
+
+[SwJoy_Inst.NT]
+CopyFiles = SwJoy_Copy, SwJoy_SvcCopy
+
+[SwJoy_Copy]
+switchjoy.sys
+
+[SwJoy_SvcCopy]
+switchjoysvc.exe
+
+[SwJoy_Inst.NT.HW]
+AddReg = SwJoy_HwReg
+
+; The gamepad is a virtual HID device (VHF): vhf.sys sits below this driver.
+[SwJoy_HwReg]
+HKR,,"LowerFilters",0x00010000,"vhf"
+; XInput programs run as normal users, some of them in an app container (Store apps).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)(A;;GRGW;;;AC)"
+
+[SwJoy_Inst.NT.Services]
+AddService = switchjoy, 0x00000002, SwJoy_Service
+; registers a Joy-Con with Bluetooth when it is put on the rail; 0x800 = start it now
+AddService = switchjoysvc, 0x00000800, SwJoy_UserService
+
+[SwJoy_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\switchjoy.sys
+
+[SwJoy_UserService]
+DisplayName   = %UserServiceDesc%
+Description   = %UserServiceText%
+ServiceType   = 0x10
+StartType     = 2
+ErrorControl  = 1
+ServiceBinary = %13%\switchjoysvc.exe
+
+[SwJoy_Inst.NT.Wdf]
+KmdfService = switchjoy, SwJoy_WdfSection
+
+[SwJoy_WdfSection]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Mfg         = "SwitchWOA"
+DiskName    = "SwitchWOA Joy-Con"
+DeviceDesc  = "Nintendo Switch Joy-Con rails"
+ServiceDesc = "Nintendo Switch Joy-Con rails"
+UserServiceDesc = "SwitchWOA Joy-Con wireless"
+UserServiceText = "Registers a Joy-Con with Bluetooth when it is put on the rail, and makes it part of the gamepad while it is wireless."

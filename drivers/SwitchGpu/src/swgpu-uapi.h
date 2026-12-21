@@ -43,6 +43,9 @@
 #define SWGPU_IOCTL_H3_MEM_EXPORT    SWGPU_IOCTL(0x819)   /* 0x22E064 */
 #define SWGPU_IOCTL_H3_MEM_IMPORT    SWGPU_IOCTL(0x81A)   /* 0x22E068 */
 #define SWGPU_IOCTL_H3_SHARE_META    SWGPU_IOCTL(0x81B)   /* 0x22E06C */
+/* Driver 0.23.14: how busy the GPU is. Only copies counters the driver's
+ * one-second timer keeps; never wakes a GPU that is powered off. */
+#define SWGPU_IOCTL_H3_USAGE         SWGPU_IOCTL(0x81C)   /* 0x22E070 */
 #define SWGPU_H3_META_MAX    256u
 #define SWGPU_H3_META_SET    1u
 #define SWGPU_H3_META_GET    2u
@@ -68,6 +71,20 @@ struct swgpu_h3_info {             /* out */
    uint64_t timestamp;             /* PTIMER ns, or 0 if the GPU is off */
    uint32_t cls_3d, cls_compute, cls_copy, cls_2d, cls_m2mf;
    uint32_t reserved[7];
+};
+
+/* Usage between two reads = delta busy_us / delta sampled_us. */
+struct swgpu_h3_usage {            /* out */
+   uint32_t version;
+   uint32_t driver_version;
+   uint32_t resident;              /* GPU powered and running */
+   uint32_t percent;               /* the last one-second sample, 0-100 */
+   uint64_t busy_us;               /* graphics or copy engine busy, since the driver started */
+   uint64_t sampled_us;            /* time covered so far, powered-off time included */
+   uint32_t gpc_khz;               /* 0 = powered off or not read yet */
+   uint32_t samples;
+   uint32_t skipped;               /* ticks without a usable sample */
+   uint32_t reserved[5];
 };
 
 struct swgpu_h3_mem_alloc {        /* in/out */

@@ -47,6 +47,14 @@ namespace SwitchCenter
         readonly Timer timer = new Timer { Interval = 2000 };
         readonly SystemUsage usage = new SystemUsage();
         MainForm window;
+        // 0.17.0: quick menu over the running app (hold HOME)
+        readonly ToolStripMenuItem quickOpen = new ToolStripMenuItem();
+        readonly ToolStripMenuItem quickHome = new ToolStripMenuItem();
+        readonly QuickMenu quick;
+        readonly QuickMenuInput quickInput;
+        // 0.18.0: notices at the top of the screen
+        readonly NoticeForm notices = new NoticeForm();
+        readonly NoticeWatch noticeWatch;
         ToolStripMenuItem[] profileItems = Array.Empty<ToolStripMenuItem>();
         // 0.13.0: automatic CPU clock (switchcpu 1.0.0.5)
         readonly ToolStripMenuItem autoItem = new ToolStripMenuItem();
@@ -57,12 +65,32 @@ namespace SwitchCenter
         string iconKey = "";
         bool restored;
 
-        public TrayApp(bool openWindowAtStart)
+        public TrayApp(bool openWindowAtStart, bool openQuickMenuAtStart)
         {
+            quick = new QuickMenu(new QuickMenuHost
+            {
+                OpenCenter = OpenWindow,
+                SetBrightness = percent =>
+                {
+                    if (auto.AutoBrightness) auto.AutoBrightness = false;     // a manual choice turns the automatic one off
+                    try { Backlight.Set(Backlight.PercentToLevel(percent)); return true; }
+                    catch (Win32Exception) { return false; }
+                },
+                ChooseProfile = ChooseProfile,
+                Profiles = () => profiles,
+                ProfileName = ProfileName,
+                Auto = auto,
+                Usage = usage,
+            });
+            quickInput = new QuickMenuInput(quick);
+            notices.Below = () => quick.Visible ? quick.Bottom : 0;
+            noticeWatch = new NoticeWatch(notices);
+            quickOpen.Click += (_, _) => quick.Open();
+            quickHome.Click += (_, _) => QuickMenuItems.HoldHome = !QuickMenuItems.HoldHome;
             startup.Click += (_, _) => SetStartup(!startup.Checked);
             autoBrightness.Click += (_, _) => auto.AutoBrightness = !auto.AutoBrightness;
             autoRotate.Click += (_, _) => auto.AutoRotate = !auto.AutoRotate;
-            menu.Opening += (_, _) => { RefreshCpu(); RefreshBrightness(); };
+            menu.Opening += (_, _) => { RefreshCpu(); RefreshBrightness(); quickHome.Checked = QuickMenuItems.HoldHome; };
             tray.ContextMenuStrip = menu;
             tray.MouseUp += (_, e) =>
             {
@@ -84,16 +112,18 @@ namespace SwitchCenter
             window = NewWindow(); // created hidden so the chart collects history
             BuildMenu();
             tray.Visible = true;
-            timer.Tick += (_, _) => { usage.Sample(); RefreshCpu(); };
+            timer.Tick += (_, _) => { usage.Sample(); GpuUsage.Sample(); RefreshCpu(); };
             timer.Start();
             // Application.Exit (the control center updating itself) skips ExitThreadCore; do not leave a dead icon.
             Application.ApplicationExit += (_, _) => tray.Visible = false;
             usage.Sample();
+            GpuUsage.Sample();
             RefreshCpu();
             if (openWindowAtStart) OpenWindow();
+            if (openQuickMenuAtStart) quick.Open();
         }
 
-        MainForm NewWindow() => new MainForm(ChooseProfile, usage, auto, ChangeLanguage) { ChooseAutoMax = SetAutoMax, GetAutoMax = () => AutoMax };
+        MainForm NewWindow() => new MainForm(ChooseProfile, usage, auto, ChangeLanguage) { ChooseAutoMax = SetAutoMax, GetAutoMax = () => AutoMax, OpenQuickMenu = () => quick.Open(), ShowNotice = notices.Post };
 
         /// <summary>The highest profile the automatic mode may use (HKCU, default: profile 3, 1420.8 MHz).</summary>
         int AutoMax
@@ -150,7 +180,10 @@ namespace SwitchCenter
             startup.Text = T("ログイン時に起動", "Start at login");
             autoBrightness.Text = T("明るさを自動で調整", "Automatic brightness");
             autoRotate.Text = T("画面を自動で回転", "Automatic rotation");
+            quickOpen.Text = T("クイックメニューを開く", "Open quick menu");
+            quickHome.Text = T("HOME 長押しでクイックメニュー", "Hold HOME for the quick menu");
             menu.Items.Add(openWindow);
+            menu.Items.Add(quickOpen);
             menu.Items.Add(header);
             menu.Items.Add(new ToolStripSeparator());
             try { profiles = CpuClock.GetProfiles(); }
@@ -195,6 +228,7 @@ namespace SwitchCenter
             menu.Items.Add(brightness);
             menu.Items.Add(autoBrightness);
             menu.Items.Add(autoRotate);
+            menu.Items.Add(quickHome);
             menu.Items.Add(new ToolStripSeparator());
             startup.Checked = IsStartup();
             menu.Items.Add(startup);
@@ -413,6 +447,10 @@ namespace SwitchCenter
             timer.Stop();
             tray.Visible = false;
             tray.Dispose();
+            noticeWatch.Dispose();
+            notices.Dispose();
+            quickInput.Dispose();
+            quick.Dispose();
             window.Dispose();
             auto.Dispose();
             base.ExitThreadCore();

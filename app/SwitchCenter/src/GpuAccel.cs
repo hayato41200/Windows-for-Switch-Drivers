@@ -76,6 +76,7 @@ namespace SwitchCenter
                          "The GPU did not finish starting last time, so it was turned off. Turn it on again to retry.");
             if (DriverTrace.Get("switchgpu", "AutoResident") != 1 || g1 == null) return null;
             string power = resident == 1 && g1 == 1 ? T("動作中", "running") : T("休止中（使うときに起動）", "resting (starts when needed)");
+            if (GpuUsage.Percent is int usage && resident == 1 && g1 == 1) power += T($"、使用率 {usage}%", $", usage {usage}%");
             return T($"GPU: {power}　GPU で描いた回数 {presents ?? 0}、CPU で描いた回数 {fallbacks ?? 0}、失敗 {failures ?? 0}",
                      $"GPU: {power}   drawn by GPU {presents ?? 0}, by CPU {fallbacks ?? 0}, failed {failures ?? 0}");
         }

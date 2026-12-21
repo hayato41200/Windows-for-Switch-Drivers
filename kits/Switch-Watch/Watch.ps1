@@ -19,6 +19,8 @@
 #   archive [tag]        (1.1.0) copy the files in <share>\logs written since the
 #                        job started (or since the last archive) to
 #                        <share>\runs\<job id>\<NN>[-tag]
+#   gpu-usage <s>        (1.9.32) print the GPU usage once a second (read only, does not wake the GPU)
+#   gpu-regs             (1.9.33) print switchgpu's recovery / copy / power traces (read only)
 #   gpu-param <Name> <n|clear>  (1.2.0) set a switchgpu registry parameter
 #                        (H3PteAperture 0..3, IdlePowerOffMs 0..600000) or delete
 #                        it; then a restart is needed
@@ -51,8 +53,9 @@ $LocalLog = Join-Path $Home0 'watch.log'
 $GpuDir = 'C:\SwitchWOA-Gpu-current'
 $RenderDir = 'C:\SwitchWOA-Render-current'
 $Ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$Version = '1.9.30'
+$Version = '1.9.54'
 $DisplayDir = 'C:\SwitchWOA-Display-current'
+$JoyDir = 'C:\SwitchWOA-Joy-current'
 $GpuKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\switchgpu\Parameters'
 
 New-Item -ItemType Directory -Force $Home0 | Out-Null
@@ -336,6 +339,8 @@ function Invoke-Step([string]$Step, [ref]$Again) {
     }
     'merged-prep' {
       # 1.8.0 (step 2a): the merged switchdisplay loads swrumd.dll from System32 in GPU mode.
+      # 1.9.41: take the kit from the share first (the local copy was still the old one)
+      Copy-Kit (Join-Path $Share 'display') $DisplayDir
       $src = Join-Path $DisplayDir 'swrumd.dll'
       if (-not (Test-Path $src)) { Write-Status 'merged-prep: no swrumd.dll in the display kit (run display-install-if-new first)'; return 'fail' }
       $dst = Join-Path $env:windir 'System32\swrumd.dll'
@@ -640,6 +645,14 @@ public static class SwrCurMode {
       if (Test-Path $etl) { Copy-Item -LiteralPath $etl -Destination $logs -Force; Write-Status ('topology-etw: {0} ({1} KB)' -f (Split-Path $etl -Leaf), [int]((Get-Item $etl).Length / 1KB)); Remove-Item -LiteralPath $etl -Force } else { Write-Status 'topology-etw: no file' }
       return 'ok'
     }
+    'dwm-restart' {
+      # 1.9.42: dwm.exe starts again (new swrumd.dll, or the picture back after a black screen); no trace
+      Remove-Item 'C:\Users\Public\swrumd-dwm.txt' -Force -ErrorAction SilentlyContinue
+      & taskkill.exe /f /im dwm.exe 2>&1 | Out-Null
+      Start-Sleep -Seconds 8
+      Write-Status ('dwm-restart: dwm now pid(s) ' + ((Get-Process dwm -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','))
+      return 'ok'
+    }
     'merged-etw' {
       # 1.9.0: ETW of DxgKrnl/DXGI/D3D11/DWM while dwm.exe restarts. arg = seconds (default 40)
       $sec = 40
@@ -769,8 +782,73 @@ public static class SwrCurMode {
       Write-Status 'reboot: Windows restarts in 15 s'
       return 'reboot'
     }
+    'gpu-usage' {
+      # 1.9.32: switchgpu 0.23.14 SWGPU_IOCTL_H3_USAGE, the same read the control center does.
+      $n = 0
+      if ($w.Count -ne 2 -or -not [int]::TryParse($w[1], [ref]$n) -or $n -lt 1 -or $n -gt 120) { Write-Status "refused: $Step"; return 'fail' }
+      $ver = (Get-ItemProperty -LiteralPath $GpuKey -ErrorAction SilentlyContinue).Version
+      if ([int]$ver -lt 0x170E) { Write-Status ('gpu-usage: switchgpu 0x{0:X} is too old' -f [int]$ver); return 'fail' }
+      if (-not ('GpuUse' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class GpuUse {
+  [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_List_SizeW(out uint n, ref Guid g, string d, uint f);
+  [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_ListW(ref Guid g, string d, [Out] char[] b, uint n, uint f);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle h, uint c, byte[] i, int il, byte[] o, int ol, out int r, IntPtr ov);
+  public static byte[] Read() { Guid g = new Guid("2cc9cb4d-6412-4f31-a781-5d781e094b63"); uint n; if (CM_Get_Device_Interface_List_SizeW(out n, ref g, null, 0) != 0 || n < 2) return null;
+    char[] b = new char[n]; if (CM_Get_Device_Interface_ListW(ref g, null, b, n, 0) != 0) return null; string p = new string(b, 0, Array.IndexOf(b, '\0'));
+    using (SafeFileHandle h = CreateFileW(p, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) { if (h.IsInvalid) throw new System.ComponentModel.Win32Exception();
+      byte[] o = new byte[64]; int r; if (!DeviceIoControl(h, 0x22E070, null, 0, o, 64, out r, IntPtr.Zero) || r != 64) throw new System.ComponentModel.Win32Exception(); return o; } }
+}
+'@
+      }
+      $line = @(); $first = $null; $b = $null
+      try {
+        for ($i = 0; $i -lt $n; $i++) {
+          $b = [GpuUse]::Read()
+          if ($null -eq $b) { Write-Status 'gpu-usage: no device interface'; return 'fail' }
+          if ($null -eq $first) { $first = $b }
+          $line += $(if ([BitConverter]::ToInt32($b, 8)) { '{0}' -f [BitConverter]::ToInt32($b, 12) } else { 'off' })
+          Start-Sleep -Milliseconds 1000
+        }
+      } catch { Write-Status ('gpu-usage failed: ' + $_.Exception.Message); return 'fail' }
+      $db = [BitConverter]::ToUInt64($b, 16) - [BitConverter]::ToUInt64($first, 16); $ds = [BitConverter]::ToUInt64($b, 24) - [BitConverter]::ToUInt64($first, 24)
+      Write-Status ('gpu-usage: percent per second: ' + ($line -join ' '))
+      Write-Status ('gpu-usage: average {0:0.0} % over {1:0.0} s, clock {2} kHz, samples {3}, skipped {4}' -f $(if ($ds) { 100.0 * $db / $ds } else { 0 }), ($ds / 1e6), [BitConverter]::ToInt32($b, 32), [BitConverter]::ToInt32($b, 36), [BitConverter]::ToInt32($b, 40))
+      Write-Status ('gpu-usage: totals busy {0:0.000} s, sampled {1:0.000} s' -f ([BitConverter]::ToUInt64($b, 16) / 1e6), ([BitConverter]::ToUInt64($b, 24) / 1e6))
+      return 'ok'
+    }
+    'cpu-top' {
+      # 1.9.35: cpu-top <5..30>: who uses the CPU, memory, disk and queues right now (read only)
+      $n = 0
+      if ($w.Count -ne 2 -or -not [int]::TryParse($w[1], [ref]$n) -or $n -lt 5 -or $n -gt 30) { Write-Status "refused: $Step"; return 'fail' }
+      $snap = { $h = @{}; Get-CimInstance Win32_Process -Property ProcessId, Name, KernelModeTime, UserModeTime, ReadTransferCount, WriteTransferCount | ForEach-Object { $h[[int]$_.ProcessId] = @($_.Name, [double]$_.KernelModeTime, [double]$_.UserModeTime, [double]$_.ReadTransferCount, [double]$_.WriteTransferCount) }; $h }
+      $a = & $snap; $t = [Diagnostics.Stopwatch]::StartNew()
+      Start-Sleep -Seconds $n
+      $b = & $snap; $s = $t.Elapsed.TotalSeconds; $cores = [Environment]::ProcessorCount
+      $r = @(foreach ($id in $b.Keys) { if ($a.ContainsKey($id) -and $a[$id][0] -eq $b[$id][0]) {
+        $k = ($b[$id][1] - $a[$id][1]) / 1e7; $u = ($b[$id][2] - $a[$id][2]) / 1e7
+        [pscustomobject]@{ N = $b[$id][0]; Id = $id; P = 100 * ($k + $u) / $s / $cores; K = 100 * $k / $s / $cores; IO = ($b[$id][3] - $a[$id][3] + $b[$id][4] - $a[$id][4]) / 1MB / $s } } })
+      foreach ($x in @($r | Sort-Object P -Descending | Select-Object -First 14)) { Write-Status ('cpu-top: {0,5:0.0} % (kernel {1:0.0}) io {2:0.00} MB/s {3} {4}' -f $x.P, $x.K, $x.IO, $x.N, $x.Id) }
+      $c = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'"
+      $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+      $d = Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'"
+      Write-Status ('cpu-top: total {0} % interrupt {1} % dpc {2} %; free {3} MB, commit {4} %, pages/s {5}; disk busy {6} % queue {7}' -f $c.PercentProcessorTime, $c.PercentInterruptTime, $c.PercentDPCTime, $m.AvailableMBytes, $m.PercentCommittedBytesInUse, $m.PagesPersec, $d.PercentDiskTime, $d.CurrentDiskQueueLength)
+      foreach ($svc in 'switchcpu', 'switchfan', 'switchemc') {
+        $k = Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$svc\Parameters" -ErrorAction SilentlyContinue
+        if ($k) { Write-Status ('cpu-top: {0}: {1}' -f $svc, (@($k.GetValueNames() | Where-Object { $_ -match 'Khz|Freq|Temp|Rate|Profile|Auto|Duty' } | Sort-Object | Select-Object -First 16 | ForEach-Object { '{0}={1}' -f $_, $k.GetValue($_) }) -join ' ')) }
+      }
+      return 'ok'
+    }
+    'gpu-regs' {
+      $k = Get-Item -LiteralPath $GpuKey
+      $o = @(foreach ($v in @($k.GetValueNames() | Sort-Object)) { if ($v -match '^(H2|H3|F2|F3|G1|G3|Reset|Blit|AutoRes|Version$)' -and $k.GetValueKind($v) -eq 'DWord') { '{0}=0x{1:X}' -f $v, [int]$k.GetValue($v) } elseif ($v -match '^G3Clk') { $y = [byte[]]$k.GetValue($v); Write-Status ('gpu-regs: {0}: {1}' -f $v, (@(for ($j = 0; $j + 3 -lt $y.Length; $j += 4) { '{0:X8}' -f [BitConverter]::ToUInt32($y, $j) }) -join ' ')) } })
+      for ($i = 0; $i -lt $o.Count; $i += 12) { Write-Status ('gpu-regs: ' + ($o[$i..([Math]::Min($i + 11, $o.Count - 1))] -join ' ')) }
+      return 'ok'
+    }
     'gpu-param' {
-      $limits = @{ 'H3PteAperture' = 3; 'IdlePowerOffMs' = 600000; 'H2Recoveries' = 0 }   # 1.9.30: H2Recoveries 0 = forget old recoveries
+      $limits = @{ 'H3PteAperture' = 3; 'IdlePowerOffMs' = 600000; 'H2Recoveries' = 0; 'StatsMs' = 60000; 'IdleSlowdown' = 1 }   # 1.9.30: H2Recoveries 0 = forget old recoveries
       $n = 0
       if ($w.Count -ne 3 -or -not $limits.ContainsKey($w[1]) -or
           ($w[2] -ne 'clear' -and (-not [int]::TryParse($w[2], [ref]$n) -or $n -lt 0 -or $n -gt $limits[$w[1]]))) { Write-Status "refused: $Step"; return 'fail' }
@@ -781,7 +859,90 @@ public static class SwrCurMode {
       $new = (Get-ItemProperty -LiteralPath $GpuKey -ErrorAction SilentlyContinue).$name
       Write-Status ('gpu-param: {0} {1} -> {2}' -f $name, $(if ($null -eq $old) { 'default' } else { $old }), $(if ($null -eq $new) { 'default' } else { $new }))
       if ("$old" -eq "$new") { Write-Status 'gpu-param: unchanged, no restart needed'; return 'ok' }
+      if ($name -eq 'StatsMs' -or $name -eq 'IdleSlowdown') { return 'ok' }   # 1.9.36: read at the next driver start; the job says when to restart
       return 'reboot'
+    }
+    'joy' {
+      # 1.9.38: joy Install|Status|Test|XTest|Retry|Remove [seconds] - Joy-Con rail driver from <share>\..\joy (Install, Remove: user OK first)
+      if ($w.Count -lt 2 -or $w.Count -gt 3 -or $w[1] -notmatch '^(Install|Status|Test|XTest|Retry|Remove|Save|Link|HidError|HidStart|Pair|BtWatch|BtRestart|Trace|Idle|HoldTest)$' -or ($w.Count -eq 3 -and $w[2] -notmatch '^\d{1,2}$')) { Write-Status "refused: $Step"; return 'fail' }
+      if ($w[1] -eq 'Install') { Copy-Kit (Join-Path $Share 'joy') $JoyDir }
+      else { if (-not (Test-Path $JoyDir)) { Write-Status 'joy: run joy Install first'; return 'fail' }; Copy-Item (Join-Path $Share 'joy\Joy.ps1') $JoyDir -Force }
+      $t = Invoke-Kit (Join-Path $JoyDir 'Joy.ps1') $(if ($w.Count -eq 3) { @('-Mode', $w[1], '-Seconds', $w[2]) } else { @('-Mode', $w[1]) })
+      foreach ($l in ($t -split "`n")) { if ($l.Trim()) { Write-Status ('  ' + $l.TrimEnd()) } }
+      return 'ok'
+    }
+    'bt' {
+      # 1.9.43: bt Status|Retry - switchbt from <share>\..\bt (Retry: ends the safe mode, user OK first)
+      if ($w.Count -ne 2 -or $w[1] -notmatch '^(Status|Retry)$') { Write-Status "refused: $Step"; return 'fail' }
+      $dir = 'C:\Users\Public\SwitchBtKit'
+      if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      Copy-Item (Join-Path $Share 'bt\Bluetooth.ps1') $dir -Force -ErrorAction Stop
+      $t = Invoke-Kit (Join-Path $dir 'Bluetooth.ps1') @('-Mode', $w[1])
+      foreach ($l in ($t -split "`n")) { if ($l.Trim() -and $l -notmatch 'driver trace|address|MAC') { Write-Status ('  ' + $l.TrimEnd()) } }
+      return 'ok'
+    }
+    'screen-etw' {
+      # 1.9.38: screen-etw <30..300>: ETW of DxgKrnl + Win32k + DWM while the screen goes off; the user wakes it (user OK first)
+      $sec = 0
+      if ($w.Count -ne 2 -or -not [int]::TryParse($w[1], [ref]$sec) -or $sec -lt 30 -or $sec -gt 300) { Write-Status "refused: $Step"; return 'fail' }
+      $dir = 'C:\Users\Public\swretw'
+      if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      $etl = Join-Path $dir ('screen-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.etl')
+      $pf = Join-Path $dir 'providers.txt'
+      Set-Content -Path $pf -Encoding ascii -Value @(
+        '{802EC45A-1E99-4B83-9920-87C98277BA9D} 0xFFFFFFFFFFFFFFFF 4',
+        '{8C416C79-D49B-4F01-A467-E56D3AA8234C} 0xFFFFFFFFFFFFFFFF 4',
+        '{9E9BBA3C-2E38-40CB-99F4-9E8281425164} 0xFFFFFFFFFFFFFFFF 4')
+      & logman.exe stop swretw -ets 2>&1 | Out-Null
+      $o = & logman.exe start swretw -ets -pf $pf -o $etl -bs 1024 -nb 64 256 -max 512 -mode Sequential 2>&1
+      Write-Status ('screen-etw: start: ' + (($o | Out-String).Trim() -replace '\s+', ' '))
+      Add-Type -Namespace SwoaWatch -Name Scr -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);' -ErrorAction SilentlyContinue
+      $t0 = Get-Date
+      try {
+        Set-KeepAwake $false
+        Write-Status 'screen-etw: screen off now; wake it after about 15 s'
+        [void][SwoaWatch.Scr]::PostMessage([IntPtr]0xFFFF, 0x112, [IntPtr]0xF170, [IntPtr]2)
+        # The process is frozen in standby: wall-clock time, not a count of sleeps.
+        while (((Get-Date) - $t0).TotalSeconds -lt $sec) { Start-Sleep -Seconds 1 }
+      } finally {
+        Set-KeepAwake $true
+        $o = & logman.exe stop swretw -ets 2>&1
+      }
+      Write-Status ('screen-etw: stop: ' + (($o | Out-String).Trim() -replace '\s+', ' '))
+      if (Test-Path $etl) { Copy-Item -LiteralPath $etl -Destination (Join-Path $Share 'logs') -Force; Write-Status ('screen-etw: {0} ({1} KB)' -f (Split-Path $etl -Leaf), [int]((Get-Item $etl).Length / 1KB)); Remove-Item -LiteralPath $etl -Force }
+      return 'ok'
+    }
+    'screen-timeout' {
+      # 1.9.38: screen-timeout never|restore|show - screen off and sleep after idle time (user OK 2026-12-20)
+      if ($w.Count -ne 2 -or $w[1] -notmatch '^(never|restore|show)$') { Write-Status "refused: $Step"; return 'fail' }
+      $save = Join-Path $Home0 'screen-timeout.txt'
+      $set = @(@('SUB_VIDEO', 'VIDEOIDLE'), @('SUB_SLEEP', 'STANDBYIDLE'))
+      $read = { @(foreach ($s in $set) {
+        $hex = @(& powercfg.exe /query SCHEME_CURRENT $s[0] $s[1] | Where-Object { $_ -match ':\s*0x([0-9a-fA-F]{8})\s*$' } | ForEach-Object { [Convert]::ToInt64($Matches[1], 16) })
+        if ($hex.Count -ge 2) { '{0} {1} {2} {3}' -f $s[0], $s[1], $hex[-2], $hex[-1] }
+      }) }
+      $old = @(& $read)
+      Write-Status ('screen-timeout: before (setting, plugged in s, battery s): ' + ($old -join '; '))
+      if ($w[1] -eq 'show') { return 'ok' }
+      if ($old.Count -ne 2) { Write-Status 'screen-timeout: could not read the old values; nothing changed'; return 'fail' }
+      if ($w[1] -eq 'never') {
+        if (-not (Test-Path $save)) { Set-Content -Path $save -Value $old -Encoding ascii }
+        $new = @($set | ForEach-Object { '{0} {1} 0 0' -f $_[0], $_[1] })
+      } else {
+        if (-not (Test-Path $save)) { Write-Status 'screen-timeout: no saved values'; return 'fail' }
+        $new = @(Get-Content $save | Where-Object { $_ -match '^SUB_[A-Z]+ [A-Z]+ \d+ \d+$' })
+      }
+      foreach ($l in $new) {
+        $p = $l -split ' '
+        & powercfg.exe /setacvalueindex SCHEME_CURRENT $p[0] $p[1] $p[2] | Out-Null
+        & powercfg.exe /setdcvalueindex SCHEME_CURRENT $p[0] $p[1] $p[3] | Out-Null
+      }
+      & powercfg.exe /setactive SCHEME_CURRENT | Out-Null
+      $now = @(& $read)
+      Write-Status ('screen-timeout: now: ' + ($now -join '; '))
+      if (($now -join ';') -ne ($new -join ';')) { Write-Status 'screen-timeout: the new values were not taken'; return 'fail' }
+      if ($w[1] -eq 'restore') { Remove-Item $save -Force -ErrorAction SilentlyContinue }
+      return 'ok'
     }
     'smb-multichannel' {
       # 1.5.5: after a restart SMB to the PC hung until Explorer opened the share; the client
@@ -802,6 +963,59 @@ public static class SwrCurMode {
       if (-not (Test-Path $src)) { Write-Status "update-watcher: missing $src"; return 'fail' }
       Copy-Item $src (Join-Path $Home0 'Watch.ps1') -Force
       return 'restart'
+    }
+    'center-update' {
+      # 1.9.49: center-update <folder on the share, centerNNNN>: puts that test build over the installed SwitchCenter
+      # (user OK 2026-12-21). The old files stay in C:\ProgramData\SwitchWOA\center-old.
+      if ($w.Count -ne 2 -or $w[1] -notmatch '^center[0-9]{3,5}[a-z]?$') { Write-Status "refused: $Step"; return 'fail' }
+      $src = Join-Path (Join-Path $Share $w[1]) 'app'
+      if (-not (Test-Path (Join-Path $src 'SwitchCenter.exe'))) { Write-Status "center-update: missing $src"; return 'fail' }
+      $run = [string](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).SwitchCenter
+      $procs = @(Get-CimInstance Win32_Process -Filter "Name='SwitchCenter.exe'" -ErrorAction SilentlyContinue)
+      foreach ($x in $procs) { Write-Status ('center-update: running {0}' -f $x.ExecutablePath) }
+      Write-Status ('center-update: at login {0}' -f $run)
+      $exe = $run.Trim().Trim('"')
+      if (-not $exe -or -not (Test-Path $exe)) { $exe = [string]($procs | Select-Object -First 1).ExecutablePath }
+      if (-not $exe -or $exe -notmatch '^[A-Z]:\\.+\\SwitchCenter\.exe$' -or -not (Test-Path $exe)) { Write-Status 'center-update: the installed SwitchCenter was not found'; return 'fail' }
+      $dir = Split-Path $exe
+      $old = 'C:\ProgramData\SwitchWOA\center-old'
+      $new = Join-Path $env:TEMP 'swoa-center-new'
+      $rc = Join-Path $env:windir 'System32\robocopy.exe'
+      # from the share first, so that a broken connection cannot leave half a program
+      & $rc $src $new /MIR /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
+      if ($LASTEXITCODE -ge 8) { Write-Status "center-update: copy from the share failed ($LASTEXITCODE)"; return 'fail' }
+      $was = (Get-Item $exe).VersionInfo.ProductVersion
+      if (-not (Test-Path (Join-Path $old 'SwitchCenter.exe'))) {
+        & $rc $dir $old /E /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { Write-Status "center-update: backup failed ($LASTEXITCODE)"; return 'fail' }
+      }
+      Get-Process SwitchCenter -ErrorAction SilentlyContinue | Stop-Process -Force
+      Start-Sleep -Seconds 2
+      & $rc $new $dir /E /R:5 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
+      $code = $LASTEXITCODE
+      Start-Process (Join-Path $env:windir 'explorer.exe') ('"{0}"' -f $exe)      # as the normal user, not elevated
+      # the first start of a new build can take longer than 6 s
+      for ($i = 0; $i -lt 10; $i++) { Start-Sleep -Seconds 3; $now = @(Get-CimInstance Win32_Process -Filter "Name='SwitchCenter.exe'" -ErrorAction SilentlyContinue); if ($now.Count) { break } }
+      Write-Status ('center-update: {0}: {1} -> {2}, copy={3}, running={4}' -f $dir, $was, (Get-Item $exe).VersionInfo.ProductVersion, $code, $now.Count)
+      if ($code -ge 8 -or $now.Count -eq 0) { return 'fail' }
+      return 'ok'
+    }
+    'center-check' {
+      # 1.9.51: is SwitchCenter running, and the program errors of the last 30 minutes about it (read only)
+      foreach ($x in @(Get-CimInstance Win32_Process -Filter "Name='SwitchCenter.exe'" -ErrorAction SilentlyContinue)) { Write-Status ('center-check: running {0} since {1:HH:mm:ss}' -f $x.ProcessId, $x.CreationDate) }
+      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 1, 2, 3; StartTime = (Get-Date).AddMinutes(-30) } -ErrorAction SilentlyContinue | Where-Object { (@($_.Properties | ForEach-Object { $_.Value }) -join ' ') -match 'SwitchCenter' } | Select-Object -First 4)
+      foreach ($e in $ev) { $i = 0; foreach ($l in @(((@($e.Properties | ForEach-Object { $_.Value }) -join "`n") -split '[\r\n]+') | Where-Object { $_ } | Select-Object -First 14)) { Write-Status ('center-check: {0:HH:mm:ss} {1} {2}: {3}' -f $e.TimeCreated, $e.ProviderName, $e.Id, $l) } }
+      return 'ok'
+    }
+    'uefi-version' {
+      # 1.9.31: the UEFI Windows was started by, and USB devices that are present (read only)
+      $b = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction SilentlyContinue
+      $o = Get-CimInstance Win32_OperatingSystem
+      Write-Status ('uefi-version: {0}; Windows started {1:yyyy-MM-dd HH:mm:ss}' -f $b.BIOSVersion, $o.LastBootUpTime)
+      foreach ($d in @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(USB|ACPI\\NVDA|ACPI\\SWOA)' })) {
+        Write-Status ('  {0} | {1} | {2}' -f $d.Status, $d.FriendlyName, $d.InstanceId)
+      }
+      return 'ok'
     }
     'kit-logs' {
       # 1.9.29: kit-logs: the GPU kit's own log files from C:\ to logs\kit-<time> (read only)

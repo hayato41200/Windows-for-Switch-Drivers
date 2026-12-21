@@ -106,6 +106,9 @@ $Drivers = @(
   # GPU: idle unless the control center turns GPU drawing on (needs the user's own nvidia\gm20b firmware;
   # no NVIDIA file is in the release). Replaced at the next boot: in GPU mode DWM has it open all the time. The kit keeps the test .cmd files of kits\Switch-Gpu.
   @{ Dir = 'SwitchGpu';         Name = 'switchgpu';     Src = 'switchgpu.c';     Libs = @();                             Inc = $Spb; Kit = 'Switch-Gpu';         Hwid = 'ACPI\SWOA0F01'; MinUefi = 'R447'; Ja = 'GPU（実験的）'; En = 'GPU (experimental)'; Boot = $true }
+  # Joy-Con: the driver and its user-mode service (pairing, wireless use), own build script. A program that has
+  # XInput open (the control center) keeps the old driver loaded: pnputil then says 3010 and the update ends with a restart.
+  @{ Dir = 'SwitchJoy';         Name = 'switchjoy';     Build = 'drivers\SwitchJoy\build.ps1';                                      Kit = 'Switch-Joy';         Hwid = 'ACPI\NVDA0100'; MinUefi = 'R367'; Ja = 'Joy-Con'; En = 'Joy-Con'; Boot = $false }
   @{ Dir = 'SwoaDiag';          Name = 'swoadiag';      Src = 'swoadiag.c';      Libs = @();                             Inc = @();  Kit = 'Switch-UsbDiag';     Hwid = '';              MinUefi = '' }
   @{ Dir = 'SwoaHello';         Name = 'SwoaHello';     Src = 'hello.c';         Libs = @();                             Inc = @();  Kit = 'Switch-Stage0';      Hwid = '';              MinUefi = '' }
 )
