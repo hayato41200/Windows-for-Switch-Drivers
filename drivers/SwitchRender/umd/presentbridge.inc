@@ -846,7 +846,11 @@ static DWORD WINAPI ProfThread(LPVOID p)
             memset(&c, 0, sizeof(c));
             c.ContextFlags = CONTEXT_CONTROL;
             if (SuspendThread(th[t]) != (DWORD)-1) {
+#ifdef __aarch64__
                 if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Lr; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Pc; thCount[t]++; }
+#else
+                if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Rip; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Rip; thCount[t]++; }
+#endif
                 ResumeThread(th[t]);
             }
         }
@@ -1093,8 +1097,12 @@ static HRESULT AppKmPresent(SWR_DEV *d, SWR_RES *r, UINT sub, void *dxgiCtx)
 static BOOL AppKmWanted(SWR_RES *r)
 {
     if (g_appKm < 0) {
+        /* 0.60.0: on for ordinary programs. DWM learns of a window's flip swap chain only through the kernel:
+         * without this the window stayed transparent (2026-12-21). Explorer shows its parts through
+         * DirectComposition and was tested without it; swrumd-appkmpresent.txt turns it on there. */
         g_appKm = lstrcmpiA(g_exe, "dwm.exe") != 0 &&
-                  TestFile("C:\\Users\\Public\\swrumd-appkmpresent.txt") != INVALID_FILE_ATTRIBUTES;
+                  (lstrcmpiA(g_exe, "explorer.exe") != 0 ||
+                   TestFile("C:\\Users\\Public\\swrumd-appkmpresent.txt") != INVALID_FILE_ATTRIBUTES);
         if (lstrcmpiA(g_exe, "dwm.exe") != 0) Log("dxgi: app kernel present: %s (swrumd-appkmpresent.txt)", g_appKm ? "on" : "off");
     }
     return g_appKm == 1 && r && r->KmAlloc;

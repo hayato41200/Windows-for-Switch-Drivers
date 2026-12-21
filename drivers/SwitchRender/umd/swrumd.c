@@ -57,9 +57,10 @@
 #include <stdarg.h>
 #include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.59.4"
+#define SWRUMD_VERSION "0.60.0"
 
 static char g_exe[MAX_PATH];
+static char g_exePath[MAX_PATH];
 
 /* 0.59.0 (step 2e, release): no log, no trace and no test files unless an administrator sets
  * Services\\switchdisplay\\Parameters RenderDebug = 1 (read once per process). The test files are in
@@ -564,6 +565,43 @@ static BOOL ExplorerAllowed(void)
     return g_explOk;
 }
 
+/* 0.60.0: ordinary programs. Until now everything but DWM and Explorer was refused, and Windows does
+ * NOT fall back to its own CPU drawing by itself then: a "hardware" Direct3D 11 device simply failed
+ * (umd-try desk-0713..0716). In GPU mode they now draw here, ARM64 and x64 alike, except
+ *  - programs of Windows itself (the Windows folder) and packaged (Store) programs, which draw on the
+ *    CPU by themselves when refused and were tested that way,
+ *  - browsers (their GPU process runs in a sandbox and has its own fallback; not tested here yet),
+ *  - all of them with switchdisplay Parameters AppsOnCpu = 1. */
+static BOOL g_progOk;
+static BOOL CALLBACK ProgramDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    static const char *const browsers[] = { "msedge.exe", "msedgewebview2.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe" };
+    typedef LONG(WINAPI *PFN_PKG)(UINT32 *, WCHAR *);
+    char win[MAX_PATH];
+    const char *why = NULL;
+    UINT32 len = 0;
+    UINT n;
+    PFN_PKG pkg = (PFN_PKG)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetCurrentPackageFullName");
+    (void)once; (void)param; (void)ctx;
+    n = GetSystemWindowsDirectoryA(win, sizeof(win) - 1);
+    if (!n || n >= sizeof(win) - 1) { win[0] = 0; n = 0; }
+    if (n && win[n - 1] != '\\') { win[n++] = '\\'; win[n] = 0; }
+    if (DisplayParam("ModeNow") != 1) why = "GPU mode is off";
+    else if (DisplayParam("AppsOnCpu") == 1) why = "AppsOnCpu = 1";
+    else if (!n || _strnicmp(g_exePath, win, n) == 0) why = "part of Windows";
+    else if (pkg && pkg(&len, NULL) != 15700 /* APPMODEL_ERROR_NO_PACKAGE */) why = "packaged program";
+    else for (UINT i = 0; i < ARRAYSIZE(browsers); i++) if (lstrcmpiA(g_exe, browsers[i]) == 0) why = "browser";
+    g_progOk = !why;
+    Log("program in GPU mode: %s%s", why ? "refused: " : "allowed", why ? why : "");
+    return TRUE;
+}
+static BOOL ProgramAllowed(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, ProgramDecide, NULL, NULL);
+    return g_progOk;
+}
+
 static BOOL AllowedList(void);
 static BOOL Allowed(void)
 {
@@ -580,6 +618,7 @@ static BOOL AllowedList(void)
     if (lstrcmpiA(g_exe, "explorer.exe") == 0 && ExplorerAllowed()) return TRUE;   /* 0.51.1 */
     if (lstrcmpiA(g_exe, "d3dprobe.exe") == 0) return TRUE;
     if (lstrcmpiA(g_exe, "d3dh6.exe") == 0 || lstrcmpiA(g_exe, "d3dh6w.exe") == 0) return TRUE;   /* 0.13.0 (W7a) */
+    if (ProgramAllowed()) return TRUE;   /* 0.60.0 */
     h = CreateFileA("C:\\Users\\Public\\swrumd-allow.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
@@ -702,6 +741,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         char path[MAX_PATH];
         const char *base;
         GetModuleFileNameA(NULL, path, sizeof(path));
+        lstrcpynA(g_exePath, path, sizeof(g_exePath));
         base = strrchr(path, '\\');
         lstrcpynA(g_exe, base ? base + 1 : path, sizeof(g_exe));
         if (lstrcmpiA(g_exe, "dwm.exe") != 0) Log("loaded");

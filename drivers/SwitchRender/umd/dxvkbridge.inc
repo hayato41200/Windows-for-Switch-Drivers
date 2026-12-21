@@ -78,7 +78,11 @@ static HRESULT DxInit(void)
     if (g_dxInitHr != S_FALSE) return g_dxInitHr;
     g_dxInitHr = E_FAIL;
     GetSystemDirectoryA(g_dxDir, sizeof(g_dxDir) - 16);
+#ifdef __x86_64__
+    lstrcatA(g_dxDir, "\\swrdxvk-x64");   /* 0.60.0: x64 programs (emulated) use x64 DXVK + NVK */
+#else
     lstrcatA(g_dxDir, "\\swrdxvk");
+#endif
     snprintf(icd, sizeof(icd), "%s\\nouveau_icd.json", g_dxDir);
     SetEnvironmentVariableA("VK_DRIVER_FILES", icd);
     SetEnvironmentVariableA("LOADER_USE_UNSAFE_FILE_SEARCH", "1");   /* the loader ignores VK_DRIVER_FILES when elevated otherwise */
