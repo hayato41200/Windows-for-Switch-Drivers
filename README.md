@@ -65,6 +65,54 @@ If Windows cannot start in GPU mode, the next start goes back to the usual drawi
 
 **Planned:** a faster and more stable GPU mode, the GPU for other Direct3D programs, and TV-only output in the official dock.
 
+## Joy-Con and the quick menu
+
+Since drivers-2026.12.21.1 the Joy-Cons work as a controller. This needs `switchjoy` 0.6.0 or later and control center 0.19.0 or later.
+
+### Joy-Con
+
+- On the rails, the two Joy-Cons are one XInput controller, with vibration.
+- A Joy-Con is paired with Bluetooth when you put it on the rail. Taken off, it stays part of the same controller, wirelessly. Bluetooth drops for about 10 seconds during pairing.
+- A wireless Joy-Con turns off when it is not used for 5 minutes. Press a button to connect it again.
+- Short notices at the top of the screen show when a Joy-Con connects or is paired.
+
+### Quick menu
+
+**Hold HOME** on the controller to open it over the running program. The menu of the control center's notification-area icon opens it too.
+
+| Kind | Items |
+|---|---|
+| Readings | CPU usage and clock, temperature, memory, GPU usage, fan speed |
+| Sliders | volume, brightness |
+| Settings | CPU clock, fan, Wi-Fi, Bluetooth, auto brightness, auto rotate, TV display, mouse mode |
+| Actions | touch keyboard, desktop, control center, sleep, restart, shut down |
+
+- Select with the D-pad; the bottom of the menu shows the buttons for OK and back. HOME closes it.
+- Choose the items, and whether holding HOME opens the menu, on the control center's Quick menu page.
+- While it is open, the Joy-Con input does not reach the program behind it.
+
+### Mouse mode
+
+Turn on "Mouse mode" in the quick menu to use the controller as a mouse.
+
+| Control | Action |
+|---|---|
+| Left stick | moves the pointer |
+| Right stick (up, down) | scrolls |
+| A | left click |
+| B | right click |
+
+The pointer and scroll speeds have 5 steps each, on the control center's Controllers page. To type, open "Touch keyboard" in the quick menu.
+
+### Good to know
+
+- The quick menu does not pause the game behind it, and controllers other than the Joy-Cons still reach that game.
+- Mouse mode cannot click in programs that run as administrator.
+- Windows also shows a wireless Joy-Con as its own "Wireless Gamepad", so games that do not use XInput may see double input.
+- To use a Joy-Con on the original Switch OS again, put it on the rail there.
+- No gyro.
+- Not tested yet: the left Joy-Con wirelessly, and switching Wi-Fi, Bluetooth and the TV display from the quick menu.
+
 ## Tested OS
 
 - Windows 11 Arm64 23H2 (build 22631)
@@ -121,10 +169,11 @@ The app on the Switch (.NET 8, WinForms, ARM64). Since 0.11.0 it has a light loo
 - **Performance:** CPU profile, automatic or manual fan
 - **Display:** brightness, auto-rotation, GPU (experimental) and GPU mode (experimental) on/off
 - **Controllers:** Joy-Con state and battery, automatic pairing, notices, mouse mode speed
-- **Quick menu:** settings of the menu that holding HOME opens (its contents and so on)
+- **Quick menu:** settings of the menu that holding HOME opens (its contents and so on; see "Joy-Con and the quick menu" above)
 - **Power:** battery and USB-C state, power settings
 - **Drivers:** installed drivers, over-the-air updates of the drivers, the control center and the UEFI, firmware import
 - **Log:** activity log
+
 ## SwitchPatcher (PC tool for the SD)
 
 Put the Switch's SD in a PC, and SwitchPatcher installs the drivers, test mode and the control center into the Windows on the SD. It can also rewrite an ARM64 Windows image to the SD, and add the hekate boot entry with the UEFI (`bl33.bin`) and your own firmware.
