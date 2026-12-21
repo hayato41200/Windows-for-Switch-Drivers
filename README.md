@@ -4,7 +4,7 @@ English | [日本語](README-ja.md)
 
 Drivers, a control center (SwitchCenter) and a PC tool that prepares the SD (SwitchPatcher) for Windows on ARM (ARM64) on the Nintendo Switch (Tegra210 / Erista).
 
-The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R448H, started from hekate; it is attached to this repository's releases as `bl33-R448H.bin`.
+The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R449H, started from hekate; it is attached to this repository's releases as `bl33-R449H.bin`.
 
 ## Drivers
 
@@ -24,6 +24,7 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 | `switchsensor` | ACPI\SWOA0901 | R379 | Tilt sensor (automatic screen rotation). The light sensor was not found on this unit and is not used |
 | `switchdisplay` | ACPI\SWOA0E01 | R408 | Built-in panel (WDDM display-only driver, replaces Basic Display). Rotation (Settings and SwitchCenter auto-rotate). Puts the panel to sleep and stops the display controller when the screen turns off. Replaced at the next boot (`kits/Switch-Display`). 1.4.x: TV output over USB-C. 1.5.0: 1920x1080 when the TV takes it. 1.6.x: sound to the TV (with `switchaudio` 1.1). 1.7.0: the TV is a second display (Extend, Duplicate or TV only, in Settings > Display). 1.8.0: presents through the GPU copy engine (`GpuPresent`) and double buffering with flips at vblank (`DoubleBuffer`), both off by default and turned on in the control center. 1.10.1: both double-buffer surfaces are GPU-writable. 1.13.43: "GPU mode", which draws the whole desktop on the GPU (off by default; see "GPU mode" below) |
 | `switchgpu` | ACPI\SWOA0F01 | R447H | GPU (GM20B, Maxwell). Experimental, off by default. Turn on "Draw the screen with the GPU" under Display in the control center and restart: screen presents then go through the GPU. The GPU powers off after 10 s idle and back on when needed. Bring your own GPU firmware (linux-firmware `nvidia/gm20b`, not distributed). Since 0.23.13 the GPU mode desktop and ARM64 Vulkan programs run on the GPU too (see "GPU mode" below). Replaced at the next boot |
+| `switchjoy` | ACPI\NVDA0100 | R367 | The Joy-Cons on the rails as one XInput controller, with vibration. Its service `switchjoysvc` pairs a Joy-Con with Bluetooth when it is put on the rail, so that it stays part of the same controller when it is taken off. No gyro yet (`kits/Switch-Joy`) |
 | `swoadiag` | — (only while loaded) | — | Diagnostic: reads the USB (XUSB) registers |
 | `nvtsdhc` | ACPI\NVDA0101 | — (the SD loader adds the device) | SD host (sdport) for booting Windows 11 from SD. SwitchPatcher puts it on the SD (`kits/Switch-Sd`). If boot fails it shows a diagnostic code on a blue screen (see "Blue screen stop codes" below) |
 
@@ -59,10 +60,10 @@ If Windows cannot start in GPU mode, the next start goes back to the usual drawi
 **Known problems:**
 - A blue screen or a frozen screen is possible, so save your work first.
 - "Duplicate" (the same picture on the panel and the TV) may not work. Use Extend or the TV only.
-- A restart with the TV adapter plugged in can hang in the UEFI. Unplug it before restarting.
-- Task Manager does not show the GPU usage (the driver is WDDM 1.3). Drawing is not affected.
+- Up to UEFI R448H a restart with the TV adapter plugged in can hang in the UEFI (fixed in R449H). When R449H starts with a TV connected, USB keyboards and drives do not work in the UEFI screens (they do in Windows).
+- Task Manager does not show the GPU usage (the driver is WDDM 1.3). The control center does.
 
-**Planned:** a faster and more stable GPU mode, the GPU for other Direct3D programs, the GPU usage in the control center, and TV-only output in the official dock.
+**Planned:** a faster and more stable GPU mode, the GPU for other Direct3D programs, and TV-only output in the official dock.
 
 ## Tested OS
 
@@ -98,6 +99,7 @@ Put the Switch's SD in a PC and use SwitchPatcher (see "SwitchPatcher" below). I
    12. Wi-Fi (UEFI R405 or later; add the firmware)
    13. Display (UEFI R408 or later; replaced at the next boot)
    14. GPU (optional, experimental; UEFI R447H or later; add the firmware)
+   15. Joy-Con (`Install.cmd` in `Switch-Joy`)
 4. **Control center:** extract `SwitchCenter-<version>-arm64.zip` and run `SwitchCenter.exe`.
 
 ### Firmware
@@ -115,9 +117,11 @@ No firmware is distributed. Take it from your own Switchroot Linux install and a
 
 The app on the Switch (.NET 8, WinForms, ARM64). Since 0.11.0 it has a light look like the Windows 11 Settings app, with big page buttons along the bottom (on the left in landscape), and switches between Japanese and English.
 
-- **Overview:** the main readings, with 5-minute graphs
+- **Overview:** the main readings, with graphs (1 minute to 1 hour)
 - **Performance:** CPU profile, automatic or manual fan
 - **Display:** brightness, auto-rotation, GPU (experimental) and GPU mode (experimental) on/off
+- **Controllers:** Joy-Con state and battery, automatic pairing, notices, mouse mode speed
+- **Quick menu:** settings of the menu that holding HOME opens (its contents and so on)
 - **Power:** battery and USB-C state, power settings
 - **Drivers:** installed drivers, over-the-air updates of the drivers, the control center and the UEFI, firmware import
 - **Log:** activity log

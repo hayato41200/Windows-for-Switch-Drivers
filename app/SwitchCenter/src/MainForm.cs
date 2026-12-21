@@ -68,6 +68,8 @@ namespace SwitchCenter
         PageView overviewPage;
         TableLayoutPanel overviewGrid;
         Card overviewDetails, overviewChart;
+        readonly Tile gpuLoadValue = new Tile(), gpuClockValue = new Tile();
+        Control gpuLoadTile, gpuClockTile;
 
         // Performance
         readonly VBox profilePanel = new VBox { Gap = Theme.Px(8) };
@@ -123,6 +125,8 @@ namespace SwitchCenter
             pages.Add(BuildOverview());
             pages.Add(BuildPerformance());
             pages.Add(BuildDisplay());
+            pages.Add(BuildController());
+            pages.Add(BuildQuickMenu());
             PageView power = BuildPower(), drivers = BuildDrivers(), logs = BuildLogs();
             pages.Add(power);
             pages.Add(drivers);
@@ -132,7 +136,7 @@ namespace SwitchCenter
             foreach (PageView p in pages)
             {
                 content.Controls.Add(p);
-                nav.Add(p.Glyph, p.Title);
+                nav.Add(p.Glyph, p.Title, p.Glyph == Glyphs.Controller ? "Joy-Con" : p.Glyph == Glyphs.Menu ? T("メニュー", "Menu") : null);
             }
             header.Padding = new Padding(Theme.Px(20), Theme.Px(6), Theme.Px(20), 0);
             header.Height = Theme.Px(58);
@@ -228,7 +232,7 @@ namespace SwitchCenter
         }
 
         /// <summary>Called by the tray every 2 s even while hidden, so the chart has history.</summary>
-        public void AddSample(CpuClock.Status s) => chart.Add(s.TempValid ? s.TempSoC : (int?)null, s.Khz / 1000, usage.Total);
+        public void AddSample(CpuClock.Status s) => chart.Add(s.TempValid ? s.TempSoC : (int?)null, s.Khz / 1000, usage.Total, GpuUsage.Percent);
 
         /// <summary>Keep the chart when the window is rebuilt for another language.</summary>
         public void CopyHistoryFrom(MainForm other) => chart.CopyFrom(other.chart);
@@ -251,9 +255,14 @@ namespace SwitchCenter
             grid.Controls.Add(Tile(T("バッテリー", "Battery"), batteryValue), 0, 2);
             grid.Controls.Add(Tile(T("画面の明るさ", "Brightness"), brightValue), 1, 2);
 
+            gpuLoadTile = Tile(T("GPU の使用率", "GPU usage"), gpuLoadValue);
+            gpuClockTile = Tile(T("GPU のクロック", "GPU clock"), gpuClockValue);
+            RefreshGpuTiles();
+
             overviewDetails = new Card { Title = T("詳しい状態", "Details") };
             overviewDetails.Controls.Add(details);
-            overviewChart = new Card { Title = T("直近 5 分", "Last 5 minutes"), FillLast = true };
+            overviewChart = new Card { Title = chart.RangeTitle, FillLast = true };
+            chart.RangeChanged += () => overviewChart.Title = chart.RangeTitle;
             chart.Height = Theme.Px(160);
             overviewChart.Controls.Add(chart);
             page.Controls.Add(grid);
@@ -262,6 +271,31 @@ namespace SwitchCenter
             page.Layout += (_, _) => LayoutOverview();
             details.TextChanged += (_, _) => LayoutOverview();
             return page;
+        }
+
+        /// <summary>0.16.0: a fourth row of tiles while the GPU is in use (GPU drawing on and switchgpu 0.23.14 or later).</summary>
+        void RefreshGpuTiles()
+        {
+            gpuLoadValue.Text = GpuUsage.Percent is int p ? $"{p}%" : "—";
+            gpuClockValue.Text = GpuUsage.ClockText;
+            bool shown = overviewGrid.RowCount == 4;
+            if (GpuUsage.Available == shown) return;
+            overviewGrid.SuspendLayout();
+            if (shown)
+            {
+                overviewGrid.Controls.Remove(gpuLoadTile);
+                overviewGrid.Controls.Remove(gpuClockTile);
+            }
+            overviewGrid.RowCount = shown ? 3 : 4;
+            overviewGrid.RowStyles.Clear();
+            for (int i = 0; i < overviewGrid.RowCount; i++) overviewGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / overviewGrid.RowCount));
+            if (!shown)
+            {
+                overviewGrid.Controls.Add(gpuLoadTile, 0, 3);
+                overviewGrid.Controls.Add(gpuClockTile, 1, 3);
+            }
+            overviewGrid.ResumeLayout();
+            if (overviewDetails != null) LayoutOverview();
         }
 
         /// <summary>Tall window: tiles, details, chart from the top. Wide window: tiles and details
@@ -273,11 +307,11 @@ namespace SwitchCenter
             int width = overviewPage.ClientSize.Width - 2 * pad;
             if (width <= 0) return;
             bool wide = width >= Theme.Px(700) && overviewPage.ClientSize.Width > overviewPage.ClientSize.Height;
-            int gridHeight = 3 * Theme.Px(96);
+            int gridHeight = overviewGrid.RowCount * Theme.Px(96);
             // A short window scrolls: leave room for the vertical scroll bar now, or the cards end up
             // a bar too wide and a horizontal scroll bar appears as well.
             if (!wide && !overviewPage.VerticalScroll.Visible &&
-                pad + gridHeight + gap + overviewDetails.HeightFor(width) + gap + Theme.Px(240) + pad > overviewPage.ClientSize.Height)
+                pad + gridHeight + gap + overviewDetails.HeightFor(width) + gap + Theme.Px(280) + pad > overviewPage.ClientSize.Height)
                 width -= SystemInformation.VerticalScrollBarWidth;
             int left = wide ? Math.Max(Theme.Px(360), width * 45 / 100) : width;
             int y0 = overviewPage.AutoScrollPosition.Y;
@@ -287,14 +321,14 @@ namespace SwitchCenter
             overviewDetails.SetBounds(pad, dy + y0, left, dh);
             if (wide)
             {
-                int h = Math.Max(Theme.Px(240), overviewPage.ClientSize.Height - 2 * pad);
+                int h = Math.Max(Theme.Px(280), overviewPage.ClientSize.Height - 2 * pad);
                 overviewChart.SetBounds(pad + left + gap, pad + y0, width - left - gap, h);
                 overviewPage.AutoScrollMinSize = new Size(0, Math.Max(h, dy + dh) + 2 * pad);
             }
             else
             {
                 int cy = dy + dh + gap;
-                int h = Math.Max(Theme.Px(240), overviewPage.ClientSize.Height - pad - cy);
+                int h = Math.Max(Theme.Px(280), overviewPage.ClientSize.Height - pad - cy);
                 overviewChart.SetBounds(pad, cy + y0, left, h);
                 overviewPage.AutoScrollMinSize = new Size(0, cy + h + pad);
             }
@@ -488,6 +522,118 @@ namespace SwitchCenter
             stack.Controls.Add(turn);
             stack.Controls.Add(BuildGpuBox());
             return page;
+        }
+
+        // 0.18.0: notices, and the registration of a Joy-Con that is put on the rail.
+        public Action<Notice> ShowNotice { get; set; }
+
+        readonly JoyConRow[] joyRows = { new JoyConRow(0), new JoyConRow(1) };
+
+        // 0.18.4: pages of their own (were cards on the Display page).
+        PageView BuildController()
+        {
+            var page = new PageView(T("コントローラー", "Controllers"), Glyphs.Controller);
+            StackPanel stack = page.AddStack();
+            var now = new Card { Title = T("今の状態", "Now") };
+            foreach (JoyConRow row in joyRows) { row.RefreshState(); now.Controls.Add(row); }
+            stack.Controls.Add(now);
+            stack.Controls.Add(BuildPairBox());
+            stack.Controls.Add(BuildNoticeBox());
+            stack.Controls.Add(BuildMouseBox());
+            return page;
+        }
+
+        PageView BuildQuickMenu()
+        {
+            var page = new PageView(T("クイックメニュー", "Quick menu"), Glyphs.Menu);
+            page.AddStack().Controls.Add(BuildQuickMenuBox());
+            return page;
+        }
+
+        Card BuildPairBox()
+        {
+            var box = new Card { Title = T("ペアリング", "Pairing") };
+            var auto = new ToggleSwitch { Text = T("レールにつけた Joy-Con を自動でペアリングする", "Pair a Joy-Con when it is put on the rail"), Checked = JoyCons.AutoPair, Enabled = JoyCons.Available };
+            var state = new Label { Visible = false };
+            bool busy = false;
+            auto.CheckedChanged += async (_, _) =>
+            {
+                if (busy) return;
+                busy = true;
+                auto.Enabled = false;
+                int? r = await JoyCons.RunElevatedAsync(auto.Checked);
+                state.Visible = r != 0;
+                state.Text = r == null ? T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled.") : r != 0 ? T("変更できませんでした。", "Could not change it.") : "";
+                auto.Checked = JoyCons.AutoPair;
+                auto.Enabled = true;
+                busy = false;
+            };
+            box.Controls.Add(auto);
+            box.Controls.Add(state);
+            box.Controls.Add(Theme.Note(JoyCons.Available
+                ? T("つけるだけでペアリングされ、外すとワイヤレスで使えます。5 分使わないと Joy-Con の電源が切れ、ボタンを押すとまたつながります。ペアリング中は、Bluetooth が 10 秒ほど切れます。ほかの本体で使っていた Joy-Con は、その本体とはつながらなくなります。",
+                    "It is paired and works wirelessly when taken off. Not used for 5 minutes it turns itself off; press a button to connect it again. Bluetooth is away for about 10 seconds while pairing. A Joy-Con used with another console no longer connects to that one.")
+                : T("Joy-Con のドライバー（switchjoy 0.4.0 以降）が必要です。", "Needs the Joy-Con driver (switchjoy 0.4.0 or later).")));
+            return box;
+        }
+
+        Card BuildNoticeBox()
+        {
+            var box = new Card { Title = T("通知", "Notices") };
+            var show = new ToggleSwitch { Text = T("画面の上に通知を出す（Joy-Con・Bluetooth）", "Show notices at the top of the screen (Joy-Con, Bluetooth)"), Checked = JoyCons.ShowNotices };
+            show.CheckedChanged += (_, _) => JoyCons.ShowNotices = show.Checked;
+            box.Controls.Add(show);
+            var test = new UiButton { Text = T("通知を出して確かめる", "Show a test notice") };
+            test.Click += (_, _) => ShowNotice?.Invoke(new Notice { Tag = "test", Side = 1, Title = "Joy-Con (R)", Text = T("テスト・通知はここに出ます", "Test - notices appear here") });
+            box.Controls.Add(test);
+            return box;
+        }
+
+        // 0.17.0: the quick menu (hold HOME) and what it shows.
+        public Action OpenQuickMenu { get; set; }
+
+        Card BuildQuickMenuBox()
+        {
+            var box = new Card { Title = T("開き方と表示する項目", "Opening and contents") };
+            box.Controls.Add(Theme.Note(T("実行中のアプリの上に開くメニューです。表示する項目を選べます（音量・明るさ・閉じるは、いつも出ます）。",
+                                          "A menu over the running app. Choose what it shows (volume, brightness and Close are always there).")));
+            var home = new ToggleSwitch { Text = T("コントローラーの HOME 長押しで開く", "Open it by holding HOME on a controller"), Checked = QuickMenuItems.HoldHome };
+            home.CheckedChanged += (_, _) => QuickMenuItems.HoldHome = home.Checked;
+            box.Controls.Add(home);
+            var open = new UiButton { Text = T("メニューを開いて確かめる", "Open the menu") };
+            open.Click += (_, _) => OpenQuickMenu?.Invoke();
+            box.Controls.Add(open);
+            void Group(string title, string[] keys)
+            {
+                box.Controls.Add(new Label { Text = title, Font = Theme.BodyBold });
+                foreach (string key in keys)
+                {
+                    var item = new ToggleSwitch { Text = QuickMenuItems.Name(key), Checked = QuickMenuItems.Shown(key) };
+                    item.CheckedChanged += (_, _) => QuickMenuItems.Show(key, item.Checked);
+                    box.Controls.Add(item);
+                }
+            }
+            Group(T("状態の表示", "Readings"), QuickMenuItems.Readings);
+            Group(T("切り替え", "Settings"), QuickMenuItems.Tiles);
+            Group(T("操作", "Actions"), QuickMenuItems.Actions);
+            return box;
+        }
+
+        Card BuildMouseBox()
+        {
+            var box = new Card { Title = T("マウス操作", "Mouse mode") };
+            box.Controls.Add(Theme.Note(T("オン・オフは、クイックメニューの「マウス操作」で切り替えます。", "Turn it on or off with \"Mouse mode\" in the quick menu.")));
+            void Speed(string title, int value, Action<int> set)
+            {
+                var label = new Label { Text = title + QuickMenuItems.SpeedName(value) };
+                var bar = new Slider { Minimum = 1, Maximum = 5, LargeChange = 1, Value = value };
+                bar.ValueChanged += (_, _) => { set(bar.Value); label.Text = title + QuickMenuItems.SpeedName(bar.Value); };
+                box.Controls.Add(label);
+                box.Controls.Add(bar);
+            }
+            Speed(T("ポインターの速さ（左スティック）: ", "Pointer speed (left stick): "), QuickMenuItems.PointerSpeed, v => QuickMenuItems.PointerSpeed = v);
+            Speed(T("スクロールの速さ（右スティック）: ", "Scroll speed (right stick): "), QuickMenuItems.ScrollSpeed, v => QuickMenuItems.ScrollSpeed = v);
+            return box;
         }
 
         // 0.10.0: GPU drawing (switchgpu + switchdisplay GpuPresent/DoubleBuffer), from the next restart.
@@ -1145,6 +1291,7 @@ namespace SwitchCenter
             try { cpu = CpuClock.GetStatus(); } catch (Win32Exception) { }
             Backlight.Status light = null;
             try { light = Backlight.Get(); } catch (Win32Exception) { }
+            foreach (JoyConRow row in joyRows) row.RefreshState();
             BatteryInfo battery = BatteryInfo.Read();
             int? fan = FanInfo.Percent;
             FanControl.Status fanStatus = null;
@@ -1152,6 +1299,7 @@ namespace SwitchCenter
             if (fanStatus != null) fan = fanStatus.Percent;
             RefreshFan(fanStatus);
             RefreshGpu();
+            RefreshGpuTiles();
 
             cpuValue.Text = cpu != null ? $"{cpu.Khz / 1000.0:0} MHz" : "—";
             tempValue.Text = cpu is { TempValid: true } ? $"{cpu.TempSoC}℃" : "—";
@@ -1239,21 +1387,114 @@ namespace SwitchCenter
         }
     }
 
-    /// <summary>Last 150 samples (5 min at 2 s) of SoC temperature, CPU clock and CPU usage.</summary>
+    /// <summary>SoC temperature, CPU clock, CPU usage and GPU usage of the last 1 minute to 1 hour
+    /// (0.16.1: chosen with the buttons on top). One sample every 2 s; a longer range draws averages.</summary>
     sealed class HistoryChart : Control
     {
-        const int Capacity = 150;
-        readonly Queue<(int? temp, int mhz, int? load)> samples = new Queue<(int?, int, int?)>();
+        const int Points = 150, Capacity = 60 * 30;      // points drawn; samples kept (1 hour)
+        const string SettingsKey = @"Software\SwitchWOA\SwitchClock";
+        static readonly int[] Ranges = { 1, 3, 5, 15, 30, 60 };
+        readonly Queue<(int? temp, int mhz, int? load, int? gpu)> samples = new Queue<(int?, int, int?, int?)>();
+        readonly List<RadioButton> buttons = new List<RadioButton>();
+        long added;             // samples ever added: keeps the averaged groups from shifting
+        int minutes = 5;
+
+        /// <summary>Another range was chosen.</summary>
+        public event Action RangeChanged;
+
+        static string RangeName(int m) => m == 60 ? T("1 時間", "1 hour") : T($"{m} 分", $"{m} min");
+        public string RangeTitle => minutes == 60 ? T("直近 1 時間", "Last hour") : T($"直近 {minutes} 分", minutes == 1 ? "Last minute" : $"Last {minutes} minutes");
 
         public HistoryChart()
         {
             DoubleBuffered = true;
             BackColor = Theme.Surface;
+            try
+            {
+                using Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(SettingsKey);
+                if (k?.GetValue("ChartMinutes") is int saved && Array.IndexOf(Ranges, saved) >= 0) minutes = saved;
+            }
+            catch (Exception) { }       // no setting: 5 minutes
+            foreach (int m in Ranges)
+            {
+                var b = new RadioButton
+                {
+                    Appearance = Appearance.Button, FlatStyle = FlatStyle.Flat, Text = RangeName(m), Font = Theme.Small,
+                    TextAlign = ContentAlignment.MiddleCenter, AutoSize = false, Checked = m == minutes, Tag = m,
+                };
+                b.FlatAppearance.BorderColor = Theme.Border;
+                b.FlatAppearance.CheckedBackColor = Theme.Accent;
+                ColorButton(b);
+                b.CheckedChanged += (_, _) => { ColorButton(b); if (b.Checked) SetRange((int)b.Tag); };
+                buttons.Add(b);
+                Controls.Add(b);
+            }
         }
 
-        public void Add(int? temp, int mhz, int? load)
+        static void ColorButton(RadioButton b)
         {
-            samples.Enqueue((temp, mhz, load));
+            b.BackColor = b.Checked ? Theme.Accent : Theme.Surface;
+            b.ForeColor = b.Checked ? Color.White : Theme.Text;
+        }
+
+        static int ButtonHeight => Theme.Px(34);
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            int gap = Theme.Px(6), w = Math.Min(Theme.Px(84), (Width - gap * (Ranges.Length - 1)) / Ranges.Length);
+            for (int i = 0; i < buttons.Count; i++) buttons[i].SetBounds(i * (w + gap), 0, w, ButtonHeight);
+        }
+
+        void SetRange(int value)
+        {
+            if (value == minutes) return;
+            minutes = value;
+            try
+            {
+                using Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(SettingsKey);
+                k.SetValue("ChartMinutes", value);
+            }
+            catch (Exception) { }       // not remembered, still shown
+            RangeChanged?.Invoke();
+            Invalidate();
+        }
+
+        /// <summary>The chosen range as at most Points + 1 groups of samples; pos 0..1 is the place from left to right.</summary>
+        List<(float pos, float? temp, float mhz, float? load, float? gpu)> Groups()
+        {
+            var result = new List<(float, float?, float, float?, float?)>();
+            int window = minutes * 30, size = Math.Max(1, window / Points), skip = Math.Max(0, samples.Count - window);
+            long number = added - samples.Count, first = added - window;
+            float tempSum = 0, mhzSum = 0, loadSum = 0, gpuSum = 0, posSum = 0;
+            int n = 0, tempN = 0, loadN = 0, gpuN = 0;
+            void Close()
+            {
+                if (n == 0) return;
+                result.Add((posSum / n, tempN > 0 ? tempSum / tempN : null, mhzSum / n, loadN > 0 ? loadSum / loadN : null, gpuN > 0 ? gpuSum / gpuN : null));
+                tempSum = mhzSum = loadSum = gpuSum = posSum = 0;
+                n = tempN = loadN = gpuN = 0;
+            }
+            foreach (var (temp, mhz, load, gpu) in samples)
+            {
+                long at = number++;
+                if (skip-- > 0) continue;
+                if (at % size == 0) Close();
+                n++;
+                posSum += (at - first) / (float)(window - 1);
+                mhzSum += mhz;
+                if (temp is int t) { tempSum += t; tempN++; }
+                if (load is int l) { loadSum += l; loadN++; }
+                if (gpu is int u) { gpuSum += u; gpuN++; }
+            }
+            Close();
+            return result;
+        }
+
+        public void Add(int? temp, int mhz, int? load, int? gpu)
+        {
+            samples.Enqueue((temp, mhz, load, gpu));
+            added++;
             while (samples.Count > Capacity) samples.Dequeue();
             Invalidate();
         }
@@ -1262,10 +1503,11 @@ namespace SwitchCenter
         {
             samples.Clear();
             foreach (var s in other.samples) samples.Enqueue(s);
+            added = other.added;
             Invalidate();
         }
 
-        static readonly Color TempColor = Color.FromArgb(209, 52, 56), ClockColor = Theme.Accent, LoadColor = Color.FromArgb(16, 137, 62);
+        static readonly Color TempColor = Color.FromArgb(209, 52, 56), ClockColor = Theme.Accent, LoadColor = Color.FromArgb(16, 137, 62), GpuColor = Color.FromArgb(136, 23, 152);
         static readonly Font AxisFont = new Font("Segoe UI", 8f);
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1274,19 +1516,25 @@ namespace SwitchCenter
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            // Legend on top: a short line in each colour and its name.
-            int lx = 0, legend = Theme.Small.Height + Theme.Px(8);
-            foreach (var (color, name) in new[] { (TempColor, T("温度 30〜90℃", "Temperature 30-90℃")), (ClockColor, T("クロック", "Clock")), (LoadColor, T("使用率", "Usage")) })
+            // Legend under the range buttons: a short line in each colour and its name.
+            int lx = 0, legendTop = ButtonHeight + Theme.Px(8), legend = Theme.Small.Height + Theme.Px(8);
+            bool gpuSeen = false;
+            foreach (var s in samples) gpuSeen |= s.gpu != null;
+            var names = new List<(Color, string)> { (TempColor, gpuSeen ? T("温度", "Temp.") : T("温度 30〜90℃", "Temperature 30-90℃")), (ClockColor, T("クロック", "Clock")),
+                                                    (LoadColor, gpuSeen ? T("CPU 使用率", "CPU usage") : T("使用率", "Usage")) };
+            if (gpuSeen) names.Add((GpuColor, T("GPU 使用率", "GPU usage")));
+            foreach (var (color, name) in names)
             {
-                using (var p = new Pen(color, 3f)) g.DrawLine(p, lx, legend / 2, lx + Theme.Px(16), legend / 2);
+                using (var p = new Pen(color, 3f)) g.DrawLine(p, lx, legendTop + legend / 2, lx + Theme.Px(16), legendTop + legend / 2);
                 lx += Theme.Px(20);
                 Size ts = TextRenderer.MeasureText(name, Theme.Small);
-                TextRenderer.DrawText(g, name, Theme.Small, new Point(lx, (legend - ts.Height) / 2), Theme.TextSecondary);
+                TextRenderer.DrawText(g, name, Theme.Small, new Point(lx, legendTop + (legend - ts.Height) / 2), Theme.TextSecondary);
                 lx += ts.Width + Theme.Px(12);
             }
 
             int axis = TextRenderer.MeasureText("2000", AxisFont).Width + Theme.Px(4);
-            var area = new Rectangle(axis, legend + Theme.Px(6), Math.Max(10, Width - 2 * axis), Math.Max(10, Height - legend - Theme.Px(14)));
+            int top = legendTop + legend + Theme.Px(6);
+            var area = new Rectangle(axis, top, Math.Max(10, Width - 2 * axis), Math.Max(10, Height - top - Theme.Px(8)));
             using var grid = new Pen(Theme.Border);
             for (int i = 0; i <= 4; i++)
             {
@@ -1296,22 +1544,25 @@ namespace SwitchCenter
                 TextRenderer.DrawText(g, $"{90 - i * 15}℃", AxisFont, new Point(0, y - th / 2), TempColor);               // 30..90 C
                 TextRenderer.DrawText(g, $"{2000 - i * 400}", AxisFont, new Point(area.Right + Theme.Px(4), y - th / 2), ClockColor); // 400..2000 MHz
             }
-            if (samples.Count < 2) return;
+            var groups = Groups();
+            if (groups.Count < 2) return;
             var tempPts = new List<PointF>();
             var mhzPts = new List<PointF>();
             var loadPts = new List<PointF>();
-            int index = Capacity - samples.Count;
-            foreach (var (temp, mhz, load) in samples)
+            var gpuPts = new List<PointF>();
+            foreach (var (pos, temp, mhz, load, gpu) in groups)
             {
-                float x = area.Left + area.Width * index / (float)(Capacity - 1);
-                if (temp is int t) tempPts.Add(new PointF(x, area.Bottom - area.Height * (Math.Clamp(t, 30, 90) - 30) / 60f));
+                float x = area.Left + area.Width * pos;
+                if (temp is float t) tempPts.Add(new PointF(x, area.Bottom - area.Height * (Math.Clamp(t, 30, 90) - 30) / 60f));
                 mhzPts.Add(new PointF(x, area.Bottom - area.Height * (Math.Clamp(mhz, 400, 2000) - 400) / 1600f));
-                if (load is int l) loadPts.Add(new PointF(x, area.Bottom - area.Height * Math.Clamp(l, 0, 100) / 100f));
-                index++;
+                if (load is float l) loadPts.Add(new PointF(x, area.Bottom - area.Height * Math.Clamp(l, 0, 100) / 100f));
+                if (gpu is float u) gpuPts.Add(new PointF(x, area.Bottom - area.Height * Math.Clamp(u, 0, 100) / 100f));
             }
             using var bluePen = new Pen(ClockColor, 2f * Theme.K);
             using var redPen = new Pen(TempColor, 2f * Theme.K);
             using var greenPen = new Pen(LoadColor, 1.5f * Theme.K);
+            using var purplePen = new Pen(GpuColor, 1.5f * Theme.K);
+            if (gpuPts.Count >= 2) g.DrawLines(purplePen, gpuPts.ToArray());
             if (loadPts.Count >= 2) g.DrawLines(greenPen, loadPts.ToArray());
             if (mhzPts.Count >= 2) g.DrawLines(bluePen, mhzPts.ToArray());
             if (tempPts.Count >= 2) g.DrawLines(redPen, tempPts.ToArray());

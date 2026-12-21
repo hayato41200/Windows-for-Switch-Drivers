@@ -114,6 +114,122 @@ static ULONG G1IdleMs(PSWGPU_DEVICE Dev)
     return ms > MAXULONG ? MAXULONG : (ULONG)ms;
 }
 
+/* 0.23.14: GPU usage from the PMU idle counters, the ones nouveau's gk20a/gm20b
+ * DVFS uses (pmu/gk20a.c): slot 0 counts PWRCLK cycles with GR or CE2 busy,
+ * slot 7 counts every cycle. Bit 31 of a count register clears it. */
+#define SWGPU_PMU_IDLE_MASK(i)  (0x10A504u + (i) * 0x10u)
+#define SWGPU_PMU_IDLE_COUNT(i) (0x10A508u + (i) * 0x10u)
+#define SWGPU_PMU_IDLE_CTRL(i)  (0x10A50Cu + (i) * 0x10u)
+#define SWGPU_BUSY_SLOT 0u
+#define SWGPU_CLK_SLOT  7u
+#define SWGPU_BUSY_MASK 0x00200001u
+#define SWGPU_USAGE_WANTED_MS 10000u    /* 0.23.15: registers are touched only while somebody reads the usage */
+#define SWGPU_USAGE_MAX_US 5000000ull   /* a longer gap could wrap the 31-bit counters */
+
+static struct {
+    KSPIN_LOCK Lock;                    /* the published part; zero = initialised */
+    ULONGLONG BusyUs, SampledUs;
+    ULONG Percent, Resident, Samples, Skipped;
+    ULONGLONG Wanted;                   /* interrupt time of the last read, 0 = never */
+    ULONGLONG Last;                     /* timer only: interrupt time of the last reset */
+} g_Usage;
+
+/* G1Timer only (PASSIVE_LEVEL, no gate held). A busy gate means another
+ * thread is submitting: try for at most 1 ms, else let the counters run on
+ * and read them at the next tick. DISPATCH_LEVEL while the gate is held, so
+ * that this thread cannot lose the CPU and make a present wait. */
+static VOID SwGpuUsageTick(PSWGPU_DEVICE Dev)
+{
+    volatile UCHAR *b = Dev->Bar0;
+    ULONG i, busy = 0u, total = 0u, percent = 0u;
+    ULONGLONG now, us;
+    BOOLEAN got = FALSE, online = FALSE, armed = FALSE;
+    static BOOLEAN saved;               /* timer only: our setup is in the registers */
+    static ULONG old[4];                /* slot 0 mask/ctrl and slot 7 mask/ctrl before it */
+    BOOLEAN stop;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Usage.Lock, &irql);
+    us = g_Usage.Wanted;
+    KeReleaseSpinLock(&g_Usage.Lock, irql);
+    stop = us == 0ull || KeQueryInterruptTime() - us > SWGPU_USAGE_WANTED_MS * 10000ull;
+    if (stop) {
+        g_Usage.Last = 0ull;            /* the next reader starts a new interval */
+        if (!saved) return;             /* 0.23.18: nobody reads any more: put the registers back */
+    }
+    for (i = 0u; i < 100u; ++i) {
+        if (InterlockedCompareExchange(&Dev->BlitOnline, 0, 0) == 0) break;
+        KeRaiseIrql(DISPATCH_LEVEL, &irql);
+        got = InterlockedCompareExchange(&Dev->BlitGate, 1, 0) == 0;
+        if (got) break;
+        KeLowerIrql(irql);
+        Us(10u);
+    }
+    if (!got && i == 100u) {            /* on, but never free */
+        KeAcquireSpinLock(&g_Usage.Lock, &irql);
+        ++g_Usage.Skipped;
+        KeReleaseSpinLock(&g_Usage.Lock, irql);
+        return;
+    }
+    if (got) {
+        online = Dev->ResidentActive && !Dev->BlitReset &&
+                 InterlockedCompareExchange(&Dev->BlitOnline, 0, 0) != 0;
+        if (stop) {
+            if (online) {
+                Wr(b, SWGPU_PMU_IDLE_CTRL(SWGPU_BUSY_SLOT), old[1]);
+                Wr(b, SWGPU_PMU_IDLE_MASK(SWGPU_BUSY_SLOT), old[0]);
+                Wr(b, SWGPU_PMU_IDLE_CTRL(SWGPU_CLK_SLOT), old[3]);
+                Wr(b, SWGPU_PMU_IDLE_MASK(SWGPU_CLK_SLOT), old[2]);
+                (VOID)Rd(b, SWGPU_PMU_IDLE_CTRL(SWGPU_CLK_SLOT));
+            }
+            saved = FALSE;              /* off or reset: the registers are gone anyway */
+        } else if (online) {
+            /* A power cycle clears the setup: program it when it is missing. */
+            armed = Rd(b, SWGPU_PMU_IDLE_MASK(SWGPU_BUSY_SLOT)) == SWGPU_BUSY_MASK &&
+                    (Rd(b, SWGPU_PMU_IDLE_CTRL(SWGPU_CLK_SLOT)) & 3u) == 3u;
+            if (armed) {
+                busy = Rd(b, SWGPU_PMU_IDLE_COUNT(SWGPU_BUSY_SLOT)) & 0x7FFFFFFFu;
+                total = Rd(b, SWGPU_PMU_IDLE_COUNT(SWGPU_CLK_SLOT)) & 0x7FFFFFFFu;
+            } else {
+                old[0] = Rd(b, SWGPU_PMU_IDLE_MASK(SWGPU_BUSY_SLOT));
+                old[1] = Rd(b, SWGPU_PMU_IDLE_CTRL(SWGPU_BUSY_SLOT));
+                old[2] = Rd(b, SWGPU_PMU_IDLE_MASK(SWGPU_CLK_SLOT));
+                old[3] = Rd(b, SWGPU_PMU_IDLE_CTRL(SWGPU_CLK_SLOT));
+                saved = TRUE;
+                Wr(b, SWGPU_PMU_IDLE_MASK(SWGPU_BUSY_SLOT), SWGPU_BUSY_MASK);
+                Wr(b, SWGPU_PMU_IDLE_CTRL(SWGPU_BUSY_SLOT), 2u);
+                Wr(b, SWGPU_PMU_IDLE_CTRL(SWGPU_CLK_SLOT), 3u);
+            }
+            Wr(b, SWGPU_PMU_IDLE_COUNT(SWGPU_BUSY_SLOT), 0x80000000u);
+            Wr(b, SWGPU_PMU_IDLE_COUNT(SWGPU_CLK_SLOT), 0x80000000u);
+        }
+        InterlockedExchange(&Dev->BlitGate, 0);
+        KeLowerIrql(irql);
+    }
+    if (stop) {
+        if (!got) saved = FALSE;        /* the GPU is off */
+        Trace(L"G3UsageOldMask", old[0]); Trace(L"G3UsageOldCtrl", old[1]);
+        Trace(L"G3UsageOldClkMask", old[2]); Trace(L"G3UsageOldClkCtrl", old[3]);
+        Trace(L"G3UsageRestored", online ? 1u : 0u);
+        return;
+    }
+    now = KeQueryInterruptTime();
+    us = g_Usage.Last != 0ull && now > g_Usage.Last ? (now - g_Usage.Last) / 10ull : 0ull;
+    g_Usage.Last = now;
+    KeAcquireSpinLock(&g_Usage.Lock, &irql);
+    g_Usage.Resident = online ? 1u : 0u;
+    if (us != 0ull && (!online || (armed && total != 0u && us <= SWGPU_USAGE_MAX_US))) {
+        if (online) {
+            if (busy > total) busy = total;
+            percent = (ULONG)(((ULONGLONG)busy * 100ull + total / 2u) / total);
+            g_Usage.BusyUs += us * busy / total;
+        }
+        g_Usage.SampledUs += us;
+        ++g_Usage.Samples;
+    } else ++g_Usage.Skipped;
+    g_Usage.Percent = percent;
+    KeReleaseSpinLock(&g_Usage.Lock, irql);
+}
+
 static EVT_WDF_TIMER G1Timer;
 static VOID G1Timer(WDFTIMER Timer)
 {
@@ -132,6 +248,7 @@ static VOID G1Timer(WDFTIMER Timer)
         /* 0.23.13: the test counters once a minute, not every second (StatsMs: another period) */
         static ULONGLONG next;
         ULONGLONG now = KeQueryInterruptTime();
+        SwGpuUsageTick(dev);
         if (now >= next) {
             next = now + (ULONGLONG)g_StatsMs * 10000ull;
             G3Publish();

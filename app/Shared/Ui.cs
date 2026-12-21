@@ -159,7 +159,7 @@ namespace SwitchCenter
     {
         public const string Home = "", Speed = "", Display = "", Power = "", Sync = "",
                             Document = "", Refresh = "", Folder = "", Check = "", Rotate = "",
-                            Brightness = "", Back = "", Forward = "";
+                            Controller = "\ue7fc", Menu = "\ue71d", Brightness = "", Back = "", Forward = "";
     }
 
     /// <summary>Controls that know how tall they are for a width.</summary>
@@ -964,7 +964,7 @@ namespace SwitchCenter
     /// <summary>Navigation: a bar of big icon buttons at the bottom (portrait) or on the left (landscape).</summary>
     class NavBar : Control
     {
-        readonly List<(string glyph, string text)> items = new List<(string, string)>();
+        readonly List<(string glyph, string text, string shorter)> items = new List<(string, string, string)>();
         int selected = -1, pressed = -1;
         bool vertical;
         public event EventHandler SelectedIndexChanged;
@@ -976,7 +976,8 @@ namespace SwitchCenter
             Cursor = Cursors.Hand;
         }
 
-        public void Add(string glyph, string text) { items.Add((glyph, text)); Invalidate(); }
+        /// <param name="shorter">Shown instead where the text does not fit.</param>
+        public void Add(string glyph, string text, string shorter = null) { items.Add((glyph, text, shorter ?? text)); Invalidate(); }
 
         public bool Vertical { get => vertical; set { vertical = value; Invalidate(); } }
 
@@ -992,14 +993,14 @@ namespace SwitchCenter
             }
         }
 
-        public int BarSize => vertical ? Theme.Px(100) : Theme.Px(72);
+        public int BarSize => vertical ? Theme.Px(112) : Theme.Px(72);
 
         Rectangle ItemRect(int i)
         {
             if (vertical)
             {
-                int h = Theme.Px(76);
-                return new Rectangle(0, Theme.Px(8) + i * h, Width - 1, h);
+                int top = Theme.Px(4), h = Math.Min(Theme.Px(76), (Height - 2 * top) / Math.Max(1, items.Count));     // all of them on a low screen too
+                return new Rectangle(0, top + i * h, Width - 1, h);
             }
             int n = Math.Max(1, items.Count);
             int x0 = Width * i / n, x1 = Width * (i + 1) / n;
@@ -1039,15 +1040,18 @@ namespace SwitchCenter
                 Rectangle r = ItemRect(i);
                 bool on = i == selected;
                 Color c = on ? Theme.Accent : Theme.TextSecondary;
-                int pillW = Theme.Px(56), pillH = Theme.Px(30);
-                var pill = new RectangleF(r.X + (r.Width - pillW) / 2f, r.Y + Theme.Px(8), pillW, pillH);
+                int text = Theme.NavLabel.Height + 4, gap = Theme.Px(2);
+                int pillW = Theme.Px(56), pillH = Math.Max(Theme.Px(20), Math.Min(Theme.Px(30), r.Height - text - gap - Theme.Px(4)));
+                int top = Math.Max(0, Math.Min(Theme.Px(8), (r.Height - pillH - gap - text) / 2));
+                var pill = new RectangleF(r.X + (r.Width - pillW) / 2f, r.Y + top, pillW, pillH);
                 if (on || i == pressed)
                     using (GraphicsPath path = Theme.Round(pill, pillH / 2f))
                     using (var b = new SolidBrush(on ? Theme.AccentSoft : Theme.Pressed)) g.FillPath(b, path);
                 TextRenderer.DrawText(g, items[i].glyph, Theme.Icon, Rectangle.Round(pill), c,
                                       TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                var label = new Rectangle(r.X + 2, (int)pill.Bottom + Theme.Px(2), r.Width - 4, Theme.NavLabel.Height + 4);
-                TextRenderer.DrawText(g, items[i].text, on ? Theme.NavLabelBold : Theme.NavLabel,
+                var label = new Rectangle(r.X + 2, (int)pill.Bottom + gap, r.Width - 4, text);
+                bool fits = TextRenderer.MeasureText(g, items[i].text, Theme.NavLabelBold, Size.Empty, TextFormatFlags.NoPrefix).Width <= label.Width;
+                TextRenderer.DrawText(g, fits ? items[i].text : items[i].shorter, on ? Theme.NavLabelBold : Theme.NavLabel,
                                       label, on ? Theme.Accent : Theme.TextSecondary,
                                       TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }

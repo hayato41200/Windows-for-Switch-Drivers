@@ -112,7 +112,7 @@ Export-Certificate -Cert $cert -FilePath (Join-Path $CertDir 'SwitchWOA-Test.cer
 & $SignTool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My $sys
 if ($LASTEXITCODE -ne 0) { throw 'signtool failed (sys)' }
 foreach ($f in $ExtraFiles) {
-  if ($f -like '*.dll') {
+  if ($f -like '*.dll' -or $f -like '*.exe') {
     & $SignTool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My (Join-Path $OutDir (Split-Path $f -Leaf))
     if ($LASTEXITCODE -ne 0) { throw "signtool failed ($f)" }
   }
