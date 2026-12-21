@@ -992,6 +992,7 @@ static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
     HRESULT hr;
     LONGLONG tStart = KmNow(), tWaited;
     LONG n = InterlockedIncrement(&g_kmPresents);
+    FsNewFrame();   /* 0.61.0 */
     if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) {
         if (n <= 3) Log("dxgi: kernel present: no pfnPresentCb");
         return S_OK;
@@ -1074,13 +1075,16 @@ present:
  * changed and recomposed only the regions it had other reasons to redraw: parts of a menu
  * stayed at an older animation frame. swrumd-appkmpresent.txt: after the copy, the app's
  * present goes to the kernel too (pfnPresentCb, the app's own DXGI context). */
+#include "framesync.inc"   /* 0.61.0 */
+
 static int g_appKm = -1;
 static HRESULT AppKmPresent(SWR_DEV *d, SWR_RES *r, UINT sub, void *dxgiCtx)
 {
     DXGIDDICB_PRESENT p;
     HRESULT hr;
     static volatile LONG q;
-    CpuPresent(d, r, sub);   /* copy into the shared buffer (compose lock), GPU work waited for */
+    /* 0.61.0: hand the frame over without waiting; else copy into the shared buffer and wait for the GPU */
+    if (!FsPresent(d, r)) CpuPresent(d, r, sub);
     if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) return S_OK;
     KmContextEnsure(d, "app kernel present");
     if (!d->KmCtx) return S_OK;

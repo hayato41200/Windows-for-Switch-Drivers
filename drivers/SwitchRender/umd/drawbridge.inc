@@ -694,6 +694,7 @@ static VOID APIENTRY BrDraw(D3D10DDI_HDEVICE h, UINT count, UINT start)
     if (InterlockedIncrement(&g_drawLogs) <= 20) Log("bridge: Draw %u vertices from %u", count, start);
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count);
     FtDrawData(FALSE, count, start, 0);
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_Draw(DEV(h)->Ctx, count, start);
     DhSnap(h);
 }
@@ -704,6 +705,7 @@ static VOID APIENTRY BrDrawIndexed(D3D10DDI_HDEVICE h, UINT count, UINT start, I
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count);
     FtDrawData(TRUE, count, start, base);
     VcDraw(count, start, base);   /* 0.48.1 */
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_DrawIndexed(DEV(h)->Ctx, count, start, base);
     DhSnap(h);
 }
@@ -711,6 +713,7 @@ static VOID APIENTRY BrDrawIndexed(D3D10DDI_HDEVICE h, UINT count, UINT start, I
 static VOID APIENTRY BrDrawInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, UINT start, UINT startInst)
 {
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count * inst);
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_DrawInstanced(DEV(h)->Ctx, count, inst, start, startInst);
     DhSnap(h);
 }
@@ -718,6 +721,7 @@ static VOID APIENTRY BrDrawInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, 
 static VOID APIENTRY BrDrawIndexedInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, UINT start, INT base, UINT startInst)
 {
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count * inst);
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_DrawIndexedInstanced(DEV(h)->Ctx, count, inst, start, base, startInst);
     DhSnap(h);
 }

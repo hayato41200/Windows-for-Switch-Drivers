@@ -1,6 +1,9 @@
 static void ProfNote(void);   /* presentbridge.inc (0.26.0 sampler) */
 static void SpForget(ID3D11Resource *res);   /* srcprobe.inc (0.38.0) */
 struct SWR_DEV;
+static void FsDwmWait(struct SWR_DEV *d);   /* framesync.inc (0.61.0) */
+static void FsDestroy(struct SWR_DEV *d);
+static void FsNewFrame(void);
 static void WaitDxvkIdle(struct SWR_DEV *d, LONG n);   /* presentbridge.inc */
 static BOOL FtOn(void);
 static BOOL ApFlush(struct SWR_DEV *d);      /* mergedpanel.inc (0.57.0) */
@@ -743,6 +746,7 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     d->Vk = NULL;
     KmaDestroy(d);
     ApDestroy(d->Dev);   /* 0.57.0 */
+    FsDestroy(d);        /* 0.61.0 */
     if (d->PresQuery) ID3D11Query_Release(d->PresQuery);
     d->PresQuery = NULL;
     if (d->HrTimer) CloseHandle(d->HrTimer);
