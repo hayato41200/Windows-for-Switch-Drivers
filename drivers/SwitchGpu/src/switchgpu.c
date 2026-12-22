@@ -8157,6 +8157,30 @@ static NTSTATUS StartResident(PSWGPU_DEVICE Dev)
             Trace(L"G3IdleSlowNow", Rd(Dev->Bar0, 0x020160u));
         }
         {
+            /* GM20B thermal / over-current clock slowdown (separate from the
+             * idle slowdown above).
+             * Based on tgm_therm_setup as arranged by
+             * [brunostjohn](https://github.com/steck0714/ios-on-switch-lmao/commits?author=brunostjohn)
+             * (drivers/TegraGM20B/TegraGM20BTherm.h), following NVIDIA nvgpu
+             * gm20b_init_therm_setup_hw (MIT, Copyright (c) 2015-2018 NVIDIA
+             * CORPORATION). Added on 2026-12-22. */
+            static const ULONG therm[][3] = { /* register, mask, set */
+                {0x020798u, 0xffffffffu, 0x00000007u},
+                {0x020700u, 0xffffffffu, 0x00000200u},
+                {0x020704u, 0xffffffffu, 0x00000600u},
+                {0x020708u, 0xffffffffu, 0x00000e00u},
+                {0x0202c8u, 0xffffffffu, 0x0e386081u},
+                {0x0202ccu, 0xffffffffu, 0x0e38e38eu},
+                {0x0203c0u, 0x00010000u, 0x00010000u},
+                {0x020130u, 0x81000000u, 0x81000000u},
+                {0x0202c4u, 0xffffffffu, 0x00000020u},
+                {0x0202c0u, 0x00000001u, 0x00000001u},
+            };
+            ULONG t;
+            for (t = 0; t < sizeof(therm) / sizeof(therm[0]); ++t)
+                (VOID)F2cUpdate(Dev, therm[t][0], therm[t][1], therm[t][2]);
+        }
+        {
             /* Claude 0.7.0: enable the GPU interrupt sources only once the GPU is
              * resident. A failure leaves them off (E3 then reports it); the
              * resident GPU itself stays usable as in 0.6.0. */
