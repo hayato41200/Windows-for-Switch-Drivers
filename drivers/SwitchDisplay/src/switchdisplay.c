@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010D32u   /* 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
+#define SWD_VERSION        0x00010D33u   /* 1.13.51: programs with slow frames wait for them again (swrumd 0.61.2). 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 

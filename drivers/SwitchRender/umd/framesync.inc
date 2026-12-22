@@ -8,11 +8,18 @@
  * "frame n is done", and DWM waits for frames on their way before it draws, FS_DWM_MS at most.
  * The program uses this only while DWM looks at the table (Beat); else it waits as before.
  * The table holds only counters: the worst a program can do with it is to delay DWM by FS_DWM_MS a few times.
+ * 0.61.2: osu! lost parts of its picture in single frames (2026-12-22): its frames take longer on the GPU than the
+ * 8 ms DWM waited, so DWM read the shared texture before the copy. Now a program whose frames are slow waits for
+ * them itself, as before 0.61.0, and notes them only when they are done: DWM neither reads them too early nor
+ * waits for them. DWM_MS (24) covers the few slow frames before that, and single ones of a fast program.
  * Off: C:\Users\Public\swrumd-framesync-off.txt */
 #define FS_NAME    "Local\\swrumd-frames"
 #define FS_MAGIC   0x31534653u     /* 'SFS1' */
 #define FS_SLOTS   64
-#define FS_DWM_MS  8
+#define FS_DWM_MS  24
+#define FS_SLOW_US 7000           /* 0.61.2: a frame that ends later than this after its present is slow */
+#define FS_SLOW_ON 12             /* slow frame +4, other -1: wait from 3 slow ones in a row... */
+#define FS_SLOW_MAX 60            /* ...until up to 60 fast ones have passed */
 typedef struct { volatile LONG Pid, Pend, Done, Frames, WaitUs, Late; LONG Rsv[2]; } FS_SLOT;
 typedef struct {
     volatile LONG Magic;
@@ -32,6 +39,9 @@ static struct {
     ID3D11DeviceContext4 *Ctx4;
     HANDLE Thread, Work, Idle, Ev;
     volatile LONG Stop, Val;
+    volatile LONG Score;           /* 0.61.2: how slow the last frames were */
+    LONGLONG Sent;
+    BOOL Slow;
     BOOL Failed;
     /* dwm.exe */
     volatile LONG NewFrame;
@@ -132,6 +142,11 @@ static DWORD WINAPI FsThread(LPVOID a)
         s = g_fs.S;
         if (SUCCEEDED(ID3D11Fence_SetEventOnCompletion(g_fs.Fence, (UINT64)v, g_fs.Ev)) &&
             WaitForSingleObject(g_fs.Ev, 2000) != WAIT_OBJECT_0) Log("frame sync: frame %ld not finished after 2 s", v);
+        {   /* 0.61.2 */
+            LONG us = FsUs(KmNow() - g_fs.Sent), k = g_fs.Score + (us > FS_SLOW_US ? 4 : -1);
+            InterlockedExchange(&g_fs.Score, k < 0 ? 0 : k > FS_SLOW_MAX ? FS_SLOW_MAX : k);
+            if (s && us > FS_SLOW_US) InterlockedIncrement(&s->Late);
+        }
         if (s) InterlockedExchange(&s->Done, v);
         SetEvent(g_fs.Idle);
     }
@@ -174,6 +189,7 @@ static BOOL FsStart(SWR_DEV *d)
     if (d5) ID3D11Device5_Release(d5);
     if (ok) {
         g_fs.Val = 0;
+        g_fs.Score = 0; g_fs.Slow = FALSE;
         g_fs.Work = CreateEventW(NULL, FALSE, FALSE, NULL);
         g_fs.Idle = CreateEventW(NULL, TRUE, TRUE, NULL);
         g_fs.Ev = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -237,8 +253,20 @@ static BOOL FsPresent(SWR_DEV *d, SWR_RES *r)
     ID3D11DeviceContext_Flush(d->Ctx);
     ResetEvent(g_fs.Idle);
     InterlockedExchange(&g_fs.Val, v);
-    InterlockedExchange(&g_fs.S->Pend, v);      /* before the kernel tells DWM */
-    SetEvent(g_fs.Work);
+    g_fs.Sent = KmNow();
+    if (g_fs.Slow ? g_fs.Score == 0 : g_fs.Score >= FS_SLOW_ON) {      /* 0.61.2 */
+        static volatile LONG q;
+        g_fs.Slow = !g_fs.Slow;
+        if (LogQuota(&q, 20)) Log("frame sync: frame %ld: %s", v, g_fs.Slow ? "slow frames, this program waits for them" : "fast frames, no wait");
+    }
+    if (g_fs.Slow) {
+        SetEvent(g_fs.Work);
+        WaitForSingleObject(g_fs.Idle, 2500);
+        InterlockedExchange(&g_fs.S->Pend, v);      /* done already: DWM has nothing to wait for */
+    } else {
+        InterlockedExchange(&g_fs.S->Pend, v);      /* before the kernel tells DWM */
+        SetEvent(g_fs.Work);
+    }
     InterlockedIncrement(&g_fs.S->Frames);
     InterlockedExchangeAdd(&g_fs.S->WaitUs, FsUs(KmNow() - t0));
     return TRUE;
