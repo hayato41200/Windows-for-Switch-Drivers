@@ -12,12 +12,18 @@
  * 8 ms DWM waited, so DWM read the shared texture before the copy. Now a program whose frames are slow waits for
  * them itself, as before 0.61.0, and notes them only when they are done: DWM neither reads them too early nor
  * waits for them. DWM_MS (24) covers the few slow frames before that, and single ones of a fast program.
+ * 0.63.0: osu! waited 24 ms of each 54 ms frame while the GPU was half idle. Frames that end within FS_SLOW_US (35 ms)
+ * no longer make the program wait; DWM waits for them, FS_DWM_MS (45) at most, and draws at the program's pace
+ * meanwhile. Only slower ones make the program wait itself. (0.62.0 held the present back in the kernel with a
+ * semaphore: dxgkrnl refuses a queued wait, 0x80004005, unless its signal is queued already; tested with
+ * semaphores, mutexes and fences.)
  * Off: C:\Users\Public\swrumd-framesync-off.txt */
 #define FS_NAME    "Local\\swrumd-frames"
 #define FS_MAGIC   0x31534653u     /* 'SFS1' */
 #define FS_SLOTS   64
-#define FS_DWM_MS  24
-#define FS_SLOW_US 7000           /* 0.61.2: a frame that ends later than this after its present is slow */
+#define FS_DWM_MS  45             /* more than FS_SLOW_US */
+#define FS_LATE_US 7000           /* only counted (Late) */
+#define FS_SLOW_US 35000          /* 0.61.2: a frame that ends later than this after its present is slow */
 #define FS_SLOW_ON 12             /* slow frame +4, other -1: wait from 3 slow ones in a row... */
 #define FS_SLOW_MAX 60            /* ...until up to 60 fast ones have passed */
 typedef struct { volatile LONG Pid, Pend, Done, Frames, WaitUs, Late; LONG Rsv[2]; } FS_SLOT;
@@ -145,7 +151,7 @@ static DWORD WINAPI FsThread(LPVOID a)
         {   /* 0.61.2 */
             LONG us = FsUs(KmNow() - g_fs.Sent), k = g_fs.Score + (us > FS_SLOW_US ? 4 : -1);
             InterlockedExchange(&g_fs.Score, k < 0 ? 0 : k > FS_SLOW_MAX ? FS_SLOW_MAX : k);
-            if (s && us > FS_SLOW_US) InterlockedIncrement(&s->Late);
+            if (s && us > FS_LATE_US) InterlockedIncrement(&s->Late);
         }
         if (s) InterlockedExchange(&s->Done, v);
         SetEvent(g_fs.Idle);
@@ -226,7 +232,7 @@ static BOOL FsSlot(FS_TABLE *t)
     for (i = 0; i < FS_SLOTS; i++) {
         FS_SLOT *s = &t->S[i];
         if (InterlockedCompareExchange(&s->Pid, pid, 0) != 0) continue;
-        s->Frames = s->WaitUs = s->Late = 0;
+        s->Frames = s->WaitUs = s->Late = s->Rsv[1] = 0;
         InterlockedExchange(&s->Pend, g_fs.Val);
         InterlockedExchange(&s->Done, g_fs.Val);
         g_fs.S = s;
@@ -262,6 +268,7 @@ static BOOL FsPresent(SWR_DEV *d, SWR_RES *r)
     if (g_fs.Slow) {
         SetEvent(g_fs.Work);
         WaitForSingleObject(g_fs.Idle, 2500);
+        InterlockedIncrement(&g_fs.S->Rsv[1]);      /* 0.63.0: frames the program waited for itself */
         InterlockedExchange(&g_fs.S->Pend, v);      /* done already: DWM has nothing to wait for */
     } else {
         InterlockedExchange(&g_fs.S->Pend, v);      /* before the kernel tells DWM */
