@@ -992,6 +992,7 @@ static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
     HRESULT hr;
     LONGLONG tStart = KmNow(), tWaited;
     LONG n = InterlockedIncrement(&g_kmPresents);
+    FsDwmEnd(d);    /* 0.64.0 */
     FsNewFrame();   /* 0.61.0 */
     if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) {
         if (n <= 3) Log("dxgi: kernel present: no pfnPresentCb");
@@ -1284,7 +1285,7 @@ static HRESULT APIENTRY BrDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 static HRESULT APIENTRY BrDxgiRotate0(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 {
     SWR_RES *first, *cur, *next;
-    ID3D11Resource *res0;
+    ID3D11Resource *res0, *pres0;
     D3DKMT_HANDLE km0, kr0;
     UINT i;
     LONG n = InterlockedIncrement(&g_presentLogs);
@@ -1305,15 +1306,17 @@ static HRESULT APIENTRY BrDxgiRotate0(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a
         if (n <= 20) Log("dxgi: RotateResourceIdentities %u resources (single draw buffer): present alloc now 0x%X", a->Resources, first->KmAlloc);
         return S_OK;
     }
-    res0 = first->Res; km0 = first->KmAlloc; kr0 = first->KmRes;
+    /* 0.64.2 (osu! flicker): Pres is the texture of KmAlloc and must go with it (AppDoubleBuf). It stayed behind, so
+     * every second frame of a program with two buffers was drawn straight into the texture DWM was showing. */
+    res0 = first->Res; pres0 = first->Pres; km0 = first->KmAlloc; kr0 = first->KmRes;
     for (i = 0; i + 1 < a->Resources; i++) {
         cur = (SWR_RES *)a->pResources[i];
         next = (SWR_RES *)a->pResources[i + 1];
         if (!cur || !next) return S_OK;
-        cur->Res = next->Res; cur->KmAlloc = next->KmAlloc; cur->KmRes = next->KmRes;
+        cur->Res = next->Res; cur->Pres = next->Pres; cur->KmAlloc = next->KmAlloc; cur->KmRes = next->KmRes;
     }
     cur = (SWR_RES *)a->pResources[a->Resources - 1];
-    cur->Res = res0; cur->KmAlloc = km0; cur->KmRes = kr0;
+    cur->Res = res0; cur->Pres = pres0; cur->KmAlloc = km0; cur->KmRes = kr0;
     if (n <= 20) Log("dxgi: RotateResourceIdentities %u resources: back buffer now kernel alloc 0x%X", a->Resources, first->KmAlloc);
     return S_OK;
 }

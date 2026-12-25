@@ -57,7 +57,7 @@
 #include <stdarg.h>
 #include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.63.0"
+#define SWRUMD_VERSION "0.64.2"
 
 static char g_exe[MAX_PATH];
 static char g_exePath[MAX_PATH];

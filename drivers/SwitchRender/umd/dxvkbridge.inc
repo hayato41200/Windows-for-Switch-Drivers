@@ -4,6 +4,7 @@ struct SWR_DEV;
 static void FsDwmWait(struct SWR_DEV *d);   /* framesync.inc (0.61.0) */
 static void FsDestroy(struct SWR_DEV *d);
 static void FsNewFrame(void);
+static void FsDwmEnd(struct SWR_DEV *d);
 static void WaitDxvkIdle(struct SWR_DEV *d, LONG n);   /* presentbridge.inc */
 static BOOL FtOn(void);
 static BOOL ApFlush(struct SWR_DEV *d);      /* mergedpanel.inc (0.57.0) */

@@ -17,11 +17,19 @@
  * meanwhile. Only slower ones make the program wait itself. (0.62.0 held the present back in the kernel with a
  * semaphore: dxgkrnl refuses a queued wait, 0x80004005, unless its signal is queued already; tested with
  * semaphores, mutexes and fences.)
+ * 0.64.0: osu!'s UI still flickered at times (2026-12-25): it copied its next frame into the shared texture while DWM
+ * was composing from it. (Tests: waiting for DWM before the copy cured it; waiting for the GPU's copy engine or
+ * submitting only to an idle GPU did not.) Now both sides look at each other: DWM notes when it starts to compose
+ * (Begin) and when the GPU is done with that (DwmDone); the program announces its frame (Pend) and copies only when
+ * DWM is not composing. If both start at once DWM steps back and takes the new frame.
+ * 0.64.1: it still flickered at times: both waits were short (DWM 45 ms, the program 30 ms) and when one ran out the
+ * copy and the composition met again. Now 120 and 250 ms; both kinds of time-outs are counted (after the places).
  * Off: C:\Users\Public\swrumd-framesync-off.txt */
-#define FS_NAME    "Local\\swrumd-frames"
-#define FS_MAGIC   0x31534653u     /* 'SFS1' */
+#define FS_NAME    "Local\\swrumd-frames"   /* same name: old copies see another FS_MAGIC */
+#define FS_MAGIC   0x33534653u     /* 'SFS3' (0.64.1) */
 #define FS_SLOTS   64
-#define FS_DWM_MS  45             /* more than FS_SLOW_US */
+#define FS_DWM_MS  120             /* more than FS_SLOW_US */
+#define FS_HOLD_MS 250            /* 0.64.0: a program waits this long at most for DWM's composition (0.64.1: was 30) */
 #define FS_LATE_US 7000           /* only counted (Late) */
 #define FS_SLOW_US 35000          /* 0.61.2: a frame that ends later than this after its present is slow */
 #define FS_SLOW_ON 12             /* slow frame +4, other -1: wait from 3 slow ones in a row... */
@@ -31,8 +39,9 @@ typedef struct {
     volatile LONG Magic;
     volatile LONG Beat;            /* GetTickCount of DWM's last look */
     volatile LONG DwmFrames, DwmWaits, DwmWaitUs, DwmTimeouts;
-    LONG Rsv[2];
+    volatile LONG Begin, DwmDone;  /* 0.64.0: DWM's compositions started / finished on the GPU */
     FS_SLOT S[FS_SLOTS];
+    volatile LONG Holds, HoldUs, HoldMaxUs, HoldOver30, HoldTimeouts, DwmMaxUs, DwmOver45, Rsv2;  /* 0.64.1: programs' waits for DWM; DWM's longest */
 } FS_TABLE;
 static struct {
     int On;                        /* -1 not read yet */
@@ -83,6 +92,7 @@ static FS_TABLE *FsTable(void)
     if (h) {
         g_fs.T = (FS_TABLE *)MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(FS_TABLE));
         if (!FsDwm()) CloseHandle(h);      /* dwm keeps the name alive */
+        if (g_fs.T && FsDwm()) { g_fs.T->Begin = 0; g_fs.T->DwmDone = 0; }   /* 0.64.0: left by an ended dwm.exe */
         if (g_fs.T && FsDwm()) InterlockedExchange(&g_fs.T->Magic, (LONG)FS_MAGIC);
     }
     Log("frame sync: table %p (error %lu)", (void *)g_fs.T, g_fs.T ? 0ul : GetLastError());
@@ -96,6 +106,88 @@ static LONG FsUs(LONGLONG t)
 }
 
 static void FsNewFrame(void) { InterlockedExchange(&g_fs.NewFrame, 1); }
+/* 0.64.0, dwm.exe: a thread notes when the GPU is done with a composition */
+static struct {
+    SWR_DEV *Dev;
+    ID3D11Fence *Fence;
+    ID3D11DeviceContext4 *Ctx4;
+    HANDLE Thread, Work, Ev;
+    volatile LONG Stop, Val, Mark;     /* fence value, the Begin that goes with it */
+    BOOL Failed;
+} g_fd;
+static DWORD WINAPI FsDwmThread(LPVOID a)
+{
+    (void)a;
+    for (;;) {
+        LONG v, m;
+        WaitForSingleObject(g_fd.Work, INFINITE);
+        if (g_fd.Stop) return 0;
+        m = g_fd.Mark;                 /* before Val: never newer than the fence value waited for */
+        MemoryBarrier();
+        v = g_fd.Val;
+        if (SUCCEEDED(ID3D11Fence_SetEventOnCompletion(g_fd.Fence, (UINT64)v, g_fd.Ev))) WaitForSingleObject(g_fd.Ev, 2000);
+        if (g_fs.T) InterlockedExchange(&g_fs.T->DwmDone, m);
+    }
+}
+static void FsDwmStop(void)
+{
+    if (g_fd.Thread) {
+        InterlockedExchange(&g_fd.Stop, 1);
+        SetEvent(g_fd.Work);
+        WaitForSingleObject(g_fd.Thread, 3000);
+        CloseHandle(g_fd.Thread);
+    }
+    if (g_fd.Ctx4) ID3D11DeviceContext4_Release(g_fd.Ctx4);
+    if (g_fd.Fence) ID3D11Fence_Release(g_fd.Fence);
+    if (g_fd.Work) CloseHandle(g_fd.Work);
+    if (g_fd.Ev) CloseHandle(g_fd.Ev);
+    memset(&g_fd, 0, sizeof(g_fd));
+    if (g_fs.T) InterlockedExchange(&g_fs.T->DwmDone, g_fs.T->Begin);
+}
+static BOOL FsDwmStart(SWR_DEV *d)
+{
+    ID3D11Device5 *d5 = NULL;
+    BOOL ok;
+    if (g_fd.Dev) return g_fd.Dev == d;
+    if (g_fd.Failed) return FALSE;
+    ok = SUCCEEDED(ID3D11Device_QueryInterface(d->Dev, &IID_ID3D11Device5, (void **)&d5)) &&
+         SUCCEEDED(ID3D11Device5_CreateFence(d5, 0, D3D11_FENCE_FLAG_NONE, &IID_ID3D11Fence, (void **)&g_fd.Fence)) &&
+         SUCCEEDED(ID3D11DeviceContext_QueryInterface(d->Ctx, &IID_ID3D11DeviceContext4, (void **)&g_fd.Ctx4));
+    if (d5) ID3D11Device5_Release(d5);
+    if (ok) {
+        g_fd.Work = CreateEventW(NULL, FALSE, FALSE, NULL);
+        g_fd.Ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        ok = g_fd.Work && g_fd.Ev && (g_fd.Thread = CreateThread(NULL, 0, FsDwmThread, NULL, 0, NULL)) != NULL;
+    }
+    Log("frame sync: DWM side %s", ok ? "ready" : "failed");
+    if (!ok) { FsDwmStop(); g_fd.Failed = TRUE; return FALSE; }
+    g_fd.Dev = d;
+    return TRUE;
+}
+/* dwm.exe, at its present: everything that reads the programs' textures is drawn */
+static void FsDwmEnd(SWR_DEV *d)
+{
+    FS_TABLE *t = g_fs.T;
+    LONG b;
+    if (!FsDwm() || !t || t->Begin == g_fd.Mark) return;      /* nothing drawn since the last present */
+    b = t->Begin;
+    if (!FsDwmStart(d) || FAILED(ID3D11DeviceContext4_Signal(g_fd.Ctx4, g_fd.Fence, (UINT64)(g_fd.Val + 1)))) {
+        g_fd.Mark = b;
+        InterlockedExchange(&t->DwmDone, b);     /* programs do not wait then, as before 0.64.0 */
+        return;
+    }
+    ID3D11DeviceContext_Flush(d->Ctx);
+    InterlockedIncrement(&g_fd.Val);
+    MemoryBarrier();
+    InterlockedExchange(&g_fd.Mark, b);
+    SetEvent(g_fd.Work);
+}
+static BOOL FsPending(FS_TABLE *t)
+{
+    UINT i;
+    for (i = 0; i < FS_SLOTS; i++) if (t->S[i].Pid && (LONG)(t->S[i].Done - t->S[i].Pend) < 0) return TRUE;
+    return FALSE;
+}
 /* dwm.exe, before the first draw of a frame */
 static void FsDwmWait(SWR_DEV *d)
 {
@@ -109,6 +201,7 @@ static void FsDwmWait(SWR_DEV *d)
     InterlockedExchange(&t->Beat, (LONG)GetTickCount());
     InterlockedIncrement(&t->DwmFrames);
     t0 = KmNow();
+again:
     for (i = 0; i < FS_SLOTS; i++) {
         FS_SLOT *s = &t->S[i];
         LONG pend = s->Pend;
@@ -132,6 +225,19 @@ static void FsDwmWait(SWR_DEV *d)
             if (s->Rsv[0] == s->Done) g_fs.Miss[i]++; else g_fs.Miss[i] = 0;
             s->Rsv[0] = s->Done;
         } else g_fs.Miss[i] = 0;
+    }
+    /* 0.64.0: a program that announces a frame from here on waits for this composition; one that did it
+     * just now may not have seen Begin: step back and wait for its frame */
+    InterlockedIncrement(&t->Begin);
+    MemoryBarrier();
+    if (FsPending(t) && FsUs(KmNow() - t0) < FS_DWM_MS * 1000) {
+        InterlockedDecrement(&t->Begin);
+        goto again;
+    }
+    {   /* 0.64.1 */
+        LONG us = FsUs(KmNow() - t0);
+        if (us > t->DwmMaxUs) InterlockedExchange(&t->DwmMaxUs, us);
+        if (us > 45000) InterlockedIncrement(&t->DwmOver45);
     }
     if (waited) { InterlockedIncrement(&t->DwmWaits); InterlockedExchangeAdd(&t->DwmWaitUs, FsUs(KmNow() - t0)); }
 }
@@ -169,6 +275,7 @@ static void FsRelease(void)
 /* the device goes away (before DXVK's) */
 static void FsDestroy(SWR_DEV *d)
 {
+    if (d && g_fd.Dev == d) FsDwmStop();
     if (g_fs.Dev != d || !d) return;
     if (g_fs.Thread) {
         WaitForSingleObject(g_fs.Idle, 3000);
@@ -240,12 +347,35 @@ static BOOL FsSlot(FS_TABLE *t)
     }
     return FALSE;
 }
+/* 0.64.0, program, after its frame is announced: until DWM's composition is done on the GPU */
+static void FsHold(SWR_DEV *d, FS_TABLE *t)
+{
+    LONGLONG t0 = KmNow();
+    if ((LONG)(t->DwmDone - t->Begin) >= 0) return;
+    ID3D11DeviceContext_Flush(d->Ctx);           /* the GPU can start with the drawing meanwhile */
+    while ((LONG)(t->DwmDone - t->Begin) < 0 && FsUs(KmNow() - t0) < FS_HOLD_MS * 1000) {
+        LARGE_INTEGER due;
+        due.QuadPart = -2500;
+        if (!d->HrTimer) d->HrTimer = CreateWaitableTimerExW(NULL, NULL, 0x00000002, TIMER_ALL_ACCESS);
+        if (d->HrTimer && SetWaitableTimer(d->HrTimer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(d->HrTimer, 5);
+        else Sleep(1);
+    }
+    {   /* 0.64.1 */
+        LONG us = FsUs(KmNow() - t0);
+        InterlockedIncrement(&t->Holds);
+        InterlockedExchangeAdd(&t->HoldUs, us);
+        if (us > t->HoldMaxUs) InterlockedExchange(&t->HoldMaxUs, us);
+        if (us > 30000) InterlockedIncrement(&t->HoldOver30);
+        if ((LONG)(t->DwmDone - t->Begin) < 0) InterlockedIncrement(&t->HoldTimeouts);
+    }
+}
 /* program: hand the frame over without waiting for it. FALSE: not possible now, wait as before. */
 static BOOL FsPresent(SWR_DEV *d, SWR_RES *r)
 {
     FS_TABLE *t;
     LONGLONG t0;
     LONG v;
+    LONGLONG sent;
     if (FsDwm() || !r->Pres || !r->KmAlloc || g_noCpuPres != 1 || ComposeLockOn()) return FALSE;
     t = FsTable();
     if (!t || t->Magic != (LONG)FS_MAGIC || (DWORD)(GetTickCount() - (DWORD)t->Beat) > 500) return FALSE;
@@ -253,26 +383,30 @@ static BOOL FsPresent(SWR_DEV *d, SWR_RES *r)
     t0 = KmNow();
     if (WaitForSingleObject(g_fs.Idle, 2500) != WAIT_OBJECT_0) return FALSE;    /* one frame ahead, no more */
     if (!FsSlot(t)) return FALSE;
-    AppDoubleBuf(d, r);
     v = g_fs.Val + 1;
-    if (FAILED(ID3D11DeviceContext4_Signal(g_fs.Ctx4, g_fs.Fence, (UINT64)v))) { g_fs.Failed = TRUE; return FALSE; }
+    sent = KmNow();
+    if (g_fs.Slow) {      /* 0.64.0: the drawing first, then announce: DWM waits for the short copy only */
+        WaitDxvkIdle(d, 0x7FFFFFFF);
+        InterlockedIncrement(&g_fs.S->Rsv[1]);      /* 0.63.0: frames the program waited for itself */
+    }
+    InterlockedExchange(&g_fs.S->Pend, v);          /* 0.64.0: before the copy (was: after it) */
+    MemoryBarrier();
+    FsHold(d, t);
+    AppDoubleBuf(d, r);
+    if (FAILED(ID3D11DeviceContext4_Signal(g_fs.Ctx4, g_fs.Fence, (UINT64)v))) {
+        g_fs.Failed = TRUE;
+        InterlockedExchange(&g_fs.S->Pend, g_fs.Val);
+        return FALSE;
+    }
     ID3D11DeviceContext_Flush(d->Ctx);
     ResetEvent(g_fs.Idle);
     InterlockedExchange(&g_fs.Val, v);
-    g_fs.Sent = KmNow();
+    g_fs.Sent = sent;
+    SetEvent(g_fs.Work);
     if (g_fs.Slow ? g_fs.Score == 0 : g_fs.Score >= FS_SLOW_ON) {      /* 0.61.2 */
         static volatile LONG q;
         g_fs.Slow = !g_fs.Slow;
         if (LogQuota(&q, 20)) Log("frame sync: frame %ld: %s", v, g_fs.Slow ? "slow frames, this program waits for them" : "fast frames, no wait");
-    }
-    if (g_fs.Slow) {
-        SetEvent(g_fs.Work);
-        WaitForSingleObject(g_fs.Idle, 2500);
-        InterlockedIncrement(&g_fs.S->Rsv[1]);      /* 0.63.0: frames the program waited for itself */
-        InterlockedExchange(&g_fs.S->Pend, v);      /* done already: DWM has nothing to wait for */
-    } else {
-        InterlockedExchange(&g_fs.S->Pend, v);      /* before the kernel tells DWM */
-        SetEvent(g_fs.Work);
     }
     InterlockedIncrement(&g_fs.S->Frames);
     InterlockedExchangeAdd(&g_fs.S->WaitUs, FsUs(KmNow() - t0));

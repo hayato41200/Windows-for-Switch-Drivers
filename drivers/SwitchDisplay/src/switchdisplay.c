@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010D35u   /* 1.13.53: programs with frames up to 35 ms draw ahead, DWM waits for them up to 45 ms (swrumd 0.63.0). 1.13.51: programs with slow frames wait for them again (swrumd 0.61.2). 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
+#define SWD_VERSION        0x00010D38u   /* 1.13.56: the shared texture rotates with its buffer (swrumd 0.64.2). 1.13.55: longer waits, counted (swrumd 0.64.1). 1.13.54: a program's next frame is not copied while DWM composes from the shared texture (swrumd 0.64.0). 1.13.53: programs with frames up to 35 ms draw ahead, DWM waits for them up to 45 ms (swrumd 0.63.0). 1.13.51: programs with slow frames wait for them again (swrumd 0.61.2). 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 
