@@ -90,3 +90,12 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 - Vulkan ローダーと vkcube: `vk	oolchain-x64.cmake` で `b-loader-x64` / `b-cube-x64`。
 - DXVK: `dxvkuild-winx64-llvm.txt`（llvm-mingw）で `build-dxvk-x64`。
 - 試験アプリ: `x86_64-w64-mingw32-clang` で vkh5 / d3dh6 / d3dh6w を `buildktest-x64` に。
+
+## x86（32 ビット）版のビルド（switchdisplay 1.13.58）
+
+- Rust の標準ライブラリを足す: `rustup target add i686-pc-windows-gnullvm --toolchain stable-x86_64-pc-windows-gnullvm`。
+- NVK: `buildenv/cross-x86.ini` と `buildenv/build-x86.ps1`（`D:\Codex\h3` に置いて `build-x86.ps1 x86`）で `build-x86` を作る。`pkg_config_libdir` は空のフォルダー（`deps/none-x86/pkgconfig`）を指すこと。空の指定にすると MSYS2 の 64 ビット用ヘッダーが混ざる。
+- 32 ビットの Windows の `malloc` は 8 バイト単位なので、`vk_alloc.c` で 16 バイト単位に確保する（`nvk_cmd_buffer` が必要とする）。
+- Vulkan ローダー: `buildenv/toolchain-x86.cmake` で `b-loader-x86`（オプションは x64 と同じ）。
+- DXVK: `buildenv/dxvk/build-winx86-llvm.txt` で `build-dxvk-x86`。
+- 出来た 4 つの DLL と `nouveau_icd.json`（`library_arch` は `"32"`）を `build\Vulkan-x86` に置くと、`drivers\SwitchDisplay\build.ps1` が取り込む。Switch では `SysWOW64\swrumd.dll` と `SysWOW64\swrdxvk` に入る。

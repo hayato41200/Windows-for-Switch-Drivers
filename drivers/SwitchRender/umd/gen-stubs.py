@@ -23,6 +23,32 @@ for i in range(len(dev)):
     o.append('static SIZE_T APIENTRY SwrD%d(void) { return StubHit(0, %d); }' % (i, i))
 for i in range(len(dxgi)):
     o.append('static SIZE_T APIENTRY SwrX%d(void) { return StubHit(1, %d); }' % (i, i))
+# 32-bit x86: APIENTRY is __stdcall there, so the callee pops its arguments and every stub needs the real prototype.
+def prototypes(path, struct, names):
+    t = re.sub(r'/\*.*?\*/', '', open(path, encoding='latin-1').read(), flags=re.S)
+    t = re.sub(r'//[^\n]*', '', t)
+    b = re.search(r'typedef struct %s\s*\{(.*?)\}\s*%s;' % (struct, struct), t, re.S).group(1)
+    r = []
+    for n in names:
+        m = re.search(r'(\w+)\s+pfn%s\s*;' % n, b)
+        if m:
+            d = re.search(r'typedef\s+([\w\s\*]+?)\(\s*(?:APIENTRY|WINAPI|__stdcall)\s*\*\s*%s\s*\)\s*\((.*?)\)\s*;' % m.group(1), t, re.S)
+        else:
+            d = re.search(r'([\w\s\*]+?)\(\s*(?:APIENTRY|WINAPI|__stdcall)\s*\*\s*pfn%s\s*\)\s*\((.*?)\)\s*;' % n, b, re.S)
+        if not d: raise SystemExit('no prototype: ' + n)
+        r.append((' '.join(re.sub(r'__checkReturn|_Check_return_', '', d.group(1)).split()), ' '.join(d.group(2).split())))
+    return r
+def typed(letter, table, struct, names, protos):
+    for i, (n, (ret, args)) in enumerate(zip(names, protos)):
+        body = 'StubHit(%d, %d);' % (table, i) if ret.lower() == 'void' else 'return (%s)StubHit(%d, %d);' % (ret, table, i)
+        o.append('static %s APIENTRY Swr%s%d(%s) { %s }' % (ret, letter, i, args, body))
+        o.append('_Static_assert(__builtin_types_compatible_p(__typeof__(&Swr%s%d), __typeof__(((%s *)0)->pfn%s)), "%s");' % (letter, i, struct, n, n))
+split = next(k for k, l in enumerate(o) if l.startswith('static SIZE_T APIENTRY SwrD0('))
+o.insert(split, '#ifndef __i386__')
+o.append('#else   /* __stdcall: typed stubs, checked against the tables */')
+typed('D', 0, 'D3DWDDM1_3DDI_DEVICEFUNCS', dev, prototypes(os.path.join(inc, 'um', 'd3d10umddi.h'), 'D3DWDDM1_3DDI_DEVICEFUNCS', dev))
+typed('X', 1, 'DXGI1_3_DDI_BASE_FUNCTIONS', dxgi, prototypes(os.path.join(inc, 'um', 'dxgiddi.h'), 'DXGI1_3_DDI_BASE_FUNCTIONS', dxgi))
+o.append('#endif')
 o.append('static void *const g_devStubs[SWR_NDEV] = {')
 o += ['    (void *)SwrD%d,' % i for i in range(len(dev))] + ['};', 'static void *const g_dxgiStubs[SWR_NDXGI] = {']
 o += ['    (void *)SwrX%d,' % i for i in range(len(dxgi))] + ['};']

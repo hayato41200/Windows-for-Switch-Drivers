@@ -4521,6 +4521,54 @@ index 05f778b..81461ec 100644
  struct vk_pipeline_cache_create_info {
     /* The pCreateInfo for this pipeline cache, if any.
      *
+diff --git a/src/vulkan/util/vk_alloc.c b/src/vulkan/util/vk_alloc.c
+index 8ab1166..2b03e49 100644
+--- a/src/vulkan/util/vk_alloc.c
++++ b/src/vulkan/util/vk_alloc.c
+@@ -16,6 +16,13 @@
+ #define MAX_ALIGN alignof(uint64_t)
+ #endif
+ 
++/* 32-bit Windows: malloc() only gives 8-byte alignment, but nvk_cmd_buffer has
++ * a 16-byte aligned member and SSE code relies on it. */
++#if defined(_WIN32) && defined(__i386__)
++#include <malloc.h>
++#define VK_ALLOC_WIN32_X86 16
++#endif
++
+ static VKAPI_ATTR void * VKAPI_CALL
+ vk_default_alloc(void *pUserData,
+                  size_t size,
+@@ -23,6 +30,9 @@ vk_default_alloc(void *pUserData,
+                  VkSystemAllocationScope allocationScope)
+ {
+    assert(MAX_ALIGN % alignment == 0);
++#ifdef VK_ALLOC_WIN32_X86
++   return _aligned_malloc(size, VK_ALLOC_WIN32_X86);
++#endif
+    return malloc(size);
+ }
+ 
+@@ -34,12 +44,19 @@ vk_default_realloc(void *pUserData,
+                    VkSystemAllocationScope allocationScope)
+ {
+    assert(MAX_ALIGN % alignment == 0);
++#ifdef VK_ALLOC_WIN32_X86
++   return _aligned_realloc(pOriginal, size, VK_ALLOC_WIN32_X86);
++#endif
+    return realloc(pOriginal, size);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL
+ vk_default_free(void *pUserData, void *pMemory)
+ {
++#ifdef VK_ALLOC_WIN32_X86
++   _aligned_free(pMemory);
++   return;
++#endif
+    free(pMemory);
+ }
+ 
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 index f40f078..cbb5e9e 100644
 --- a/src/vulkan/wsi/wsi_common.c

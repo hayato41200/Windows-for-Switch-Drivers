@@ -848,6 +848,8 @@ static DWORD WINAPI ProfThread(LPVOID p)
             if (SuspendThread(th[t]) != (DWORD)-1) {
 #ifdef __aarch64__
                 if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Lr; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Pc; thCount[t]++; }
+#elif defined(__i386__)
+                if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Eip; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Eip; thCount[t]++; }
 #else
                 if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Rip; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Rip; thCount[t]++; }
 #endif
