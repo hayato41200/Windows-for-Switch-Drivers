@@ -1,0 +1,17 @@
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 9a45f10..aa1570c 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -429,8 +429,11 @@ namespace dxvk {
+     const DxvkInstance&               instance) {
+     // Descriptor buffers cause perf regressions on some GPUs
+     if (m_featuresSupported.extDescriptorBuffer.descriptorBuffer) {
++      // SwitchWOA: before Turing NVK can bind uniform buffers as hardware constant
++      // buffers only from descriptor sets. With descriptor buffers every constant
++      // read is a bounds-checked memory load.
+       bool enableDescriptorBuffer = m_properties.vk12.driverID == VK_DRIVER_ID_MESA_RADV
+-                                 || m_properties.vk12.driverID == VK_DRIVER_ID_MESA_NVK
++                                 || (m_properties.vk12.driverID == VK_DRIVER_ID_MESA_NVK && m_hasMeshShader)
+                                  || m_properties.vk12.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS
+                                  || m_properties.vk12.driverID == VK_DRIVER_ID_MESA_LLVMPIPE;
+ 
