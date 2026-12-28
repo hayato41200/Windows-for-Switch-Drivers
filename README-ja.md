@@ -2,6 +2,8 @@
 
 [English](README.md) | 日本語
 
+**専用サイト: <https://hayato41200.github.io/Windows-for-Switch/ja/>**（[導入ガイド](https://hayato41200.github.io/Windows-for-Switch/ja/install)、[対応機種](https://hayato41200.github.io/Windows-for-Switch/ja/compatibility)、[困ったとき](https://hayato41200.github.io/Windows-for-Switch/ja/faq)）
+
 Windows on ARM (ARM64) で動く、Nintendo Switch（Tegra210 / Erista）用のドライバーと、コントロールセンター（SwitchCenter）、SD を作る PC 用の道具（SwitchPatcher）です。
 
 UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch) にあります。このリポジトリのドライバーは、そちらの UEFI（R367 以降）が DSDT に追加するデバイスを使います。今の UEFI は hekate から起動する R449H で、このリポジトリのリリースに `bl33-R449H.bin` として付けています。

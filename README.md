@@ -2,6 +2,8 @@
 
 English | [日本語](README-ja.md)
 
+**Project site: <https://hayato41200.github.io/Windows-for-Switch/>** ([installation guide](https://hayato41200.github.io/Windows-for-Switch/install), [compatibility](https://hayato41200.github.io/Windows-for-Switch/compatibility), [troubleshooting](https://hayato41200.github.io/Windows-for-Switch/faq))
+
 Drivers, a control center (SwitchCenter) and a PC tool that prepares the SD (SwitchPatcher) for Windows on ARM (ARM64) on the Nintendo Switch (Tegra210 / Erista).
 
 The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R449H, started from hekate; it is attached to this repository's releases as `bl33-R449H.bin`.
