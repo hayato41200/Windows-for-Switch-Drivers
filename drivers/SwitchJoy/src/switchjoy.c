@@ -25,7 +25,7 @@
 #include <wdf.h>
 #include <vhf.h>
 
-#define SWJOY_VERSION       0x00000600u         /* 0.6.0: only the quick menu gets the input while it is open (SWJOY_HOLD). 0.5.0: a wireless Joy-Con (fed by switchjoysvc) is part of the same gamepad */
+#define SWJOY_VERSION       0x00000603u         /* 0.6.3: the pads of the right Joy-Con's power switch (PK3) are set to 1.8 V as hekate does; only hekate's menu did it, so after a plain start they stayed at 3.3 V. 0.6.2: a silent Joy-Con is called in three ways in turn and gets longer power cuts (2, 10, 30, 60 s) with the signal pins off too; what woke it and how it was lost is recorded. 0.6.1: rail power stays on in standby (charging). 0.6.0: only the quick menu gets the input while it is open (SWJOY_HOLD). 0.5.0: a wireless Joy-Con (fed by switchjoysvc) is part of the same gamepad */
 #define PARAMS              L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\switchjoy\\Parameters"
 
 /* Tegra210 blocks. */
@@ -33,6 +33,11 @@
 #define PA_CAR              0x60006000u
 #define PA_PINMUX           0x70003000u
 #define PA_UART             0x70006000u         /* A, B 0x40, C 0x200 */
+#define PA_PMC              0x7000E000u         /* the block starts at +0x400 */
+#define PMC_NO_IOPOWER      0x444u
+#define PMC_PWR_DET         0x448u
+#define PMC_PWR_DET_VAL     0x4E4u              /* set: the group is supplied with 3.3 V */
+#define PMC_GROUP_GPIO      (1u << 21)
 
 /* Clock and reset. */
 #define CAR_RST_L_SET       0x300u
@@ -83,12 +88,14 @@
 #define UART_LCR            (0x0C / 4)
 #define UART_MCR            (0x10 / 4)
 #define UART_LSR            (0x14 / 4)
+#define UART_MSR            (0x18 / 4)
 #define UART_SPR            (0x1C / 4)
 #define UART_IRDA_CSR       (0x20 / 4)
 #define LSR_DR              0x01u
 #define LSR_ERRORS          0x1Eu
 #define LSR_THRE            0x20u
 #define LSR_TMTY            0x40u
+#define MCR_RTS             0x02u               /* set: do not send (hekate sets it except while it reads) */
 #define MCR_RTS_EN          0x40u               /* RTS follows the receive FIFO */
 #define INVERT_TXD          0x02u
 #define INVERT_RTS          0x08u
@@ -156,6 +163,13 @@ typedef struct _JOY {
     LONGLONG UpSince;
     ULONG WirelessSleeps;                       /* for this attachment, at most 3 */
     ULONG ShortLives, Sleeps;                   /* connections that ended within 6 s, in a row */
+    /* 0.6.2: starts in a row that did not get through, and what is done about it */
+    ULONG Silent, Cuts, PowerCycles, CutMs;     /* Cuts, CutMs: in this silence; PowerCycles: all */
+    BOOLEAN ManualRts, Dark;                    /* Dark: power and signal pins are off */
+    ULONG Msr, Answers3M;
+    ULONG Lost, LostTime, LostSeconds, LostState;       /* state: battery, charge mode, KeepPower */
+    ULONG Wokes, WokeTime, WokeHow, WokeCutMs;          /* how: way 0..2, starts before it << 8 */
+    ULONG BatteryLog, BatteryTime;              /* the last 8 different levels, newest in the low digit */
     LONGLONG LastRx, NextRequest, NextDetect, NextInit, NextCharge;     /* us */
     UCHAR Rx[512];
     ULONG RxCount;
@@ -172,11 +186,12 @@ typedef struct _XPAD {
 
 typedef struct _JOY_DEVICE {
     WDFDEVICE Device;
-    volatile UCHAR *Gpio, *Car, *Pin, *UartBase;
+    volatile UCHAR *Gpio, *Car, *Pin, *UartBase, *Pmc;
     PETHREAD Thread;
     KEVENT Stop, Fed;                           /* Fed: a wireless report came in */
     PEX_TIMER Timer;
     LONGLONG Freq;
+    ULONG PadFixes, PadBefore;                  /* 0.6.3 */
     JOY Joy[2];                                 /* 0 left, 1 right: on the rails */
     JOY Air[2];                                 /* the same two without the rail; only input, battery and calibration */
     struct { UCHAR Data[49], Length; BOOLEAN New, Start; } AirIn[4];    /* two waiting reports per side, under XLock */
@@ -186,6 +201,7 @@ typedef struct _JOY_DEVICE {
     ULONG Reports, ReportErrors;
     BOOLEAN SafeMode, UseHid;
     ULONG RateMs;
+    BOOLEAN KeepRail;                           /* 0.6.1: set by D0Exit for standby (not for removal) */
     /* XInput */
     KSPIN_LOCK XLock;
     WDFQUEUE GuideQueue;
@@ -340,11 +356,20 @@ static VOID UartSend(JOY_DEVICE *D, JOY *J, const UCHAR *Data, ULONG Length)
         if (NowUs(D) > limit) { J->TxTimeouts++; return; }
 }
 
+/* Seconds since 1970, for the record. */
+static ULONG UnixTime(VOID)
+{
+    LARGE_INTEGER t;
+    KeQuerySystemTime(&t);
+    return (ULONG)((t.QuadPart - 116444736000000000ll) / 10000000);
+}
+
 /* Moves what has arrived to Rx; ends when nothing came for IdleUs. */
 static VOID UartReceive(JOY_DEVICE *D, JOY *J, ULONG IdleUs)
 {
     const LONGLONG limit = NowUs(D) + 4000;
     LONGLONG idle = NowUs(D) + IdleUs;
+    if (J->ManualRts) Uw(J, UART_MCR, 0u);
     while (NowUs(D) < limit) {
         const ULONG lsr = Ur(J, UART_LSR);
         if (lsr & LSR_ERRORS) { J->LineErrors++; J->LsrSeen |= lsr & LSR_ERRORS; }
@@ -357,6 +382,7 @@ static VOID UartReceive(JOY_DEVICE *D, JOY *J, ULONG IdleUs)
             break;
         }
     }
+    if (J->ManualRts) Uw(J, UART_MCR, MCR_RTS);
 }
 
 static VOID UartInit(JOY_DEVICE *D, JOY *J, ULONG Baud)
@@ -380,15 +406,30 @@ static VOID UartInit(JOY_DEVICE *D, JOY *J, ULONG Baud)
     SpinUs(D, 96);
     Uw(J, UART_FCR, 7u);
     Uw(J, UART_IRDA_CSR, INVERT_TXD | INVERT_RTS);
-    Uw(J, UART_MCR, MCR_RTS_EN);
+    if (Baud != 1000000u) J->ManualRts = FALSE;
+    Uw(J, UART_MCR, J->ManualRts ? MCR_RTS : MCR_RTS_EN);
     (VOID)Ur(J, UART_SPR);
     SpinUs(D, 20);
     for (i = 0; i < 64u && (Ur(J, UART_LSR) & LSR_DR); ++i) (VOID)Ur(J, UART_THR);
     J->RxCount = 0;
 }
 
+/* 0.6.3: hekate, regulator_5v_enable: the GPIO pads have their supply and it is 1.8 V. PK3 (power of the right
+ * Joy-Con) and PH6 are in this group, the left one's are not. Nobody else does it on the way to Windows. */
+static VOID GpioPads(JOY_DEVICE *D)
+{
+    const ULONG off = Rd(D->Pmc, PMC_NO_IOPOWER), v33 = Rd(D->Pmc, PMC_PWR_DET_VAL);
+    if ((off & PMC_GROUP_GPIO) == 0u && (v33 & PMC_GROUP_GPIO) == 0u) return;
+    if (D->PadFixes++ == 0u) D->PadBefore = v33;
+    if (off & PMC_GROUP_GPIO) Wr(D->Pmc, PMC_NO_IOPOWER, off & ~PMC_GROUP_GPIO);
+    Wr(D->Pmc, PMC_PWR_DET, Rd(D->Pmc, PMC_PWR_DET) | PMC_GROUP_GPIO);
+    Wr(D->Pmc, PMC_PWR_DET_VAL, v33 & ~PMC_GROUP_GPIO);
+    (VOID)Rd(D->Pmc, PMC_PWR_DET_VAL);
+}
+
 static VOID JoyPower(JOY_DEVICE *D, JOY *J, BOOLEAN On)
 {
+    if (On) GpioPads(D);
     if (J->Left) {
         if (On) Wr(D->Pin, PIN_SPDIF_IN, PIN_PULL_DOWN | 1u);
         GpioOutput(D, PORT_CC, 3u, On);
@@ -397,6 +438,22 @@ static VOID JoyPower(JOY_DEVICE *D, JOY *J, BOOLEAN On)
         GpioOutput(D, PORT_K, 3u, On);
     }
     J->Powered = On;
+}
+
+/* 0.6.2: power off and nothing on the signal pins that could keep the Joy-Con half alive; and back. */
+static VOID Dark(JOY_DEVICE *D, JOY *J, BOOLEAN On)
+{
+    if (On) {
+        JoyPower(D, J, FALSE);
+        Uw(J, UART_MCR, 0u);
+        Wr(D->Pin, PIN_UART_TX(J->Index), PIN_TRISTATE | PIN_PULL_DOWN);
+        Wr(D->Pin, PIN_UART_RTS(J->Index), PIN_TRISTATE | PIN_PULL_DOWN);
+    } else {
+        Wr(D->Pin, PIN_UART_TX(J->Index), 0u);
+        Wr(D->Pin, PIN_UART_RTS(J->Index), 0u);
+        JoyPower(D, J, TRUE);
+    }
+    J->Dark = On;
 }
 
 static VOID HwStart(JOY_DEVICE *D)
@@ -554,6 +611,10 @@ static VOID TakeInput(JOY *J, const UCHAR *P)
     const ULONG mask = J->Left ? 0x00FF2900u : 0x000056FFu;     /* bits that belong to this side */
     ULONG a;
     J->Battery = P[2] >> 4;
+    if ((J->BatteryLog & 15u) != J->Battery || J->BatteryTime == 0u) {
+        J->BatteryLog = (J->BatteryLog << 4) | J->Battery;
+        J->BatteryTime = UnixTime();
+    }
     J->Buttons = (P[3] | ((ULONG)P[4] << 8) | ((ULONG)P[5] << 16)) & mask;
     J->ButtonsSeen |= J->Buttons;
     Stick(P + (J->Left ? 6 : 9), J->Stick);
@@ -780,6 +841,7 @@ static BOOLEAN Step(JOY_DEVICE *D, JOY *J, const UCHAR *Cmd, ULONG Length, UCHAR
 static VOID Connect(JOY_DEVICE *D, JOY *J)
 {
     LONGLONG sent;
+    ULONG way;
     J->Inits++;
     J->State = ST_START;
     J->Connected = FALSE;
@@ -796,9 +858,48 @@ static VOID Connect(JOY_DEVICE *D, JOY *J)
     J->VibrationOn = FALSE;
     J->FullCount = J->RumbleStop = 0;
     J->Cal.Known = FALSE;
+    J->ManualRts = FALSE;
+    /* 0.6.2: the right Joy-Con went silent in standby and stayed so for 22 h and over restarts with the rail power
+     * switched on; hekate reached it at once (2026-12-22). See GpioPads. An empty battery needs time with the power
+     * on, so the power cuts are rare; between them hekate's way of handling RTS (way 1) and a look whether it
+     * still listens at 3 Mbaud (way 2). */
+    if (J->Dark) {
+        Dark(D, J, FALSE);
+        J->NextInit = NowUs(D) + 300000;
+        return;
+    }
+    if (J->Silent >= 150u * (J->Cuts + 1u)) {   /* about every 5 minutes */
+        J->CutMs = 5000u;
+        J->Cuts++;
+        J->PowerCycles++;
+        Dark(D, J, TRUE);
+        J->NextInit = NowUs(D) + (LONGLONG)J->CutMs * 1000;
+        J->NextDetect = J->NextInit + 200000;   /* the test for "attached" would switch the pin on */
+        return;
+    }
+    way = J->Silent++ % 3u;
     if (!J->Powered) JoyPower(D, J, TRUE);
+    else GpioPads(D);
+    if (way == 2u) {
+        const ULONG packets = J->Packets;
+        UartInit(D, J, 3000000u);
+        (VOID)Step(D, J, CmdHidOff, sizeof(CmdHidOff), ST_HID_OFF, 5, 6);
+        J->State = ST_START;
+        J->Connected = FALSE;
+        if (J->Packets == packets) return;
+        J->Answers3M++;
+        J->NextInit = NowUs(D) + 2500000;       /* now it can drop the old connection */
+        return;
+    }
+    J->ManualRts = way == 1u;
     UartInit(D, J, 1000000u);
-    if (!Step(D, J, CmdHandshake, sizeof(CmdHandshake), ST_HANDSHAKE, 10, 5)) return;
+    if (!Step(D, J, CmdHandshake, sizeof(CmdHandshake), ST_HANDSHAKE, 10, 5)) { J->Msr = Ur(J, UART_MSR); return; }
+    if (J->Silent > 3u) {
+        J->Wokes++;
+        J->WokeTime = UnixTime();
+        J->WokeHow = way | (J->Silent << 8);
+        J->WokeCutMs = J->CutMs;
+    }
     if (!Step(D, J, CmdInfo, sizeof(CmdInfo), ST_INFO, 3, 4)) return;
     if ((J->Type & (JC_TYPE_L | JC_TYPE_R)) == 0u || (J->Type & JC_TYPE_HORI) != 0u) return;    /* Hori pads: later */
     if (Step(D, J, CmdBaud3M, sizeof(CmdBaud3M), ST_BAUD, 1, 4)) {
@@ -813,6 +914,7 @@ static VOID Connect(JOY_DEVICE *D, JOY *J)
         J->RateWaitMs = 0xFFFFu;
         if (!Step(D, J, CmdStatus, sizeof(CmdStatus), ST_READY, 20, 15)) return;
     }
+    J->Silent = J->Cuts = J->CutMs = 0;
     J->NextRequest = J->UpSince = NowUs(D);
     J->NextCharge = J->NextRequest + 3000000;   /* the battery level settles first */
     /* Attached while its wireless side is on, a Joy-Con answers for a moment and falls silent, again and
@@ -907,6 +1009,13 @@ static VOID Request(JOY_DEVICE *D, JOY *J, LONGLONG Now)
 
 static VOID Gone(JOY *J)
 {
+    if (J->Connected && J->Detected) {          /* fell silent on the rail */
+        J->Lost++;
+        J->LostTime = UnixTime();
+        J->LostSeconds = (ULONG)((J->LastRx - J->UpSince) / 1000000);
+        J->LostState = J->Battery | ((ULONG)J->ChargeMode << 8) | ((ULONG)J->KeepPower << 16);
+    }
+    if (!J->Detected) J->Silent = J->Cuts = J->CutMs = 0;
     if (!J->Detected || J->LastRx - J->UpSince > 6000000) J->ShortLives = 0;
     else if (J->Connected) J->ShortLives++;
     /* Still attached but silent after the power was cut: its battery cannot carry it. */
@@ -1487,6 +1596,25 @@ static VOID Record(const JOY_DEVICE *D)
         PutSide(j, L"TxTimeouts", j->TxTimeouts);
         PutSide(j, L"Inits", j->Inits);
         PutSide(j, L"Sleeps", j->Sleeps);
+        PutSide(j, L"PowerCycles", j->PowerCycles);
+        PutSide(j, L"Silent", j->Silent);
+        PutSide(j, L"CutMs", j->Dark ? j->CutMs | 0x80000000u : j->CutMs);
+        PutSide(j, L"Msr", j->Msr);
+        PutSide(j, L"Answers3M", j->Answers3M);
+        PutSide(j, L"BatteryLog", j->BatteryLog);
+        PutSide(j, L"BatteryTime", j->BatteryTime);
+        if (j->Lost != 0u) {                    /* these stay from the last time over a restart */
+            PutSide(j, L"Lost", j->Lost);
+            PutSide(j, L"LostTime", j->LostTime);
+            PutSide(j, L"LostSeconds", j->LostSeconds);
+            PutSide(j, L"LostState", j->LostState);
+        }
+        if (j->Wokes != 0u) {
+            PutSide(j, L"Wokes", j->Wokes);
+            PutSide(j, L"WokeTime", j->WokeTime);
+            PutSide(j, L"WokeHow", j->WokeHow);
+            PutSide(j, L"WokeCutMs", j->WokeCutMs);
+        }
         PutSide(j, L"KeyCheck", j->KeyCheck);
         if (j->ColorKnown) {                    /* stays for the time without the rail */
             PutSide(j, L"ColorBody", ((ULONG)j->Color[0] << 16) | ((ULONG)j->Color[1] << 8) | j->Color[2]);
@@ -1502,6 +1630,20 @@ static VOID Record(const JOY_DEVICE *D)
         PutSide(j, L"RumbleSent", j->RumbleSent);
         PutSide(j, L"KeepPower", j->KeepPower);
     }
+    /* 0.6.2: the power pins as they really are: banks K and CC (CNF, OE, OUT, IN), pinmux, PMC */
+    Put(L"PinK", (Rd(D->Gpio, GpioAddr(PORT_K, GPIO_CNF)) & 0xFFu) << 24 | (Rd(D->Gpio, GpioAddr(PORT_K, GPIO_OE)) & 0xFFu) << 16 |
+        (Rd(D->Gpio, GpioAddr(PORT_K, GPIO_OUT)) & 0xFFu) << 8 | (Rd(D->Gpio, GpioAddr(PORT_K, GPIO_IN)) & 0xFFu));
+    Put(L"PinCC", (Rd(D->Gpio, GpioAddr(PORT_CC, GPIO_CNF)) & 0xFFu) << 24 | (Rd(D->Gpio, GpioAddr(PORT_CC, GPIO_OE)) & 0xFFu) << 16 |
+        (Rd(D->Gpio, GpioAddr(PORT_CC, GPIO_OUT)) & 0xFFu) << 8 | (Rd(D->Gpio, GpioAddr(PORT_CC, GPIO_IN)) & 0xFFu));
+    Put(L"PinA", (Rd(D->Gpio, GpioAddr(PORT_A, GPIO_CNF)) & 0xFFu) << 24 | (Rd(D->Gpio, GpioAddr(PORT_A, GPIO_OE)) & 0xFFu) << 16 |
+        (Rd(D->Gpio, GpioAddr(PORT_A, GPIO_OUT)) & 0xFFu) << 8 | (Rd(D->Gpio, GpioAddr(PORT_A, GPIO_IN)) & 0xFFu));
+    Put(L"PinG", Rd(D->Gpio, GpioAddr(PORT_G, GPIO_IN)) & 0xFFu);
+    Put(L"MuxPk3", Rd(D->Pin, PIN_PK3));
+    Put(L"MuxPcc3", Rd(D->Pin, PIN_SPDIF_IN));
+    Put(L"PmcNoIoPower", Rd(D->Pmc, PMC_NO_IOPOWER));
+    Put(L"PmcPwrDet", Rd(D->Pmc, PMC_PWR_DET_VAL));
+    Put(L"PadFixes", D->PadFixes);
+    Put(L"PadBefore", D->PadBefore);
     for (i = 0; i < 2u; ++i) {
         const JOY *a = &D->Air[i];
         PutSide(a, L"AirConnected", a->Connected);
@@ -1553,9 +1695,10 @@ VOID JoyThread(PVOID Context)
                 if (!j->Detected && was) Gone(j);
             }
             if (!j->Connected && j->Detected && now >= j->NextInit) {
+                const LONGLONG before = j->NextInit;
                 Connect(D, j);
                 now = NowUs(D);
-                j->NextInit = now + 1800000;    /* the Joy-Con drops its old connection after 2 s */
+                if (j->NextInit == before) j->NextInit = now + 1800000;   /* the Joy-Con drops its old connection after 2 s; a power cut sets its own time */
             }
             if (j->Connected && now >= j->NextRequest) {
                 Request(D, j, now);
@@ -1626,7 +1769,8 @@ VOID JoyThread(PVOID Context)
             const UCHAR sleep = 0u;
             SendSub(D, j, SUB_POWER_STATE, &sleep, 1u);
         }
-        JoyPower(D, j, FALSE);
+        /* 0.6.1: an attached Joy-Con keeps its rail power through standby so it charges (it ran flat overnight) */
+        if (!j->Detected || !D->KeepRail) JoyPower(D, j, FALSE);
         Uw(j, UART_MCR, 0u);
         j->Connected = j->Detected = FALSE;
     }
@@ -1684,7 +1828,7 @@ _Use_decl_annotations_
 NTSTATUS JoyD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     JOY_DEVICE *D = JoyGet(Device);
-    UNREFERENCED_PARAMETER(Target);
+    D->KeepRail = Target == WdfPowerDeviceD3 || Target == WdfPowerDeviceD2 || Target == WdfPowerDeviceD1;
     if (D->Thread != NULL) {
         KeSetEvent(&D->Stop, IO_NO_INCREMENT, FALSE);
         (VOID)KeWaitForSingleObject(D->Thread, Executive, KernelMode, FALSE, NULL);
@@ -1716,6 +1860,7 @@ NTSTATUS JoyRelease(WDFDEVICE Device, WDFCMRESLIST Resources)
     Unmap(&D->Car);
     Unmap(&D->Pin);
     Unmap(&D->UartBase);
+    Unmap(&D->Pmc);
     if (D->Timer != NULL) {
         (VOID)ExDeleteTimer(D->Timer, TRUE, TRUE, NULL);
         D->Timer = NULL;
@@ -1736,9 +1881,10 @@ NTSTATUS JoyPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     D->Car = Map(PA_CAR);
     D->Pin = Map(PA_PINMUX);
     D->UartBase = Map(PA_UART);
+    D->Pmc = Map(PA_PMC);
     D->Timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
     Put(L"HighResTimer", D->Timer != NULL);
-    if (D->Gpio == NULL || D->Car == NULL || D->Pin == NULL || D->UartBase == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    if (D->Gpio == NULL || D->Car == NULL || D->Pin == NULL || D->UartBase == NULL || D->Pmc == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     return STATUS_SUCCESS;
 }
 

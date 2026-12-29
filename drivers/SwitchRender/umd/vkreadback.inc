@@ -8,12 +8,14 @@
  * a cached mapping that vkInvalidateMappedMemoryRanges keeps right (the W1 WSI
  * path). DXVK never picks that type, so only this file uses it.
  *
- * Per present N (ring of 2, one frame of latency like W7d):
- *   D3D11: copy the back buffer into Copy[cur] (a DEFAULT texture we own),
- *          End(Query[cur]), Flush.
- *   Then the previous frame: wait for Query[rd] (DXVK's copy is done on the
- *   GPU), submit Cb[rd] (copy Copy[rd] -> Buf[rd], recorded once) on DXVK's
- *   queue under LockSubmissionQueue, wait for its fence, invalidate, read.
+ * 0.67.0: per present N (ring of 2). Before, the program waited in every present until the GPU was done with the
+ * frame it had just sent (the copy of the previous frame was queued behind it), and its thread swapped red and blue:
+ * 85 of 168 ms in Human: Fall Flat. Now:
+ *   D3D11: copy the back buffer into Copy[cur] (a DEFAULT texture we own), hand everything to the queue, and submit
+ *          Cb[cur] right behind it (swap red and blue on the GPU: Copy -> Swz, then Swz -> Buf; recorded once).
+ *   A thread waits for the fence and paints the window. The program goes on with its next frame; it only waits when
+ *   two frames are not painted yet.
+ * swrumd-paintsync.txt: the present waits until its own frame is painted (to compare).
  * Any failure turns this off for the device; CpuPresent then uses the W7d
  * staging textures. */
 
@@ -63,6 +65,7 @@ typedef struct SWR_VKRB {
     PFN_vkEndCommandBuffer EndCommandBuffer;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
     PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
+    PFN_vkCmdBlitImage CmdBlitImage;
     PFN_vkCreateFence CreateFence;
     PFN_vkDestroyFence DestroyFence;
     PFN_vkResetFences ResetFences;
@@ -82,7 +85,15 @@ typedef struct SWR_VKRB {
     UINT W, H, Fmt, Frames;
     BOOL Coherent;
     ID3D11Texture2D *Copy[2];
-    ID3D11Query *Query[2];
+    ID3D11Texture2D *Swz[2];        /* 0.67.0: BGRA8, NULL = Copy already is */
+    /* 0.67.0: the thread that paints */
+    HANDLE Thread, Work, Done[2];   /* Done: that place of the ring is free */
+    volatile LONG Stop, Bad;
+    UINT Tail;                      /* next place to paint */
+    HWND Wnd[2];
+    LARGE_INTEGER Last;             /* sums since the last log line, ms */
+    double Sync, Rec, Lock, Full, Gpu, Paint;
+    volatile LONG Painted;
     VkCommandBuffer Cb[2];
     VkFence Fence[2];
     VkBuffer Buf[2];
@@ -92,9 +103,21 @@ typedef struct SWR_VKRB {
 
 #define VKRB_FN(x, name) (*(PFN_vkVoidFunction *)&(x) = v->GetDeviceProcAddr(v->Dev, name))
 
+/* all frames handed over are painted (or the thread is gone: at the end of a process Windows ends it first) */
+static void VkrbIdle(SWR_VKRB *v)
+{
+    int i;
+    for (i = 0; i < 2; i++) {
+        HANDLE h[2] = { v->Done[i], v->Thread };
+        if (h[0] && h[1]) WaitForMultipleObjects(2, h, FALSE, 5000);
+    }
+}
+
 static void VkrbFreeSize(SWR_VKRB *v)
 {
     int i;
+    VkrbIdle(v);
+    v->Tail = 0;
     if (v->Queue && v->QueueWaitIdle && v->Interop) {
         v->Interop->v->LockSubmissionQueue(v->Interop);
         v->QueueWaitIdle(v->Queue);
@@ -105,9 +128,9 @@ static void VkrbFreeSize(SWR_VKRB *v)
         if (v->Buf[i]) v->DestroyBuffer(v->Dev, v->Buf[i], NULL);
         if (v->Mem[i]) v->FreeMemory(v->Dev, v->Mem[i], NULL);   /* unmaps */
         if (v->Copy[i]) ID3D11Texture2D_Release(v->Copy[i]);
-        if (v->Query[i]) ID3D11Query_Release(v->Query[i]);
+        if (v->Swz[i]) ID3D11Texture2D_Release(v->Swz[i]);
         v->Fence[i] = VK_NULL_HANDLE; v->Buf[i] = VK_NULL_HANDLE; v->Mem[i] = VK_NULL_HANDLE; v->Map[i] = NULL;
-        v->Copy[i] = NULL; v->Query[i] = NULL; v->Cb[i] = VK_NULL_HANDLE;
+        v->Copy[i] = NULL; v->Swz[i] = NULL; v->Cb[i] = VK_NULL_HANDLE;
     }
     if (v->Pool) v->DestroyCommandPool(v->Dev, v->Pool, NULL);   /* frees the command buffers */
     v->Pool = VK_NULL_HANDLE;
@@ -117,7 +140,18 @@ static void VkrbFreeSize(SWR_VKRB *v)
 static void VkrbDestroy(SWR_VKRB *v)
 {
     if (!v) return;
-    if (v->State == 1) VkrbFreeSize(v);
+    if (v->Thread) {
+        VkrbIdle(v);
+        InterlockedExchange(&v->Stop, 1);
+        ReleaseSemaphore(v->Work, 1, NULL);
+        WaitForSingleObject(v->Thread, 3000);
+        CloseHandle(v->Thread);
+        v->Thread = NULL;
+    }
+    if (v->Copy[0]) VkrbFreeSize(v);
+    if (v->Work) CloseHandle(v->Work);
+    if (v->Done[0]) CloseHandle(v->Done[0]);
+    if (v->Done[1]) CloseHandle(v->Done[1]);
     if (v->Interop) v->Interop->v->Release(v->Interop);
     free(v);
 }
@@ -142,6 +176,7 @@ static BOOL VkrbInit(SWR_DEV *d, SWR_VKRB *v)
     VKRB_FN(v->EndCommandBuffer, "vkEndCommandBuffer");
     VKRB_FN(v->CmdPipelineBarrier, "vkCmdPipelineBarrier");
     VKRB_FN(v->CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
+    VKRB_FN(v->CmdBlitImage, "vkCmdBlitImage");
     VKRB_FN(v->CreateFence, "vkCreateFence");
     VKRB_FN(v->DestroyFence, "vkDestroyFence");
     VKRB_FN(v->ResetFences, "vkResetFences");
@@ -156,7 +191,7 @@ static BOOL VkrbInit(SWR_DEV *d, SWR_VKRB *v)
     VKRB_FN(v->MapMemory, "vkMapMemory");
     VKRB_FN(v->InvalidateMappedMemoryRanges, "vkInvalidateMappedMemoryRanges");
     VKRB_FN(v->QueueWaitIdle, "vkQueueWaitIdle");
-    if (!v->CreateCommandPool || !v->AllocateCommandBuffers || !v->CmdCopyImageToBuffer || !v->QueueSubmit || !v->MapMemory ||
+    if (!v->CreateCommandPool || !v->AllocateCommandBuffers || !v->CmdCopyImageToBuffer || !v->CmdBlitImage || !v->QueueSubmit || !v->MapMemory ||
         !v->InvalidateMappedMemoryRanges || !v->QueueWaitIdle || !v->WaitForFences) {
         Log("dxgi: vulkan readback: device functions missing");
         return FALSE;
@@ -195,7 +230,8 @@ static uint32_t VkrbPickType(SWR_VKRB *v, uint32_t bits, BOOL *coherent)
 static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *src)
 {
     D3D11_TEXTURE2D_DESC td = *src;
-    D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+    UINT srcFmt = (UINT)src->Format;
+    BOOL bgra = srcFmt == 87 || srcFmt == 88 || srcFmt == 91 || srcFmt == 93;
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     VkResult vr;
@@ -203,6 +239,7 @@ static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *s
     int i;
     VkDeviceSize size = (VkDeviceSize)src->Width * src->Height * 4;
     td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1; td.SampleDesc.Quality = 0;
+    if (srcFmt == 29) td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;   /* the bytes as they are: no sRGB conversion in the blit */
     td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = 0; td.MiscFlags = 0;
     pci.flags = 0;
     pci.queueFamilyIndex = v->Family;
@@ -215,7 +252,7 @@ static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *s
     if (vr != VK_SUCCESS) { Log("dxgi: vulkan readback: command buffers %d", (int)vr); return FALSE; }
     for (i = 0; i < 2; i++) {
         SWR_VKI_SURF *s = NULL;
-        VkImage img = VK_NULL_HANDLE;
+        VkImage img = VK_NULL_HANDLE, swz = VK_NULL_HANDLE, from;
         VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageCreateInfo ici;
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -231,8 +268,6 @@ static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *s
 
         hr = ID3D11Device_CreateTexture2D(d->Dev, &td, NULL, &v->Copy[i]);
         if (FAILED(hr)) { Log("dxgi: vulkan readback: copy texture 0x%08lX", (unsigned long)hr); return FALSE; }
-        hr = ID3D11Device_CreateQuery(d->Dev, &qd, &v->Query[i]);
-        if (FAILED(hr)) { Log("dxgi: vulkan readback: query 0x%08lX", (unsigned long)hr); return FALSE; }
         hr = ID3D11Texture2D_QueryInterface(v->Copy[i], &IID_SwrVkInteropSurface, (void **)&s);
         if (FAILED(hr) || !s) { Log("dxgi: vulkan readback: no interop surface 0x%08lX", (unsigned long)hr); return FALSE; }
         memset(&ici, 0, sizeof(ici));
@@ -240,6 +275,23 @@ static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *s
         hr = s->v->GetVulkanImageInfo(s, &img, &lay, &ici);
         s->v->Release(s);
         if (FAILED(hr) || !img) { Log("dxgi: vulkan readback: image info 0x%08lX", (unsigned long)hr); return FALSE; }
+        from = img;
+        if (!bgra) {
+            D3D11_TEXTURE2D_DESC bd = td;
+            VkImageLayout l2;
+            bd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            hr = ID3D11Device_CreateTexture2D(d->Dev, &bd, NULL, &v->Swz[i]);
+            if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(v->Swz[i], &IID_SwrVkInteropSurface, (void **)&s);
+            if (SUCCEEDED(hr)) {
+                memset(&ici, 0, sizeof(ici));
+                ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                hr = s->v->GetVulkanImageInfo(s, &swz, &l2, &ici);
+                s->v->Release(s);
+            }
+            if (FAILED(hr) || !swz) { Log("dxgi: vulkan readback: BGRA texture 0x%08lX", (unsigned long)hr); return FALSE; }
+            from = swz;
+        }
 
         bci.size = size;
         bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -276,6 +328,28 @@ static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *s
         ib.subresourceRange.layerCount = 1;
         v->CmdPipelineBarrier(v->Cb[i], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
                               1, &ib);
+        if (swz) {
+            VkImageMemoryBarrier sb = ib;
+            VkImageBlit bl;
+            sb.srcAccessMask = 0;
+            sb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            sb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;       /* nothing else uses it: every frame starts new */
+            sb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            sb.image = swz;
+            v->CmdPipelineBarrier(v->Cb[i], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &sb);
+            memset(&bl, 0, sizeof(bl));
+            bl.srcSubresource.aspectMask = bl.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            bl.srcSubresource.layerCount = bl.dstSubresource.layerCount = 1;
+            bl.srcOffsets[1].x = bl.dstOffsets[1].x = (int32_t)src->Width;
+            bl.srcOffsets[1].y = bl.dstOffsets[1].y = (int32_t)src->Height;
+            bl.srcOffsets[1].z = bl.dstOffsets[1].z = 1;
+            v->CmdBlitImage(v->Cb[i], img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swz, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+            sb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            sb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            sb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            sb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            v->CmdPipelineBarrier(v->Cb[i], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &sb);
+        }
         memset(&rg, 0, sizeof(rg));
         rg.bufferRowLength = src->Width;
         rg.bufferImageHeight = src->Height;
@@ -284,7 +358,7 @@ static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *s
         rg.imageExtent.width = src->Width;
         rg.imageExtent.height = src->Height;
         rg.imageExtent.depth = 1;
-        v->CmdCopyImageToBuffer(v->Cb[i], img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->Buf[i], 1, &rg);
+        v->CmdCopyImageToBuffer(v->Cb[i], from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->Buf[i], 1, &rg);
         ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         ib.dstAccessMask = 0;
         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -299,40 +373,106 @@ static BOOL VkrbSetupSize(SWR_DEV *d, SWR_VKRB *v, const D3D11_TEXTURE2D_DESC *s
                               VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 1, &bb, 1, &ib);
         vr = v->EndCommandBuffer(v->Cb[i]);
         if (vr != VK_SUCCESS) return FALSE;
-        Log("dxgi: vulkan readback: ring %d image %p layout %d -> buffer %llu bytes, memory type %u (%s)", i,
-            (void *)img, (int)lay, (unsigned long long)size, type, coh ? "coherent" : "cached, invalidated");
+        Log("dxgi: vulkan readback: ring %d image %p layout %d -> buffer %llu bytes, memory type %u (%s)%s", i,
+            (void *)img, (int)lay, (unsigned long long)size, type, coh ? "coherent" : "cached, invalidated", swz ? ", red and blue swapped by the GPU" : "");
     }
     v->W = src->Width; v->H = src->Height; v->Fmt = (UINT)src->Format; v->Frames = 0;
     return TRUE;
 }
 
-static void VkrbWaitQuery(SWR_DEV *d, ID3D11Query *q)
+/* The DDI names no window; a cached DC, because the window's own one (CS_OWNDC) belongs to its thread. */
+static void VkrbPaint(SWR_VKRB *v, HWND wnd, const void *bits)
 {
-    BOOL done = FALSE;
-    int spins = 0;
-    while (ID3D11DeviceContext_GetData(d->Ctx, (ID3D11Asynchronous *)q, &done, sizeof(done), 0) != S_OK || !done) {
-        if (++spins > 20000) { Log("dxgi: vulkan readback: query wait gave up"); break; }
-        Sleep(0);
+    BITMAPINFO bi;
+    RECT rc;
+    HDC dc = GetDCEx(wnd, NULL, DCX_CACHE | DCX_CLIPSIBLINGS);
+    if (!dc) return;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = (LONG)v->W;
+    bi.bmiHeader.biHeight = -(LONG)v->H;   /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    if (GetClientRect(wnd, &rc)) {
+        if ((UINT)rc.right == v->W && (UINT)rc.bottom == v->H) {
+            SetDIBitsToDevice(dc, 0, 0, v->W, v->H, 0, 0, 0, v->H, bits, &bi, DIB_RGB_COLORS);
+        } else {
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchDIBits(dc, 0, 0, rc.right, rc.bottom, 0, 0, (int)v->W, (int)v->H, bits, &bi, DIB_RGB_COLORS, SRCCOPY);
+        }
+    }
+    ReleaseDC(wnd, dc);
+}
+
+static DWORD WINAPI VkrbThread(LPVOID a)
+{
+    SWR_VKRB *v = (SWR_VKRB *)a;
+    LARGE_INTEGER f, t0, t1, t2;
+    QueryPerformanceFrequency(&f);
+    for (;;) {
+        UINT i;
+        VkResult vr;
+        WaitForSingleObject(v->Work, INFINITE);
+        if (v->Stop) return 0;
+        i = v->Tail & 1;
+        v->Tail++;
+        QueryPerformanceCounter(&t0);
+        vr = v->WaitForFences(v->Dev, 1, &v->Fence[i], VK_TRUE, 5000000000ull);
+        QueryPerformanceCounter(&t1);
+        if (vr != VK_SUCCESS) {
+            Log("dxgi: vulkan readback: fence %d, off", (int)vr);
+            InterlockedExchange(&v->Bad, 1);
+        } else {
+            if (!v->Coherent) {
+                VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+                mr.memory = v->Mem[i];
+                mr.size = VK_WHOLE_SIZE;
+                v->InvalidateMappedMemoryRanges(v->Dev, 1, &mr);
+            }
+            VkrbPaint(v, v->Wnd[i], v->Map[i]);
+        }
+        QueryPerformanceCounter(&t2);
+        v->Gpu += QpcMs(t0, t1, f);
+        v->Paint += QpcMs(t1, t2, f);
+        InterlockedIncrement(&v->Painted);
+        SetEvent(v->Done[i]);
     }
 }
 
-/* Returns the pixels of the previous present (the first one returns its own),
- * tightly packed (pitch = width * 4), or FALSE to use the staging fallback. */
-static BOOL VkrbRead(SWR_DEV *d, SWR_RES *r, UINT sub, const BYTE **pix, UINT *pitch, BOOL *prev)
+static BOOL VkrbStart(SWR_VKRB *v)
 {
+    if (v->Thread) return TRUE;
+    v->Work = CreateSemaphoreW(NULL, 0, 16, NULL);
+    v->Done[0] = CreateEventW(NULL, TRUE, TRUE, NULL);
+    v->Done[1] = CreateEventW(NULL, TRUE, TRUE, NULL);
+    if (v->Work && v->Done[0] && v->Done[1]) v->Thread = CreateThread(NULL, 0, VkrbThread, v, 0, NULL);
+    return v->Thread != NULL;
+}
+
+/* TRUE: this frame is on its way to the window. FALSE: use the staging textures. */
+static BOOL VkrbShow(SWR_DEV *d, SWR_RES *r, UINT sub, HWND wnd, LONG n)
+{
+    static int sync = -1;
     SWR_VKRB *v = d->Vk;
     D3D11_TEXTURE2D_DESC td;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    LARGE_INTEGER f, t0, t1, t2, ta, tb;
     VkResult vr;
-    UINT cur, rd;
+    UINT cur;
     if (!v) {
         v = d->Vk = (SWR_VKRB *)calloc(1, sizeof(SWR_VKRB));
         if (!v) return FALSE;
     }
     if (v->State < 0) return FALSE;
+    if (sync < 0) {
+        sync = TestFile("C:\\Users\\Public\\swrumd-paintsync.txt") != INVALID_FILE_ATTRIBUTES;
+        Log("dxgi: window painted by %s (swrumd-paintsync.txt)", sync ? "the present itself (test)" : "a thread of its own");
+    }
     if (v->State == 0) {
-        if (!VkrbInit(d, v)) { v->State = -1; return FALSE; }
+        if (!VkrbInit(d, v) || !VkrbStart(v)) { v->State = -1; return FALSE; }
         v->State = 1;
+        QueryPerformanceCounter(&v->Last);
     }
     ID3D11Texture2D_GetDesc((ID3D11Texture2D *)r->Res, &td);
     if (!v->Copy[0] || v->W != td.Width || v->H != td.Height || v->Fmt != (UINT)td.Format) {
@@ -340,30 +480,43 @@ static BOOL VkrbRead(SWR_DEV *d, SWR_RES *r, UINT sub, const BYTE **pix, UINT *p
         if (!VkrbSetupSize(d, v, &td)) { VkrbFreeSize(v); v->State = -1; Log("dxgi: vulkan readback off, staging fallback"); return FALSE; }
     }
     cur = v->Frames & 1;
-    rd = v->Frames ? cur ^ 1 : cur;
-    ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)v->Copy[cur], 0, 0, 0, 0, r->Res, sub, NULL);
-    ID3D11DeviceContext_End(d->Ctx, (ID3D11Asynchronous *)v->Query[cur]);
-    ID3D11DeviceContext_Flush(d->Ctx);
-    v->Frames++;
-    VkrbWaitQuery(d, v->Query[rd]);
-    v->ResetFences(v->Dev, 1, &v->Fence[rd]);
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    {
+        HANDLE h[2] = { v->Done[cur], v->Thread };
+        if (WaitForMultipleObjects(2, h, FALSE, 10000) != WAIT_OBJECT_0) InterlockedExchange(&v->Bad, 1);
+    }
+    if (v->Bad) { v->State = -1; Log("dxgi: vulkan readback off, staging fallback"); return FALSE; }
+    QueryPerformanceCounter(&t1);
+    if (td.SampleDesc.Count > 1) ID3D11DeviceContext_ResolveSubresource(d->Ctx, (ID3D11Resource *)v->Copy[cur], 0, r->Res, sub, td.Format);
+    else ID3D11DeviceContext_CopySubresourceRegion(d->Ctx, (ID3D11Resource *)v->Copy[cur], 0, 0, 0, 0, r->Res, sub, NULL);
+    v->Interop->v->FlushRenderingCommands(v->Interop);     /* recorded; LockSubmissionQueue waits until it is submitted */
+    QueryPerformanceCounter(&ta);
+    v->ResetFences(v->Dev, 1, &v->Fence[cur]);
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &v->Cb[rd];
+    si.pCommandBuffers = &v->Cb[cur];
     v->Interop->v->LockSubmissionQueue(v->Interop);
-    vr = v->QueueSubmit(v->Queue, 1, &si, v->Fence[rd]);
+    QueryPerformanceCounter(&tb);
+    vr = v->QueueSubmit(v->Queue, 1, &si, v->Fence[cur]);
     v->Interop->v->ReleaseSubmissionQueue(v->Interop);
     if (vr != VK_SUCCESS) { Log("dxgi: vulkan readback: submit %d, off", (int)vr); v->State = -1; return FALSE; }
-    vr = v->WaitForFences(v->Dev, 1, &v->Fence[rd], VK_TRUE, 2000000000ull);
-    if (vr != VK_SUCCESS) { Log("dxgi: vulkan readback: fence %d, off", (int)vr); v->State = -1; return FALSE; }
-    if (!v->Coherent) {
-        VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
-        mr.memory = v->Mem[rd];
-        mr.offset = 0;
-        mr.size = VK_WHOLE_SIZE;
-        v->InvalidateMappedMemoryRanges(v->Dev, 1, &mr);
+    v->Wnd[cur] = wnd;
+    v->Frames++;
+    ResetEvent(v->Done[cur]);
+    ReleaseSemaphore(v->Work, 1, NULL);
+    QueryPerformanceCounter(&t2);
+    if (sync) VkrbIdle(v);
+    v->Full += QpcMs(t0, t1, f);
+    v->Sync += QpcMs(t1, t2, f);
+    v->Rec += QpcMs(t1, ta, f);
+    v->Lock += QpcMs(ta, tb, f);
+    if (n % 100 == 0) {
+        double k = v->Painted ? v->Painted : 1, ms = QpcMs(v->Last, t2, f);
+        LogStat("dxgi: CPU present #%ld (vulkan, own thread): %.1f fps; program per frame: wait for a free place %.2f, hand over %.2f ms (record %.2f, earlier submits %.2f); thread: GPU wait %.2f, paint %.2f ms",
+            n, ms > 0 ? 1000.0 * v->Painted / ms : 0.0, v->Full / k, v->Sync / k, v->Rec / k, v->Lock / k, v->Gpu / k, v->Paint / k);
+        v->Full = v->Sync = v->Rec = v->Lock = v->Gpu = v->Paint = 0;
+        InterlockedExchange(&v->Painted, 0);
+        v->Last = t2;
     }
-    *pix = (const BYTE *)v->Map[rd];
-    *pitch = v->W * 4;
-    *prev = rd != cur;
     return TRUE;
 }

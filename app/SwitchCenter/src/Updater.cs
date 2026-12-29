@@ -192,7 +192,14 @@ namespace SwitchCenter
                         if (code == null) { leaveFiles = true; return Stopped(chosen, n, log); }
                         if (code != 0 && code != ExitReboot)
                             throw new InvalidOperationException(T($"pnputil が失敗しました（{code}）。", $"pnputil failed ({code})."));
-                        int marked = MarkForReinstall(d, release);
+                        int? oldStart = d.StopOld ? StopAtNextBoot(d.Service) : null;
+                        int marked;
+                        try
+                        {
+                            marked = MarkForReinstall(d, release);
+                            if (marked == 0) RestoreStart(d.Service, oldStart);    // nothing will replace it: it must start as before
+                        }
+                        catch { RestoreStart(d.Service, oldStart); throw; }
                         log(T($"  {marked} 個のデバイスを、次の起動で新しいドライバーにするようにしました。", $"  {marked} device(s) will get the new driver at the next boot."));
                         reboot = true;
                     }
@@ -287,6 +294,27 @@ namespace SwitchCenter
                 marked++;
             }
             return marked;
+        }
+
+        // switchbattery up to 1.0.0.13 never answers a query-remove: the install at the next boot then fails with 480 and
+        // the restart after it hangs. So its service is disabled for that boot; nothing runs, and the INF's AddService
+        // sets the start type back when the new driver is installed.
+        const string ServicesKey = @"SYSTEM\CurrentControlSet\Services\";
+
+        /// <summary>Disables the service; returns the old start type, or null when there was nothing to change.</summary>
+        static int? StopAtNextBoot(string service)
+        {
+            using Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(ServicesKey + service, true);
+            if (k?.GetValue("Start") is not int start || start == 4) return null;
+            k.SetValue("Start", 4, Microsoft.Win32.RegistryValueKind.DWord);
+            return start;
+        }
+
+        static void RestoreStart(string service, int? start)
+        {
+            if (start == null) return;
+            using Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(ServicesKey + service, true);
+            k?.SetValue("Start", start.Value, Microsoft.Win32.RegistryValueKind.DWord);
         }
 
         // ------------------------------------------------- control center itself

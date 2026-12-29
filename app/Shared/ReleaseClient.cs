@@ -29,6 +29,7 @@ namespace SwitchCenter
     {
         public string Service, Inf, Hwid, Version, MinUefi, SysSha256, NameJa, NameEn;
         public bool AtNextBoot;           // replaced at the next boot instead of live (GPIO, I2C)
+        public bool StopOld;              // the installed one cannot be removed while it runs: not started at that boot (battery)
     }
 
     /// <summary>
@@ -162,24 +163,7 @@ namespace SwitchCenter
             r.DriversFile = drv.GetProperty("file").GetString();
             r.DriversSha256 = drv.GetProperty("sha256").GetString().ToLowerInvariant();
             if (!assets.TryGetValue(r.DriversFile, out r.DriversUrl)) throw new InvalidDataException(r.DriversFile + " is missing in " + r.Tag);
-            foreach (JsonElement i in drv.GetProperty("items").EnumerateArray())
-            {
-                var d = new ManifestDriver
-                {
-                    Service = i.GetProperty("service").GetString(),
-                    Inf = i.GetProperty("inf").GetString(),
-                    Hwid = i.GetProperty("hwid").GetString(),
-                    Version = i.GetProperty("version").GetString(),
-                    MinUefi = i.GetProperty("minUefi").GetString(),
-                    SysSha256 = i.GetProperty("sysSha256").GetString().ToLowerInvariant(),
-                    NameJa = i.TryGetProperty("nameJa", out JsonElement ja) ? ja.GetString() : null,
-                    NameEn = i.TryGetProperty("nameEn", out JsonElement en) ? en.GetString() : null,
-                };
-                d.AtNextBoot = i.TryGetProperty("installAt", out JsonElement at) ? at.GetString() == "boot" : Array.IndexOf(AtNextBoot, d.Service) >= 0;
-                if (!ServicePattern.IsMatch(d.Service) || !System.Version.TryParse(d.Version, out _) || !HwidPattern.IsMatch(d.Hwid))
-                    throw new InvalidDataException("bad manifest entry " + d.Service);
-                r.Drivers.Add(d);
-            }
+            ReadDrivers(drv, r.Drivers);
             if (root.TryGetProperty("sd", out JsonElement sd))
             {
                 r.Sd = new SdBoot
@@ -228,6 +212,42 @@ namespace SwitchCenter
                 return p;
             }
             return (inf, Checked(sd.Loader, sd.LoaderSha256), Checked(sd.LoaderNoCid, sd.LoaderNoCidSha256));
+        }
+
+        /// <summary>
+        /// "items", then "guarded": drivers whose installed version must not run while it is replaced (StopOld).
+        /// Control centers before 0.19.1 do not know "guarded", so they never replace such a driver the wrong way;
+        /// they offer it after they updated themselves. "position" is the place in the list.
+        /// </summary>
+        internal static void ReadDrivers(JsonElement drv, List<ManifestDriver> into)
+        {
+            foreach (JsonElement i in drv.GetProperty("items").EnumerateArray()) into.Add(ReadDriver(i));
+            if (!drv.TryGetProperty("guarded", out JsonElement guarded)) return;
+            foreach (JsonElement i in guarded.EnumerateArray())
+            {
+                ManifestDriver d = ReadDriver(i);
+                d.AtNextBoot = d.StopOld = true;
+                into.Insert(Math.Clamp(i.GetProperty("position").GetInt32(), 0, into.Count), d);
+            }
+        }
+
+        static ManifestDriver ReadDriver(JsonElement i)
+        {
+            var d = new ManifestDriver
+            {
+                Service = i.GetProperty("service").GetString(),
+                Inf = i.GetProperty("inf").GetString(),
+                Hwid = i.GetProperty("hwid").GetString(),
+                Version = i.GetProperty("version").GetString(),
+                MinUefi = i.GetProperty("minUefi").GetString(),
+                SysSha256 = i.GetProperty("sysSha256").GetString().ToLowerInvariant(),
+                NameJa = i.TryGetProperty("nameJa", out JsonElement ja) ? ja.GetString() : null,
+                NameEn = i.TryGetProperty("nameEn", out JsonElement en) ? en.GetString() : null,
+            };
+            d.AtNextBoot = i.TryGetProperty("installAt", out JsonElement at) ? at.GetString() == "boot" : Array.IndexOf(AtNextBoot, d.Service) >= 0;
+            if (!ServicePattern.IsMatch(d.Service) || !System.Version.TryParse(d.Version, out _) || !HwidPattern.IsMatch(d.Hwid))
+                throw new InvalidDataException("bad manifest entry " + d.Service);
+            return d;
         }
 
         /// <summary>Downloads url to path and checks its SHA-256 (lower-case hex).</summary>

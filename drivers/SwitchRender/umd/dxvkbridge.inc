@@ -1,6 +1,10 @@
 static void ProfNote(void);   /* presentbridge.inc (0.26.0 sampler) */
 static void SpForget(ID3D11Resource *res);   /* srcprobe.inc (0.38.0) */
 struct SWR_DEV;
+static void FsDwmWait(struct SWR_DEV *d);   /* framesync.inc (0.61.0) */
+static void FsDestroy(struct SWR_DEV *d);
+static void FsNewFrame(void);
+static void FsDwmEnd(struct SWR_DEV *d);
 static void WaitDxvkIdle(struct SWR_DEV *d, LONG n);   /* presentbridge.inc */
 static BOOL FtOn(void);
 static BOOL ApFlush(struct SWR_DEV *d);      /* mergedpanel.inc (0.57.0) */
@@ -78,7 +82,11 @@ static HRESULT DxInit(void)
     if (g_dxInitHr != S_FALSE) return g_dxInitHr;
     g_dxInitHr = E_FAIL;
     GetSystemDirectoryA(g_dxDir, sizeof(g_dxDir) - 16);
+#ifdef __x86_64__
+    lstrcatA(g_dxDir, "\\swrdxvk-x64");   /* 0.60.0: x64 programs (emulated) use x64 DXVK + NVK */
+#else
     lstrcatA(g_dxDir, "\\swrdxvk");
+#endif
     snprintf(icd, sizeof(icd), "%s\\nouveau_icd.json", g_dxDir);
     SetEnvironmentVariableA("VK_DRIVER_FILES", icd);
     SetEnvironmentVariableA("LOADER_USE_UNSAFE_FILE_SEARCH", "1");   /* the loader ignores VK_DRIVER_FILES when elevated otherwise */
@@ -105,6 +113,11 @@ static HRESULT DxInit(void)
     /* 0.58.0: without swrumd-nvktrace.txt no lines for each submit, wait and bind (~400 lines/s in dwm.exe). */
     if (TestFile("C:\\Users\\Public\\swrumd-nvktrace.txt") == INVALID_FILE_ATTRIBUTES)
         _putenv_s("SWGPU_TRACE_QUIET", "1");
+    /* 0.68.0 (test): swrumd-nvksyncio.txt = the old one-request-at-a-time handle of NVK, for comparison. */
+    if (TestFile("C:\\Users\\Public\\swrumd-nvksyncio.txt") != INVALID_FILE_ATTRIBUTES) {
+        _putenv_s("SWGPU_SYNC_IO", "1");
+        Log("bridge: NVK with the old synchronous handle (test)");
+    }
     /* W7e: NVK caches HOST_CACHED (non-coherent) mappings only with this; DXVK
      * never uses that type, only vkreadback.inc does. */
     _putenv_s("SWGPU_CACHED", "all");
@@ -212,6 +225,7 @@ typedef struct SWR_DEV {
     struct SWR_KMA *Kma;              /* 0.23.0: present thread (presentbridge.inc) */
     ID3D11DeviceContext1 *C1;         /* 0.43.0: constant buffer offsets (not referenced; lives with Ctx) */
     int C1Tried;
+    struct SWR_KEEP **Bound;          /* 0.66.0: kept textures set for shaders, 6 stages x 128 slots (texkeep.inc) */
 } SWR_DEV;
 _Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
 
@@ -227,6 +241,9 @@ typedef struct SWR_RES {
     UINT CpuSize;       /* bytes of that buffer */
     ULONG UpHash;       /* 0.45.0: hash of the last UpdateSubresourceUP of a buffer (Cpu = NULL then) */
     UINT VidPn;         /* 0.52.0: a primary's VidPn source (0 panel or TV, 1 the other screen) */
+    UCHAR Drop;         /* 0.65.0: this many of the app's largest mips are not in Res (texreduce.inc) */
+    UCHAR Counted;      /* 0.65.0: Res counts in g_trBytes */
+    struct SWR_KEEP *Keep;   /* 0.66.0: the picture is in pageable memory, Res only while it is used (texkeep.inc) */
 } SWR_RES;
 
 typedef struct SWR_RTV {
@@ -240,7 +257,7 @@ typedef struct SWR_RTV {
 
 static ID3D11RenderTargetView *RtvGet(SWR_RTV *v);
 
-_Static_assert(sizeof(SWR_RES) <= 64 && sizeof(SWR_RTV) <= 64, "fits the Calc*Size answer");
+_Static_assert(sizeof(SWR_RES) <= 96 && sizeof(SWR_RTV) <= 96, "fits the Calc*Size answer");
 
 #define DEV(h) ((SWR_DEV *)(h).pDrvPrivate)
 #define RES(h) ((SWR_RES *)(h).pDrvPrivate)
@@ -422,12 +439,27 @@ static void KernelAllocate(SWR_DEV *d, SWR_RES *r, const D3D11DDIARG_CREATERESOU
     r->KmAlloc = ai.hAllocation;
 }
 
+/* 0.44.0: shader resource views keep their resource and view desc: RotateResourceIdentities
+ * moves the textures under DWM's swap chain resources, and a view made before the rotation
+ * still showed the old texture (render target views were already made again, 0.21.1). */
+typedef struct SWR_SRV {
+    IUnknown *Obj;      /* same place as SWR_OBJ.Obj */
+    UINT Kind;
+    struct SWR_RES *Res;
+    ID3D11Resource *Made;   /* the texture Obj was made from (not referenced) */
+    D3D11_SHADER_RESOURCE_VIEW_DESC Desc;
+    struct SWR_SRV *Next;   /* 0.66.0: views of the same kept texture (texkeep.inc) */
+    BOOL Kept;              /* it is in that list (Res is not looked at otherwise) */
+} SWR_SRV;
+#include "texreduce.inc"   /* 0.65.0: big textures without their largest mips */
+#include "texkeep.inc"     /* 0.66.0: textures in GPU memory only while used */
+
 static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *a,
                                       D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRt)
 {
     SWR_DEV *d = DEV(hDevice);
     SWR_RES *r = RES(hResource);
-    D3D11_SUBRESOURCE_DATA init[64];
+    D3D11_SUBRESOURCE_DATA few[64], *init = few;
     D3D11_SUBRESOURCE_DATA *pInit = NULL;
     HRESULT hr = E_NOTIMPL;
     UINT n = a->MipLevels * (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D ? 1 : a->ArraySize) *
@@ -440,7 +472,10 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
         Log("bridge: CreateResource dim %u misc 0x%X bind 0x%X primary %s (source %u, %ux%u)", (UINT)a->ResourceDimension,
             a->MiscFlags, a->BindFlags, a->pPrimaryDesc ? "yes" : "no", a->pPrimaryDesc ? (UINT)a->pPrimaryDesc->VidPnSourceId : 0,
             a->pPrimaryDesc ? a->pPrimaryDesc->ModeDesc.Width : 0, a->pPrimaryDesc ? a->pPrimaryDesc->ModeDesc.Height : 0);
-    if (a->pInitialDataUP && n <= 64) {
+    /* 0.65.1: any number (a 1024 cube with mips has 66; more than 64 lost its picture) */
+    if (a->pInitialDataUP && n > 64) init = (D3D11_SUBRESOURCE_DATA *)HeapAlloc(GetProcessHeap(), 0, n * sizeof(*init));
+    if (a->pInitialDataUP && !init) { DevError(d, E_OUTOFMEMORY, "CreateResource"); return; }
+    if (a->pInitialDataUP) {
         for (i = 0; i < n; i++) {
             init[i].pSysMem = a->pInitialDataUP[i].pSysMem;
             init[i].SysMemPitch = a->pInitialDataUP[i].SysMemPitch;
@@ -466,6 +501,10 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
             td.MiscFlags |= D3D11_RESOURCE_MISC_TEXTURECUBE;
             if (td.ArraySize % 6) td.ArraySize *= 6;    /* faces, whichever way the runtime counts */
         }
+        if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D) {
+            pInit = TrReduce(r, a, &td, pInit, init);
+            if (TkCreate(d, r, a, &td, pInit)) { if (init != few) HeapFree(GetProcessHeap(), 0, init); return; }   /* 0.66.0 */
+        }
         if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && ((a->MiscFlags & SWR_MISC_KERNEL) || a->pPrimaryDesc) &&
             ShareEnabled()) {
             /* W8a: a DXVK shared texture, so that other devices / processes
@@ -489,6 +528,7 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
         }
         if (!r->Res)
             hr = ID3D11Device_CreateTexture2D(d->Dev, &td, pInit, (ID3D11Texture2D **)&r->Res);
+        if (FAILED(hr) && !r->Res && TkRoom(d)) hr = ID3D11Device_CreateTexture2D(d->Dev, &td, pInit, (ID3D11Texture2D **)&r->Res);   /* 0.66.0 */
         Log("bridge: CreateResource tex2d%s %ux%u x%u mips %u fmt %u usage %u bind 0x%X cpu 0x%X misc 0x%X ms %u -> 0x%08lX",
             a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE ? " cube" : "", td.Width, td.Height, td.ArraySize,
             td.MipLevels, (UINT)td.Format, (UINT)td.Usage, td.BindFlags, td.CPUAccessFlags, td.MiscFlags,
@@ -531,12 +571,16 @@ static VOID APIENTRY BrCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIAR
         bd.StructureByteStride = a->ByteStride;
         bd.MiscFlags = MiscToD3D11(a->MiscFlags);
         hr = ID3D11Device_CreateBuffer(d->Dev, &bd, pInit, (ID3D11Buffer **)&r->Res);
+        if (FAILED(hr) && !r->Res && TkRoom(d)) hr = ID3D11Device_CreateBuffer(d->Dev, &bd, pInit, (ID3D11Buffer **)&r->Res);   /* 0.66.0 */
         Log("bridge: CreateResource buffer %u bytes usage %u bind 0x%X -> 0x%08lX", bd.ByteWidth, (UINT)bd.Usage,
             bd.BindFlags, (unsigned long)hr);
     } else {
         Log("bridge: CreateResource dimension %u not done yet", (UINT)a->ResourceDimension);
     }
-    if (FAILED(hr)) { DevError(d, hr, "CreateResource"); return; }
+    if (init != few) HeapFree(GetProcessHeap(), 0, init);
+    /* 0.65.0: the runtime has checked the arguments already, so a failure here is memory (DXVK says E_INVALIDARG) */
+    if (FAILED(hr)) { r->Drop = 0; DevError(d, hr == E_INVALIDARG ? E_OUTOFMEMORY : hr, "CreateResource"); return; }
+    TrCount(r);
     if ((a->MiscFlags & SWR_MISC_KERNEL) || a->pPrimaryDesc) {
         if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D) KernelAllocate(d, r, a, hRt.handle);
         else Log("bridge: kernel allocation for dimension %u not done", (UINT)a->ResourceDimension);
@@ -553,6 +597,8 @@ static VOID APIENTRY BrDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOU
         r->Pres = NULL;
     } else if (r->KmAlloc) ShareForget(r->Res);
     SpForget(r->Res);   /* 0.38.0 */
+    if (r->Keep) TkDestroy(r);
+    TrUncount(r);
     if (r->Res) ID3D11Resource_Release(r->Res);
     r->Res = NULL;
     if (r->KmAlloc && d->Kt && d->Kt->pfnDeallocateCb) {
@@ -579,20 +625,56 @@ static VOID APIENTRY BrCreateRenderTargetView(D3D10DDI_HDEVICE hDevice, const D3
     v->Rtv = NULL;
     memset(&vd, 0, sizeof(vd));
     vd.Format = a->Format;
-    if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && r->Res) {
-        if (r->Samples > 1) {
-            vd.ViewDimension = a->Tex2D.ArraySize > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D11_RTV_DIMENSION_TEXTURE2DMS;
-            vd.Texture2DMSArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
-            vd.Texture2DMSArray.ArraySize = a->Tex2D.ArraySize;
-        } else if (a->Tex2D.ArraySize > 1) {
+    /* 0.65.1: every kind of target (3D, cube, 1D and buffer were refused, which lost the device: Unity's 3D color table),
+     * and one slice that is not the first one (it was drawn to slice 0). */
+    switch (a->ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER:
+        vd.ViewDimension = D3D11_RTV_DIMENSION_BUFFER;
+        vd.Buffer.FirstElement = a->Buffer.FirstElement;
+        vd.Buffer.NumElements = a->Buffer.NumElements;
+        break;
+    case D3D10DDIRESOURCE_TEXTURE1D:
+        if (a->Tex1D.ArraySize == 1 && a->Tex1D.FirstArraySlice == 0) {
+            vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1D;
+            vd.Texture1D.MipSlice = a->Tex1D.MipSlice;
+        } else {
+            vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1DARRAY;
+            vd.Texture1DArray.MipSlice = a->Tex1D.MipSlice;
+            vd.Texture1DArray.FirstArraySlice = a->Tex1D.FirstArraySlice;
+            vd.Texture1DArray.ArraySize = a->Tex1D.ArraySize;
+        }
+        break;
+    case D3D10DDIRESOURCE_TEXTURE2D:
+    case D3D10DDIRESOURCE_TEXTURECUBE: {   /* the same members */
+        BOOL one = a->Tex2D.ArraySize <= 1 && a->Tex2D.FirstArraySlice == 0;
+        UINT n = a->Tex2D.ArraySize ? a->Tex2D.ArraySize : 1;
+        if (r && r->Samples > 1) {
+            vd.ViewDimension = one ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
+            if (!one) {
+                vd.Texture2DMSArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
+                vd.Texture2DMSArray.ArraySize = n;
+            }
+        } else if (one) {
+            vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            vd.Texture2D.MipSlice = a->Tex2D.MipSlice;
+        } else {
             vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
             vd.Texture2DArray.MipSlice = a->Tex2D.MipSlice;
             vd.Texture2DArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
-            vd.Texture2DArray.ArraySize = a->Tex2D.ArraySize;
-        } else {
-            vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-            vd.Texture2D.MipSlice = a->Tex2D.MipSlice;
+            vd.Texture2DArray.ArraySize = n;
         }
+        break;
+    }
+    case D3D10DDIRESOURCE_TEXTURE3D:
+        vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
+        vd.Texture3D.MipSlice = a->Tex3D.MipSlice;
+        vd.Texture3D.FirstWSlice = a->Tex3D.FirstW;
+        vd.Texture3D.WSize = a->Tex3D.WSize;
+        break;
+    default:
+        vd.ViewDimension = D3D11_RTV_DIMENSION_UNKNOWN;
+    }
+    if (r && r->Res && vd.ViewDimension != D3D11_RTV_DIMENSION_UNKNOWN) {
         hr = ID3D11Device_CreateRenderTargetView(d->Dev, r->Res, &vd, &v->Rtv);
         if (SUCCEEDED(hr)) { v->Res = r; v->Made = r->Res; v->Desc = vd; }
     }
@@ -646,8 +728,13 @@ static VOID APIENTRY BrResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
     SWR_DEV *d = DEV(hDevice);
     SWR_RES *dst = RES(hDst), *src = RES(hSrc);
     InterlockedIncrement(&g_stCopy);
+    if (dst->Keep) TkPin(dst);   /* 0.66.0; first, it may push src out */
+    if (src->Keep) TkNeed(src);
     FtAdd('K', dst->Res, src->Res, 0, 0, 0, 0, 0);   /* 0.46.3 */
-    if (dst->Res && src->Res) ID3D11DeviceContext_CopyResource(d->Ctx, dst->Res, src->Res);
+    if (dst->Res && src->Res) {
+        if (dst->Drop | src->Drop) TrCopyAll(d, dst, src);
+        else ID3D11DeviceContext_CopyResource(d->Ctx, dst->Res, src->Res);
+    }
     Log("bridge: ResourceCopy%s", dst->Res && src->Res ? "" : " (missing resource)");
 }
 
@@ -727,6 +814,11 @@ static BOOL APIENTRY BrFlush(D3D10DDI_HDEVICE hDevice, UINT flags)
     return TRUE;
 }
 
+static double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
+{
+    return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+}
+
 #include "vkreadback.inc"   /* W7e: present readback through cached memory */
 
 static void KmaDestroy(SWR_DEV *d);   /* presentbridge.inc */
@@ -735,10 +827,12 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     SWR_DEV *d = DEV(hDevice);
     int i;
     Log("bridge: DestroyDevice");
+    TkDevGone(d);
     VkrbDestroy(d->Vk);
     d->Vk = NULL;
     KmaDestroy(d);
     ApDestroy(d->Dev);   /* 0.57.0 */
+    FsDestroy(d);        /* 0.61.0 */
     if (d->PresQuery) ID3D11Query_Release(d->PresQuery);
     d->PresQuery = NULL;
     if (d->HrTimer) CloseHandle(d->HrTimer);

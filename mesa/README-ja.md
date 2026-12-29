@@ -19,6 +19,11 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
   - 調査用: `SWGPU_TRACE=<file>` で nvkmd/swgpu の投入・待ち・同期・メモリー確保・VM_BIND を記録し、例外が起きたらモジュールとオフセットを残す。このとき `vk_error*()` のメッセージも stderr に出す。
   - 調査用（W8b3、キット 0.26.4）: `C:\Users\Public\swidd\swgpu-diag.txt` があるとき、直前の命令列 64 個・VM_BIND 256 回・投入とフェンスの対応を覚えておく。ドライバーがコンテキストを失ったと伝えたら、`C:\Users\Public\swidd\fault-<exe>-<pid>-<n>.txt` に書き出す（命令列は `vk_push_print` で読める形にする）。
   - `nvkmd_swgpu.c`: 長さ 0 の投入は飛ばす。ドライバーが「使用中」や「掃除の時間切れ」を返したら、VM_BIND と EXEC をやり直す。
+  - シェーダーの高速化（switchdisplay 1.13.57 から）:
+    - 定数バッファーをハードウェアの定数バッファーとして結び付ける（`nvk_cmd_buffer.c`、`nvk_nir_lower_descriptors.c`）。元の NVK は Turing より前ではこれをせず、読むたびに範囲の確認とメモリーの読み込みをしていた。`NVK_SWGPU_BIND_UBOS=0` で元に戻せる。
+    - 範囲を確認するメモリーの読み込みから分岐をなくす（`nvk_nir_flatten_bounded_loads.c`）。範囲外のときは GPU アドレス 0 の読み取り専用のゼロページを読むので、switchgpu 0.23.4 以降が必要。`NVK_SWGPU_FLATTEN_LOADS=0` で元に戻せる。
+    - 64 KB の定数バッファーで、配列の要素の一部を読むときの範囲の計算を直す（元のコードは大きく見積もり、専用の経路を使わなかった）。
+  - 調査用: `-DSWGPU_FAKE` でビルドすると、GPU の無い PC でシェーダーのコンパイル結果を調べられる（配布には使わない）。
   - シェーダーの保存（`swgpu_shader_store.c`、switchdisplay 1.13.39 から）: Mesa 標準のディスクキャッシュは Windows に無いので、コンパイル済みのシェーダーをプログラムごとに保存する（上限 64 MB）。`vulkan_nouveau.dll` が変わると作り直す。止めるときは `C:\Users\Public\swrumd-shaderstore-off.txt` を置く。
   - 記録の書き込み（`swgpu_alog.h`、1.13.40 から）: 記録はメモリーにため、別のスレッドがファイルに書く。SD カードが混んでいるときに、描画が書き込みを待って数秒止まるのを防ぐ。`drivers/SwitchRender/umd/alog.h` と同じ内容なので、直すときは両方を直す。投入ごとの細かい記録は、swrumd から使うときは出さない（`SWGPU_TRACE_QUIET=1`）。出すには `C:\Users\Public\swrumd-nvktrace.txt` を置く。
 - `buildenv/` … ビルド環境の設定。
@@ -57,7 +62,7 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 
 ## DXVK（H6）
 
-- `buildenv/dxvk/build-dxvk.ps1` … DXVK 2.7.1 を ARM64 向けにビルドする。ソースが無ければ取得して、`dxvk-2.7.1-libcxx22.patch`（llvm-mingw の新しい libc++ で通すための 2 か所の修正）を当てる。必要なもの: git、MSYS2 mingw64 の glslang（`pacman -S mingw-w64-x86_64-glslang`）、上の H3 のビルド環境。
+- `buildenv/dxvk/build-dxvk.ps1` … DXVK 2.7.1 を ARM64 向けにビルドする。ソースが無ければ取得して、`dxvk-2.7.1-libcxx22.patch`（llvm-mingw の新しい libc++ で通すための 2 か所の修正）、`dxvk-2.7.1-swgpu-share.patch`（テクスチャーの共有）、`dxvk-2.7.1-nvk-descriptor-sets.patch`（Turing より前の NVK では descriptor buffer を使わない。下の定数バッファーの対策に必要）、`dxvk-2.7.1-out-of-memory.patch`（メモリーを確保できないときに落ちずにエラーを返す）を当てる。必要なもの: git、MSYS2 mingw64 の glslang（`pacman -S mingw-w64-x86_64-glslang`）、上の H3 のビルド環境。
 - `buildenv/dxvk/build-winarm64.txt.in` … meson のクロス設定のひな形（llvm-mingw の場所は `build-dxvk.ps1` が埋める）。
 - 出来た `d3d11.dll`・`dxgi.dll`・`d3d9.dll`・`d3d10core.dll` は、`package.ps1` がキットの `vulkan` に入れる。DXVK は zlib ライセンス。
 
@@ -85,3 +90,12 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 - Vulkan ローダーと vkcube: `vk	oolchain-x64.cmake` で `b-loader-x64` / `b-cube-x64`。
 - DXVK: `dxvkuild-winx64-llvm.txt`（llvm-mingw）で `build-dxvk-x64`。
 - 試験アプリ: `x86_64-w64-mingw32-clang` で vkh5 / d3dh6 / d3dh6w を `buildktest-x64` に。
+
+## x86（32 ビット）版のビルド（switchdisplay 1.13.58）
+
+- Rust の標準ライブラリを足す: `rustup target add i686-pc-windows-gnullvm --toolchain stable-x86_64-pc-windows-gnullvm`。
+- NVK: `buildenv/cross-x86.ini` と `buildenv/build-x86.ps1`（`D:\Codex\h3` に置いて `build-x86.ps1 x86`）で `build-x86` を作る。`pkg_config_libdir` は空のフォルダー（`deps/none-x86/pkgconfig`）を指すこと。空の指定にすると MSYS2 の 64 ビット用ヘッダーが混ざる。
+- 32 ビットの Windows の `malloc` は 8 バイト単位なので、`vk_alloc.c` で 16 バイト単位に確保する（`nvk_cmd_buffer` が必要とする）。
+- Vulkan ローダー: `buildenv/toolchain-x86.cmake` で `b-loader-x86`（オプションは x64 と同じ）。
+- DXVK: `buildenv/dxvk/build-winx86-llvm.txt` で `build-dxvk-x86`。
+- 出来た 4 つの DLL と `nouveau_icd.json`（`library_arch` は `"32"`）を `build\Vulkan-x86` に置くと、`drivers\SwitchDisplay\build.ps1` が取り込む。Switch では `SysWOW64\swrumd.dll` と `SysWOW64\swrdxvk` に入る。

@@ -51,7 +51,7 @@ function Publish-Release([string]$dir) {
   $title = "Drivers $Version"
   $notes = @($title, '', (Get-ChangeNotes), '')
   $notes += '| Driver | Version | Device | Needs UEFI |', '|---|---|---|---|'
-  $notes += $m.drivers.items | ForEach-Object { "| $($_.service) | $($_.version) | $($_.hwid) | $($_.minUefi) |" }
+  $notes += @($m.drivers.items) + @($m.drivers.guarded | Where-Object { $_ }) | ForEach-Object { "| $($_.service) | $($_.version) | $($_.hwid) | $($_.minUefi) |" }
   $notes += '', "Control center: $($m.app.version) ($($m.app.file))"
   if ($m.patcher) { $notes += "SwitchPatcher (PC): $($m.patcher.version) ($($m.patcher.file))" }
   if ($m.uefi) { $notes += "UEFI for the hekate boot chain: $($m.uefi.version) ($($m.uefi.bl33.file)). SwitchPatcher puts it on the SD; bl31.bin is not included (use your own)." }
@@ -83,11 +83,12 @@ New-Item -ItemType Directory -Force $Stage | Out-Null
 
 $Spb = '$Kits\Include\10.0.19041.0\km\spb\1.0', '$Kits\Include\10.0.26100.0\shared'
 # Dir, driver name, source, libraries, extra includes, kit folder, hardware ID, minimum UEFI,
-# display names, and Boot = replaced at the next boot by the control center (other drivers sit on it)
+# display names, and Boot = replaced at the next boot by the control center (other drivers sit on it).
+# Guard = the installed version must not run at that boot (cannot be removed): hidden from control centers before 0.19.1
 $Drivers = @(
   @{ Dir = 'Tegra210Gpio';      Name = 'tegra210gpio';  Src = 'tegra210gpio.c';  Libs = @('msgpioclxstub.lib');          Inc = @();  Kit = 'Switch-Stage1';      Hwid = 'ACPI\SWOA0101'; MinUefi = 'R367'; Ja = 'GPIO コントローラー'; En = 'GPIO controller'; Boot = $true }
   @{ Dir = 'Tegra210I2c';       Name = 'tegra210i2c';   Src = 'tegra210i2c.c';   Libs = @('spb\1.0\spbcxstubs.lib');     Inc = $Spb; Kit = 'Switch-Stage3';      Hwid = 'ACPI\SWOA0201'; MinUefi = 'R370'; Ja = 'I2C コントローラー'; En = 'I2C controller'; Boot = $true }
-  @{ Dir = 'SwitchBattery';     Name = 'switchbattery'; Src = 'switchbattery.c'; Libs = @('battc.lib');                  Inc = $Spb; Kit = 'Switch-Battery';     Hwid = 'ACPI\SWOA0301'; MinUefi = 'R371'; Ja = 'バッテリー・USB-C'; En = 'Battery, USB-C'; Boot = $false }
+  @{ Dir = 'SwitchBattery';     Name = 'switchbattery'; Src = 'switchbattery.c'; Libs = @('battc.lib');                  Inc = $Spb; Kit = 'Switch-Battery';     Hwid = 'ACPI\SWOA0301'; MinUefi = 'R371'; Ja = 'バッテリー・USB-C'; En = 'Battery, USB-C'; Boot = $true; Guard = $true }
   @{ Dir = 'SwitchFan';         Name = 'switchfan';     Src = 'switchfan.c';     Libs = @();                             Inc = $Spb; Kit = 'Switch-Fan';         Hwid = 'ACPI\SWOA0401'; MinUefi = 'R372'; Ja = 'ファン・バックライト'; En = 'Fan, backlight'; Boot = $false }
   @{ Dir = 'SwitchTouch';       Name = 'switchtouch';   Src = 'switchtouch.c';   Libs = @('vhfkm.lib', 'libcntpr.lib');  Inc = $Spb; Kit = 'Switch-Touch';       Hwid = 'ACPI\SWOA0501'; MinUefi = 'R373'; Ja = 'タッチパネル'; En = 'Touch screen'; Boot = $false }
   @{ Dir = 'SwitchPowerButton'; Name = 'switchpwrbtn';  Src = 'switchpwrbtn.c';  Libs = @('vhfkm.lib', 'libcntpr.lib');  Inc = $Spb; Kit = 'Switch-PowerButton'; Hwid = 'ACPI\SWOA0601'; MinUefi = 'R374'; Ja = '電源ボタン'; En = 'Power button'; Boot = $false }
@@ -118,6 +119,7 @@ function Sha256([string]$path) { (Get-FileHash -Algorithm SHA256 $path).Hash.ToL
 # ---------------------------------------------------------------- drivers
 $DriverStage = Join-Path $Stage 'SwitchDrivers'
 $manifestDrivers = @()
+$guardedDrivers = @()      # Guard: only control centers from 0.19.1 on may replace it (manifest drivers.guarded)
 foreach ($d in $Drivers) {
   $dir = Join-Path $Root "drivers\$($d.Dir)"
   $build = Join-Path $Root "build\$($d.Dir)"
@@ -155,11 +157,12 @@ foreach ($d in $Drivers) {
   if ($d.Licenses) { Copy-Item (Join-Path $Root $d.Licenses) (Join-Path $kit 'licenses') -Recurse }
   if ($d.Hwid) {
     $ver = (Select-String -Path $inf -Pattern '^\s*DriverVer\s*=\s*[^,]+,\s*(\S+)').Matches[0].Groups[1].Value
-    $manifestDrivers += [ordered]@{
+    $item = [ordered]@{
       service = $d.Name; kit = $d.Kit; inf = "$($d.Kit)/$($d.Name).inf"; hwid = $d.Hwid
       version = $ver; minUefi = $d.MinUefi; sysSha256 = (Sha256 (Join-Path $build "$($d.Name).sys"))
       nameJa = $d.Ja; nameEn = $d.En; installAt = $(if ($d.Boot) { 'boot' } else { 'live' })
     }
+    if ($d.Guard) { $item.position = $manifestDrivers.Count + $guardedDrivers.Count; $guardedDrivers += $item } else { $manifestDrivers += $item }
   }
 }
 # SD boot (Switch-Sd): the loaders and nvtsdhc. Kept out of drivers.items so the
@@ -212,7 +215,7 @@ $manifest = [ordered]@{
   signer    = 'A9E1F054DFCC96F43010918892C3C30D5A522712'
   app       = [ordered]@{ version = $appVersion; file = (Split-Path $appZip -Leaf); sha256 = (Sha256 $appZip) }
   patcher   = [ordered]@{ version = $patcherVersion; file = (Split-Path $patcherZip -Leaf); sha256 = (Sha256 $patcherZip) }
-  drivers   = [ordered]@{ file = (Split-Path $driversZip -Leaf); sha256 = (Sha256 $driversZip); items = $manifestDrivers }
+  drivers   = [ordered]@{ file = (Split-Path $driversZip -Leaf); sha256 = (Sha256 $driversZip); items = $manifestDrivers; guarded = @($guardedDrivers) }
   sd        = $manifestSd
 }
 if ($HekateBl33) {

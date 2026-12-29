@@ -1088,8 +1088,8 @@ namespace SwitchCenter
             string list = string.Join("\n", todo.ConvertAll(u => $"・{u.Item.Service}: {u.Installed ?? T("無し", "none")} → {u.Item.Version}" +
                                                                (u.AtNextBoot ? T("（次の起動のとき）", " (at the next boot)") : "")));
             string bootNote = todo.Exists(u => u.AtNextBoot)
-                ? T("\n\nGPIO と I2C は、ほかのドライバーが使っているので、今は Windows に登録だけして、次に起動したときに入れ替えます。",
-                    "\n\nGPIO and I2C are used by the other drivers, so they are only added now and replaced at the next boot.")
+                ? T("\n\n「次の起動のとき」のドライバーは使用中なので、今は Windows に登録だけして、次に起動したときに入れ替えます。",
+                    "\n\nDrivers marked \"at the next boot\" are in use, so they are only added now and replaced at the next boot.")
                 : "";
             if (MessageBox.Show(this,
                     T($"{latest.Tag} から、次のドライバーを入れます。\n\n{list}\n\n管理者の確認が出ます。入れる前に、SHA-256 と署名を確かめます。{bootNote}",

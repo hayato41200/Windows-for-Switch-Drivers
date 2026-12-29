@@ -10,13 +10,17 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = switchdisplay.cat
-DriverVer   = 12/20/2026,1.13.47.0
+DriverVer   = 12/29/2026,1.13.65.0
 PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 12
 SwDisp_UmdCopy = 11
 SwDisp_DxvkCopy = 11,swrdxvk
+SwDisp_DxvkX64Copy = 11,swrdxvk-x64
+; 16425 = SysWOW64
+SwDisp_UmdX86Copy = 16425
+SwDisp_DxvkX86Copy = 16425,swrdxvk
 
 [SourceDisksNames]
 1 = %DiskName%
@@ -24,12 +28,25 @@ SwDisp_DxvkCopy = 11,swrdxvk
 [SourceDisksFiles]
 switchdisplay.sys = 1
 swrumd.dll = 1
+swrumd_a64.dll = 1
+swrumd_x64.dll = 1
+swrumd_x86.dll = 1
 swr_d3d11.dll = 1
 swr_dxgi.dll = 1
 vulkan-1.dll = 1
 vulkan-1-system.dll = 1
 vulkan_nouveau.dll = 1
 nouveau_icd.json = 1
+swr_d3d11_x64.dll = 1
+swr_dxgi_x64.dll = 1
+vulkan-1_x64.dll = 1
+vulkan_nouveau_x64.dll = 1
+nouveau_icd_x64.json = 1
+swr_d3d11_x86.dll = 1
+swr_dxgi_x86.dll = 1
+vulkan-1_x86.dll = 1
+vulkan_nouveau_x86.dll = 1
+nouveau_icd_x86.json = 1
 
 [Manufacturer]
 %Mfg% = Std, NTarm64
@@ -39,15 +56,18 @@ nouveau_icd.json = 1
 
 [SwDisp_Inst.NT]
 FeatureScore = F9
-CopyFiles = SwDisp_Copy, SwDisp_UmdCopy, SwDisp_DxvkCopy
+CopyFiles = SwDisp_Copy, SwDisp_UmdCopy, SwDisp_DxvkCopy, SwDisp_DxvkX64Copy, SwDisp_UmdX86Copy, SwDisp_DxvkX86Copy
 
 [SwDisp_Copy]
 switchdisplay.sys
 
 ; 1.13.9 (step 2b): GPU mode (FullWanted = 1) needs the user-mode driver and DXVK + NVK.
 ; switchdisplay.sys writes UserModeDriverName itself, only in GPU mode.
+; 1.13.48: swrumd.dll only forwards, to swrumd_a64.dll in ARM64 programs and to swrumd_x64.dll in x64 ones.
 [SwDisp_UmdCopy]
 swrumd.dll
+swrumd_a64.dll
+swrumd_x64.dll
 
 [SwDisp_DxvkCopy]
 swr_d3d11.dll
@@ -56,6 +76,25 @@ vulkan-1.dll
 vulkan-1-system.dll
 vulkan_nouveau.dll
 nouveau_icd.json
+
+; the same set for x64 programs (destination name, source name)
+[SwDisp_DxvkX64Copy]
+swr_d3d11.dll,swr_d3d11_x64.dll
+swr_dxgi.dll,swr_dxgi_x64.dll
+vulkan-1.dll,vulkan-1_x64.dll
+vulkan_nouveau.dll,vulkan_nouveau_x64.dll
+nouveau_icd.json,nouveau_icd_x64.json
+
+; 1.13.58: 32-bit programs load SysWOW64\swrumd.dll (UserModeDriverNameWow) and the set in SysWOW64\swrdxvk
+[SwDisp_UmdX86Copy]
+swrumd.dll,swrumd_x86.dll
+
+[SwDisp_DxvkX86Copy]
+swr_d3d11.dll,swr_d3d11_x86.dll
+swr_dxgi.dll,swr_dxgi_x86.dll
+vulkan-1.dll,vulkan-1_x86.dll
+vulkan_nouveau.dll,vulkan_nouveau_x86.dll
+nouveau_icd.json,nouveau_icd_x86.json
 
 [SwDisp_Inst.NT.Services]
 AddService = switchdisplay, 0x00000002, SwDisp_Service

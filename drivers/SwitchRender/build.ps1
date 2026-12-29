@@ -14,6 +14,7 @@ $Inf = Join-Path $PSScriptRoot 'switchrender.inf'
 $umd = Join-Path $Root 'build\swrumd\swrumd.dll'
 & bash (Join-Path $PSScriptRoot 'umd/build-umd.sh')
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $umd)) { throw 'swrumd.dll build failed' }
+Copy-Item (Join-Path $Root 'build\swrumd\swrumd_a64.dll') $umd -Force   # this kit has no x64 half, so no forwarder
 # W6d: DXVK (renamed swr_d3d11/swr_dxgi so they never clash with the system DLLs) + NVK,
 # installed to System32\swrdxvk by the INF. Source: build\Vulkan-arm64 (Mesa NVK + DXVK ARM64 build).
 $vk = Join-Path $Root 'build\Vulkan-arm64'

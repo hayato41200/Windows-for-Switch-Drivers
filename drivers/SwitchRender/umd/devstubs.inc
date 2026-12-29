@@ -189,6 +189,7 @@ static const char *const g_dxgiNames[SWR_NDXGI] = {
     "Present1",
     "CheckPresentDurationSupport",
 };
+#ifndef __i386__
 static SIZE_T APIENTRY SwrD0(void) { return StubHit(0, 0); }
 static SIZE_T APIENTRY SwrD1(void) { return StubHit(0, 1); }
 static SIZE_T APIENTRY SwrD2(void) { return StubHit(0, 2); }
@@ -371,6 +372,372 @@ static SIZE_T APIENTRY SwrX14(void) { return StubHit(1, 14); }
 static SIZE_T APIENTRY SwrX15(void) { return StubHit(1, 15); }
 static SIZE_T APIENTRY SwrX16(void) { return StubHit(1, 16); }
 static SIZE_T APIENTRY SwrX17(void) { return StubHit(1, 17); }
+#else   /* __stdcall: typed stubs, checked against the tables */
+static VOID APIENTRY SwrD0(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, _In_opt_ CONST D3D10_DDI_BOX*, _In_ CONST VOID*, UINT, UINT, UINT CopyFlags) { StubHit(0, 0); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD0), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDefaultConstantBufferUpdateSubresourceUP)), "DefaultConstantBufferUpdateSubresourceUP");
+static VOID APIENTRY SwrD1(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_opt_(NumBuffers) CONST UINT* pFirstConstant,_In_reads_opt_(NumBuffers) CONST UINT* pNumConstants) { StubHit(0, 1); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD1), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnVsSetConstantBuffers)), "VsSetConstantBuffers");
+static VOID APIENTRY SwrD2(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot) UINT NumViews, _In_reads_(NumViews) CONST D3D10DDI_HSHADERRESOURCEVIEW*) { StubHit(0, 2); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD2), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnPsSetShaderResources)), "PsSetShaderResources");
+static VOID APIENTRY SwrD3(D3D10DDI_HDEVICE, D3D10DDI_HSHADER) { StubHit(0, 3); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD3), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnPsSetShader)), "PsSetShader");
+static VOID APIENTRY SwrD4(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers, _In_reads_(NumSamplers) CONST D3D10DDI_HSAMPLER*) { StubHit(0, 4); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD4), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnPsSetSamplers)), "PsSetSamplers");
+static VOID APIENTRY SwrD5(D3D10DDI_HDEVICE, D3D10DDI_HSHADER) { StubHit(0, 5); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD5), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnVsSetShader)), "VsSetShader");
+static VOID APIENTRY SwrD6(D3D10DDI_HDEVICE, UINT, UINT, INT) { StubHit(0, 6); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD6), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDrawIndexed)), "DrawIndexed");
+static VOID APIENTRY SwrD7(D3D10DDI_HDEVICE, UINT, UINT) { StubHit(0, 7); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD7), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDraw)), "Draw");
+static VOID APIENTRY SwrD8(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, _Out_ D3D10DDI_MAPPED_SUBRESOURCE*) { StubHit(0, 8); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD8), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicIABufferMapNoOverwrite)), "DynamicIABufferMapNoOverwrite");
+static VOID APIENTRY SwrD9(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 9); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD9), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicIABufferUnmap)), "DynamicIABufferUnmap");
+static VOID APIENTRY SwrD10(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, _Out_ D3D10DDI_MAPPED_SUBRESOURCE*) { StubHit(0, 10); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD10), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicConstantBufferMapDiscard)), "DynamicConstantBufferMapDiscard");
+static VOID APIENTRY SwrD11(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, _Out_ D3D10DDI_MAPPED_SUBRESOURCE*) { StubHit(0, 11); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD11), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicIABufferMapDiscard)), "DynamicIABufferMapDiscard");
+static VOID APIENTRY SwrD12(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 12); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD12), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicConstantBufferUnmap)), "DynamicConstantBufferUnmap");
+static VOID APIENTRY SwrD13(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_opt_(NumBuffers) CONST UINT* pFirstConstant,_In_reads_opt_(NumBuffers) CONST UINT* pNumConstants) { StubHit(0, 13); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD13), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnPsSetConstantBuffers)), "PsSetConstantBuffers");
+static VOID APIENTRY SwrD14(D3D10DDI_HDEVICE, D3D10DDI_HELEMENTLAYOUT) { StubHit(0, 14); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD14), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnIaSetInputLayout)), "IaSetInputLayout");
+static VOID APIENTRY SwrD15(D3D10DDI_HDEVICE, _In_range_(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot) UINT NumBuffers, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_(NumBuffers) CONST UINT*, _In_reads_(NumBuffers) CONST UINT*) { StubHit(0, 15); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD15), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnIaSetVertexBuffers)), "IaSetVertexBuffers");
+static VOID APIENTRY SwrD16(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, DXGI_FORMAT, UINT) { StubHit(0, 16); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD16), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnIaSetIndexBuffer)), "IaSetIndexBuffer");
+static VOID APIENTRY SwrD17(D3D10DDI_HDEVICE, UINT, UINT, UINT, INT, UINT) { StubHit(0, 17); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD17), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDrawIndexedInstanced)), "DrawIndexedInstanced");
+static VOID APIENTRY SwrD18(D3D10DDI_HDEVICE, UINT, UINT, UINT, UINT) { StubHit(0, 18); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD18), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDrawInstanced)), "DrawInstanced");
+static VOID APIENTRY SwrD19(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, _Out_ D3D10DDI_MAPPED_SUBRESOURCE*) { StubHit(0, 19); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD19), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicResourceMapDiscard)), "DynamicResourceMapDiscard");
+static VOID APIENTRY SwrD20(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 20); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD20), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicResourceUnmap)), "DynamicResourceUnmap");
+static VOID APIENTRY SwrD21(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_opt_(NumBuffers) CONST UINT* pFirstConstant,_In_reads_opt_(NumBuffers) CONST UINT* pNumConstants) { StubHit(0, 21); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD21), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnGsSetConstantBuffers)), "GsSetConstantBuffers");
+static VOID APIENTRY SwrD22(D3D10DDI_HDEVICE, D3D10DDI_HSHADER) { StubHit(0, 22); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD22), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnGsSetShader)), "GsSetShader");
+static VOID APIENTRY SwrD23(D3D10DDI_HDEVICE, D3D10_DDI_PRIMITIVE_TOPOLOGY) { StubHit(0, 23); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD23), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnIaSetTopology)), "IaSetTopology");
+static VOID APIENTRY SwrD24(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, _Out_ D3D10DDI_MAPPED_SUBRESOURCE*) { StubHit(0, 24); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD24), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnStagingResourceMap)), "StagingResourceMap");
+static VOID APIENTRY SwrD25(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 25); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD25), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnStagingResourceUnmap)), "StagingResourceUnmap");
+static VOID APIENTRY SwrD26(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot) UINT NumViews, _In_reads_(NumViews) CONST D3D10DDI_HSHADERRESOURCEVIEW*) { StubHit(0, 26); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD26), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnVsSetShaderResources)), "VsSetShaderResources");
+static VOID APIENTRY SwrD27(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers, _In_reads_(NumSamplers) CONST D3D10DDI_HSAMPLER*) { StubHit(0, 27); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD27), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnVsSetSamplers)), "VsSetSamplers");
+static VOID APIENTRY SwrD28(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot) UINT NumViews, _In_reads_(NumViews) CONST D3D10DDI_HSHADERRESOURCEVIEW*) { StubHit(0, 28); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD28), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnGsSetShaderResources)), "GsSetShaderResources");
+static VOID APIENTRY SwrD29(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers, _In_reads_(NumSamplers) CONST D3D10DDI_HSAMPLER*) { StubHit(0, 29); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD29), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnGsSetSamplers)), "GsSetSamplers");
+static VOID APIENTRY SwrD30(D3D10DDI_HDEVICE, _In_reads_(NumRTVs) CONST D3D10DDI_HRENDERTARGETVIEW*, _In_range_(0, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) UINT NumRTVs, _In_range_(0, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) UINT ClearSlots, D3D10DDI_HDEPTHSTENCILVIEW, _In_reads_(NumUAVs) CONST D3D11DDI_HUNORDEREDACCESSVIEW*, _In_reads_(NumUAVs) CONST UINT*, _In_range_(0, D3D11_1_UAV_SLOT_COUNT - 1) UINT UAVStartSlot, _In_range_(0, D3D11_1_UAV_SLOT_COUNT - UAVStartSlot) UINT NumUAVs, _In_range_(0, D3D11_1_UAV_SLOT_COUNT - 1) UINT UAVRangeStart, _In_range_(0, D3D11_1_UAV_SLOT_COUNT - UAVRangeStart) UINT UAVRangeSize) { StubHit(0, 30); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD30), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetRenderTargets)), "SetRenderTargets");
+static VOID APIENTRY SwrD31(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW, D3D10DDI_HRESOURCE) { StubHit(0, 31); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD31), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnShaderResourceViewReadAfterWriteHazard)), "ShaderResourceViewReadAfterWriteHazard");
+static VOID APIENTRY SwrD32(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) { StubHit(0, 32); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD32), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceReadAfterWriteHazard)), "ResourceReadAfterWriteHazard");
+static VOID APIENTRY SwrD33(D3D10DDI_HDEVICE, D3D10DDI_HBLENDSTATE, CONST FLOAT[4], UINT) { StubHit(0, 33); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD33), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetBlendState)), "SetBlendState");
+static VOID APIENTRY SwrD34(D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILSTATE, UINT) { StubHit(0, 34); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD34), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetDepthStencilState)), "SetDepthStencilState");
+static VOID APIENTRY SwrD35(D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE) { StubHit(0, 35); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD35), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetRasterizerState)), "SetRasterizerState");
+static VOID APIENTRY SwrD36(D3D10DDI_HDEVICE, D3D10DDI_HQUERY) { StubHit(0, 36); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD36), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnQueryEnd)), "QueryEnd");
+static VOID APIENTRY SwrD37(D3D10DDI_HDEVICE, D3D10DDI_HQUERY) { StubHit(0, 37); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD37), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnQueryBegin)), "QueryBegin");
+static VOID APIENTRY SwrD38(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT, UINT, UINT, D3D10DDI_HRESOURCE, UINT, _In_opt_ CONST D3D10_DDI_BOX*, UINT CopyFlags) { StubHit(0, 38); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD38), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceCopyRegion)), "ResourceCopyRegion");
+static VOID APIENTRY SwrD39(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, _In_opt_ CONST D3D10_DDI_BOX*, _In_ CONST VOID*, UINT, UINT, UINT CopyFlags) { StubHit(0, 39); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD39), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceUpdateSubresourceUP)), "ResourceUpdateSubresourceUP");
+static VOID APIENTRY SwrD40(D3D10DDI_HDEVICE, _In_range_(0, D3D11_SO_BUFFER_SLOT_COUNT) UINT NumBuffers, _In_range_(0, D3D11_SO_BUFFER_SLOT_COUNT) UINT ClearTargets, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_(NumBuffers) CONST UINT*) { StubHit(0, 40); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD40), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSoSetTargets)), "SoSetTargets");
+static VOID APIENTRY SwrD41(D3D10DDI_HDEVICE) { StubHit(0, 41); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD41), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDrawAuto)), "DrawAuto");
+static VOID APIENTRY SwrD42(D3D10DDI_HDEVICE, _In_range_(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) UINT NumViewports, _In_range_(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE - NumViewports) UINT ClearViewports, _In_reads_(NumViewports) CONST D3D10_DDI_VIEWPORT*) { StubHit(0, 42); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD42), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetViewports)), "SetViewports");
+static VOID APIENTRY SwrD43(D3D10DDI_HDEVICE, _In_range_(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) UINT NumRects, _In_range_(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE - NumRects) UINT ClearRects, _In_reads_(NumRects) CONST D3D10_DDI_RECT*) { StubHit(0, 43); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD43), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetScissorRects)), "SetScissorRects");
+static VOID APIENTRY SwrD44(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW, FLOAT[4]) { StubHit(0, 44); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD44), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnClearRenderTargetView)), "ClearRenderTargetView");
+static VOID APIENTRY SwrD45(D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILVIEW, UINT, FLOAT, UINT8) { StubHit(0, 45); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD45), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnClearDepthStencilView)), "ClearDepthStencilView");
+static VOID APIENTRY SwrD46(D3D10DDI_HDEVICE, D3D10DDI_HQUERY, BOOL) { StubHit(0, 46); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD46), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetPredication)), "SetPredication");
+static VOID APIENTRY SwrD47(D3D10DDI_HDEVICE, D3D10DDI_HQUERY, _Out_writes_bytes_all_opt_(DataSize) VOID*, UINT DataSize, UINT) { StubHit(0, 47); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD47), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnQueryGetData)), "QueryGetData");
+static BOOL APIENTRY SwrD48(D3D10DDI_HDEVICE, UINT FlushFlags) { return (BOOL)StubHit(0, 48); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD48), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnFlush)), "Flush");
+static VOID APIENTRY SwrD49(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW) { StubHit(0, 49); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD49), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnGenMips)), "GenMips");
+static VOID APIENTRY SwrD50(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE) { StubHit(0, 50); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD50), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceCopy)), "ResourceCopy");
+static VOID APIENTRY SwrD51(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10DDI_HRESOURCE, UINT, DXGI_FORMAT) { StubHit(0, 51); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD51), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceResolveSubresource)), "ResourceResolveSubresource");
+static VOID APIENTRY SwrD52(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, _Out_ D3D10DDI_MAPPED_SUBRESOURCE*) { StubHit(0, 52); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD52), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceMap)), "ResourceMap");
+static VOID APIENTRY SwrD53(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 53); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD53), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceUnmap)), "ResourceUnmap");
+static BOOL APIENTRY SwrD54(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) { return (BOOL)StubHit(0, 54); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD54), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceIsStagingBusy)), "ResourceIsStagingBusy");
+static VOID APIENTRY SwrD55(D3D10DDI_HDEVICE, _In_ struct D3DWDDM1_3DDI_DEVICEFUNCS*) { StubHit(0, 55); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD55), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnRelocateDeviceFuncs)), "RelocateDeviceFuncs");
+static SIZE_T APIENTRY SwrD56(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATERESOURCE*) { return (SIZE_T)StubHit(0, 56); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD56), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateResourceSize)), "CalcPrivateResourceSize");
+static SIZE_T APIENTRY SwrD57(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_OPENRESOURCE*) { return (SIZE_T)StubHit(0, 57); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD57), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateOpenedResourceSize)), "CalcPrivateOpenedResourceSize");
+static VOID APIENTRY SwrD58(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATERESOURCE*, D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE) { StubHit(0, 58); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD58), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateResource)), "CreateResource");
+static VOID APIENTRY SwrD59(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_OPENRESOURCE*, D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE) { StubHit(0, 59); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD59), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnOpenResource)), "OpenResource");
+static VOID APIENTRY SwrD60(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) { StubHit(0, 60); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD60), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyResource)), "DestroyResource");
+static SIZE_T APIENTRY SwrD61(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATESHADERRESOURCEVIEW*) { return (SIZE_T)StubHit(0, 61); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD61), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateShaderResourceViewSize)), "CalcPrivateShaderResourceViewSize");
+static VOID APIENTRY SwrD62(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATESHADERRESOURCEVIEW*, D3D10DDI_HSHADERRESOURCEVIEW, D3D10DDI_HRTSHADERRESOURCEVIEW) { StubHit(0, 62); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD62), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateShaderResourceView)), "CreateShaderResourceView");
+static VOID APIENTRY SwrD63(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW) { StubHit(0, 63); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD63), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyShaderResourceView)), "DestroyShaderResourceView");
+static SIZE_T APIENTRY SwrD64(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_CREATERENDERTARGETVIEW*) { return (SIZE_T)StubHit(0, 64); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD64), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateRenderTargetViewSize)), "CalcPrivateRenderTargetViewSize");
+static VOID APIENTRY SwrD65(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_CREATERENDERTARGETVIEW*, D3D10DDI_HRENDERTARGETVIEW, D3D10DDI_HRTRENDERTARGETVIEW) { StubHit(0, 65); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD65), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateRenderTargetView)), "CreateRenderTargetView");
+static VOID APIENTRY SwrD66(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW) { StubHit(0, 66); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD66), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyRenderTargetView)), "DestroyRenderTargetView");
+static SIZE_T APIENTRY SwrD67(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEDEPTHSTENCILVIEW*) { return (SIZE_T)StubHit(0, 67); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD67), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateDepthStencilViewSize)), "CalcPrivateDepthStencilViewSize");
+static VOID APIENTRY SwrD68(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEDEPTHSTENCILVIEW*, D3D10DDI_HDEPTHSTENCILVIEW, D3D10DDI_HRTDEPTHSTENCILVIEW) { StubHit(0, 68); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD68), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateDepthStencilView)), "CreateDepthStencilView");
+static VOID APIENTRY SwrD69(D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILVIEW) { StubHit(0, 69); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD69), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyDepthStencilView)), "DestroyDepthStencilView");
+static SIZE_T APIENTRY SwrD70(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_CREATEELEMENTLAYOUT*) { return (SIZE_T)StubHit(0, 70); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD70), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateElementLayoutSize)), "CalcPrivateElementLayoutSize");
+static VOID APIENTRY SwrD71(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_CREATEELEMENTLAYOUT*, D3D10DDI_HELEMENTLAYOUT, D3D10DDI_HRTELEMENTLAYOUT) { StubHit(0, 71); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD71), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateElementLayout)), "CreateElementLayout");
+static VOID APIENTRY SwrD72(D3D10DDI_HDEVICE, D3D10DDI_HELEMENTLAYOUT) { StubHit(0, 72); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD72), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyElementLayout)), "DestroyElementLayout");
+static SIZE_T APIENTRY SwrD73(D3D10DDI_HDEVICE, _In_ CONST D3D11_1_DDI_BLEND_DESC*) { return (SIZE_T)StubHit(0, 73); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD73), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateBlendStateSize)), "CalcPrivateBlendStateSize");
+static VOID APIENTRY SwrD74(D3D10DDI_HDEVICE, _In_ CONST D3D11_1_DDI_BLEND_DESC*, D3D10DDI_HBLENDSTATE, D3D10DDI_HRTBLENDSTATE) { StubHit(0, 74); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD74), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateBlendState)), "CreateBlendState");
+static VOID APIENTRY SwrD75(D3D10DDI_HDEVICE, D3D10DDI_HBLENDSTATE) { StubHit(0, 75); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD75), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyBlendState)), "DestroyBlendState");
+static SIZE_T APIENTRY SwrD76(D3D10DDI_HDEVICE, _In_ CONST D3D10_DDI_DEPTH_STENCIL_DESC*) { return (SIZE_T)StubHit(0, 76); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD76), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateDepthStencilStateSize)), "CalcPrivateDepthStencilStateSize");
+static VOID APIENTRY SwrD77(D3D10DDI_HDEVICE, _In_ CONST D3D10_DDI_DEPTH_STENCIL_DESC*, D3D10DDI_HDEPTHSTENCILSTATE, D3D10DDI_HRTDEPTHSTENCILSTATE) { StubHit(0, 77); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD77), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateDepthStencilState)), "CreateDepthStencilState");
+static VOID APIENTRY SwrD78(D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILSTATE) { StubHit(0, 78); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD78), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyDepthStencilState)), "DestroyDepthStencilState");
+static SIZE_T APIENTRY SwrD79(D3D10DDI_HDEVICE, _In_ CONST D3D11_1_DDI_RASTERIZER_DESC*) { return (SIZE_T)StubHit(0, 79); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD79), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateRasterizerStateSize)), "CalcPrivateRasterizerStateSize");
+static VOID APIENTRY SwrD80(D3D10DDI_HDEVICE, _In_ CONST D3D11_1_DDI_RASTERIZER_DESC*, D3D10DDI_HRASTERIZERSTATE, D3D10DDI_HRTRASTERIZERSTATE) { StubHit(0, 80); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD80), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateRasterizerState)), "CreateRasterizerState");
+static VOID APIENTRY SwrD81(D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE) { StubHit(0, 81); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD81), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyRasterizerState)), "DestroyRasterizerState");
+static SIZE_T APIENTRY SwrD82(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, _In_ CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES*) { return (SIZE_T)StubHit(0, 82); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD82), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateShaderSize)), "CalcPrivateShaderSize");
+static VOID APIENTRY SwrD83(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, _In_ CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES*) { StubHit(0, 83); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD83), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateVertexShader)), "CreateVertexShader");
+static VOID APIENTRY SwrD84(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, _In_ CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES*) { StubHit(0, 84); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD84), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateGeometryShader)), "CreateGeometryShader");
+static VOID APIENTRY SwrD85(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, _In_ CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES*) { StubHit(0, 85); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD85), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreatePixelShader)), "CreatePixelShader");
+static SIZE_T APIENTRY SwrD86(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT*, _In_ CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES*) { return (SIZE_T)StubHit(0, 86); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD86), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateGeometryShaderWithStreamOutput)), "CalcPrivateGeometryShaderWithStreamOutput");
+static VOID APIENTRY SwrD87(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT*, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, _In_ CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES*) { StubHit(0, 87); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD87), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateGeometryShaderWithStreamOutput)), "CreateGeometryShaderWithStreamOutput");
+static VOID APIENTRY SwrD88(D3D10DDI_HDEVICE, D3D10DDI_HSHADER) { StubHit(0, 88); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD88), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyShader)), "DestroyShader");
+static SIZE_T APIENTRY SwrD89(D3D10DDI_HDEVICE, _In_ CONST D3D10_DDI_SAMPLER_DESC*) { return (SIZE_T)StubHit(0, 89); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD89), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateSamplerSize)), "CalcPrivateSamplerSize");
+static VOID APIENTRY SwrD90(D3D10DDI_HDEVICE, _In_ CONST D3D10_DDI_SAMPLER_DESC*, D3D10DDI_HSAMPLER, D3D10DDI_HRTSAMPLER) { StubHit(0, 90); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD90), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateSampler)), "CreateSampler");
+static VOID APIENTRY SwrD91(D3D10DDI_HDEVICE, D3D10DDI_HSAMPLER) { StubHit(0, 91); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD91), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroySampler)), "DestroySampler");
+static SIZE_T APIENTRY SwrD92(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_CREATEQUERY*) { return (SIZE_T)StubHit(0, 92); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD92), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateQuerySize)), "CalcPrivateQuerySize");
+static VOID APIENTRY SwrD93(D3D10DDI_HDEVICE, _In_ CONST D3D10DDIARG_CREATEQUERY*, D3D10DDI_HQUERY, D3D10DDI_HRTQUERY) { StubHit(0, 93); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD93), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateQuery)), "CreateQuery");
+static VOID APIENTRY SwrD94(D3D10DDI_HDEVICE, D3D10DDI_HQUERY) { StubHit(0, 94); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD94), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyQuery)), "DestroyQuery");
+static VOID APIENTRY SwrD95(D3D10DDI_HDEVICE, DXGI_FORMAT, _Out_ UINT*) { StubHit(0, 95); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD95), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCheckFormatSupport)), "CheckFormatSupport");
+static VOID APIENTRY SwrD96(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount, UINT Flags, _Out_ UINT* pNumQualityLevels) { StubHit(0, 96); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD96), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCheckMultisampleQualityLevels)), "CheckMultisampleQualityLevels");
+static VOID APIENTRY SwrD97(D3D10DDI_HDEVICE, _Out_ D3D10DDI_COUNTER_INFO*) { StubHit(0, 97); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD97), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCheckCounterInfo)), "CheckCounterInfo");
+static VOID APIENTRY SwrD98(D3D10DDI_HDEVICE, D3D10DDI_QUERY, _Out_ D3D10DDI_COUNTER_TYPE*, _Out_ UINT*, _Out_writes_to_opt_(*pNameLength, *pNameLength) LPSTR, _Inout_opt_ UINT* pNameLength, _Out_writes_to_opt_(*pUnitsLength, *pUnitsLength) LPSTR, _Inout_opt_ UINT* pUnitsLength, _Out_writes_to_opt_(*pDescriptionLength, *pDescriptionLength) LPSTR, _Inout_opt_ UINT* pDescriptionLength) { StubHit(0, 98); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD98), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCheckCounter)), "CheckCounter");
+static VOID APIENTRY SwrD99(D3D10DDI_HDEVICE) { StubHit(0, 99); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD99), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyDevice)), "DestroyDevice");
+static VOID APIENTRY SwrD100(D3D10DDI_HDEVICE, UINT, UINT) { StubHit(0, 100); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD100), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetTextFilterSize)), "SetTextFilterSize");
+static VOID APIENTRY SwrD101(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE) { StubHit(0, 101); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD101), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceConvert)), "ResourceConvert");
+static VOID APIENTRY SwrD102(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT, UINT, UINT, D3D10DDI_HRESOURCE, UINT, _In_opt_ CONST D3D10_DDI_BOX*, UINT CopyFlags) { StubHit(0, 102); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD102), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResourceConvertRegion)), "ResourceConvertRegion");
+static VOID APIENTRY SwrD103(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 103); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD103), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDrawIndexedInstancedIndirect)), "DrawIndexedInstancedIndirect");
+static VOID APIENTRY SwrD104(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 104); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD104), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDrawInstancedIndirect)), "DrawInstancedIndirect");
+static VOID APIENTRY SwrD105(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST) { StubHit(0, 105); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD105), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCommandListExecute)), "CommandListExecute");
+static VOID APIENTRY SwrD106(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot) UINT NumViews, _In_reads_(NumViews) CONST D3D10DDI_HSHADERRESOURCEVIEW*) { StubHit(0, 106); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD106), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnHsSetShaderResources)), "HsSetShaderResources");
+static VOID APIENTRY SwrD107(D3D10DDI_HDEVICE, D3D10DDI_HSHADER) { StubHit(0, 107); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD107), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnHsSetShader)), "HsSetShader");
+static VOID APIENTRY SwrD108(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers, _In_reads_(NumSamplers) CONST D3D10DDI_HSAMPLER*) { StubHit(0, 108); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD108), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnHsSetSamplers)), "HsSetSamplers");
+static VOID APIENTRY SwrD109(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_opt_(NumBuffers) CONST UINT* pFirstConstant,_In_reads_opt_(NumBuffers) CONST UINT* pNumConstants) { StubHit(0, 109); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD109), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnHsSetConstantBuffers)), "HsSetConstantBuffers");
+static VOID APIENTRY SwrD110(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot) UINT NumViews, _In_reads_(NumViews) CONST D3D10DDI_HSHADERRESOURCEVIEW*) { StubHit(0, 110); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD110), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDsSetShaderResources)), "DsSetShaderResources");
+static VOID APIENTRY SwrD111(D3D10DDI_HDEVICE, D3D10DDI_HSHADER) { StubHit(0, 111); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD111), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDsSetShader)), "DsSetShader");
+static VOID APIENTRY SwrD112(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers, _In_reads_(NumSamplers) CONST D3D10DDI_HSAMPLER*) { StubHit(0, 112); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD112), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDsSetSamplers)), "DsSetSamplers");
+static VOID APIENTRY SwrD113(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_opt_(NumBuffers) CONST UINT* pFirstConstant,_In_reads_opt_(NumBuffers) CONST UINT* pNumConstants) { StubHit(0, 113); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD113), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDsSetConstantBuffers)), "DsSetConstantBuffers");
+static VOID APIENTRY SwrD114(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, _In_ CONST D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES*) { StubHit(0, 114); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD114), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateHullShader)), "CreateHullShader");
+static VOID APIENTRY SwrD115(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, _In_ CONST D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES*) { StubHit(0, 115); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD115), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateDomainShader)), "CreateDomainShader");
+static VOID APIENTRY SwrD116(D3D10DDI_HDEVICE, _Inout_ UINT* pHSizes, _Out_writes_to_opt_(*pHSizes, *pHSizes) D3D11DDI_HANDLESIZE*) { StubHit(0, 116); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD116), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCheckDeferredContextHandleSizes)), "CheckDeferredContextHandleSizes");
+static SIZE_T APIENTRY SwrD117(D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE, _In_ VOID*) { return (SIZE_T)StubHit(0, 117); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD117), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcDeferredContextHandleSize)), "CalcDeferredContextHandleSize");
+static SIZE_T APIENTRY SwrD118(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CALCPRIVATEDEFERREDCONTEXTSIZE*) { return (SIZE_T)StubHit(0, 118); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD118), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateDeferredContextSize)), "CalcPrivateDeferredContextSize");
+static VOID APIENTRY SwrD119(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEDEFERREDCONTEXT*) { StubHit(0, 119); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD119), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateDeferredContext)), "CreateDeferredContext");
+static VOID APIENTRY SwrD120(D3D10DDI_HDEVICE) { StubHit(0, 120); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD120), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnAbandonCommandList)), "AbandonCommandList");
+static SIZE_T APIENTRY SwrD121(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATECOMMANDLIST*) { return (SIZE_T)StubHit(0, 121); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD121), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateCommandListSize)), "CalcPrivateCommandListSize");
+static VOID APIENTRY SwrD122(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATECOMMANDLIST*, D3D11DDI_HCOMMANDLIST, D3D11DDI_HRTCOMMANDLIST) { StubHit(0, 122); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD122), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateCommandList)), "CreateCommandList");
+static VOID APIENTRY SwrD123(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST) { StubHit(0, 123); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD123), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyCommandList)), "DestroyCommandList");
+static SIZE_T APIENTRY SwrD124(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, _In_ CONST D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES*) { return (SIZE_T)StubHit(0, 124); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD124), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateTessellationShaderSize)), "CalcPrivateTessellationShaderSize");
+static VOID APIENTRY SwrD125(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT NumClassInstances, _In_reads_(NumClassInstances) CONST UINT*, _In_reads_(NumClassInstances) CONST D3D11DDIARG_POINTERDATA*) { StubHit(0, 125); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD125), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnPsSetShaderWithIfaces)), "PsSetShaderWithIfaces");
+static VOID APIENTRY SwrD126(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT NumClassInstances, _In_reads_(NumClassInstances) CONST UINT*, _In_reads_(NumClassInstances) CONST D3D11DDIARG_POINTERDATA*) { StubHit(0, 126); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD126), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnVsSetShaderWithIfaces)), "VsSetShaderWithIfaces");
+static VOID APIENTRY SwrD127(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT NumClassInstances, _In_reads_(NumClassInstances) CONST UINT*, _In_reads_(NumClassInstances) CONST D3D11DDIARG_POINTERDATA*) { StubHit(0, 127); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD127), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnGsSetShaderWithIfaces)), "GsSetShaderWithIfaces");
+static VOID APIENTRY SwrD128(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT NumClassInstances, _In_reads_(NumClassInstances) CONST UINT*, _In_reads_(NumClassInstances) CONST D3D11DDIARG_POINTERDATA*) { StubHit(0, 128); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD128), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnHsSetShaderWithIfaces)), "HsSetShaderWithIfaces");
+static VOID APIENTRY SwrD129(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT NumClassInstances, _In_reads_(NumClassInstances) CONST UINT*, _In_reads_(NumClassInstances) CONST D3D11DDIARG_POINTERDATA*) { StubHit(0, 129); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD129), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDsSetShaderWithIfaces)), "DsSetShaderWithIfaces");
+static VOID APIENTRY SwrD130(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT NumClassInstances, _In_reads_(NumClassInstances) CONST UINT*, _In_reads_(NumClassInstances) CONST D3D11DDIARG_POINTERDATA*) { StubHit(0, 130); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD130), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCsSetShaderWithIfaces)), "CsSetShaderWithIfaces");
+static VOID APIENTRY SwrD131(D3D10DDI_HDEVICE, _In_reads_(pShaderCode[1]) CONST UINT* pShaderCode, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER) { StubHit(0, 131); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD131), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateComputeShader)), "CreateComputeShader");
+static VOID APIENTRY SwrD132(D3D10DDI_HDEVICE, D3D10DDI_HSHADER) { StubHit(0, 132); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD132), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCsSetShader)), "CsSetShader");
+static VOID APIENTRY SwrD133(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot) UINT NumViews, _In_reads_(NumViews) CONST D3D10DDI_HSHADERRESOURCEVIEW*) { StubHit(0, 133); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD133), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCsSetShaderResources)), "CsSetShaderResources");
+static VOID APIENTRY SwrD134(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers, _In_reads_(NumSamplers) CONST D3D10DDI_HSAMPLER*) { StubHit(0, 134); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD134), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCsSetSamplers)), "CsSetSamplers");
+static VOID APIENTRY SwrD135(D3D10DDI_HDEVICE, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers, _In_reads_(NumBuffers) CONST D3D10DDI_HRESOURCE*, _In_reads_opt_(NumBuffers) CONST UINT* pFirstConstant,_In_reads_opt_(NumBuffers) CONST UINT* pNumConstants) { StubHit(0, 135); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD135), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCsSetConstantBuffers)), "CsSetConstantBuffers");
+static SIZE_T APIENTRY SwrD136(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEUNORDEREDACCESSVIEW*) { return (SIZE_T)StubHit(0, 136); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD136), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCalcPrivateUnorderedAccessViewSize)), "CalcPrivateUnorderedAccessViewSize");
+static VOID APIENTRY SwrD137(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEUNORDEREDACCESSVIEW*, D3D11DDI_HUNORDEREDACCESSVIEW, D3D11DDI_HRTUNORDEREDACCESSVIEW) { StubHit(0, 137); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD137), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCreateUnorderedAccessView)), "CreateUnorderedAccessView");
+static VOID APIENTRY SwrD138(D3D10DDI_HDEVICE, D3D11DDI_HUNORDEREDACCESSVIEW) { StubHit(0, 138); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD138), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDestroyUnorderedAccessView)), "DestroyUnorderedAccessView");
+static VOID APIENTRY SwrD139(D3D10DDI_HDEVICE, D3D11DDI_HUNORDEREDACCESSVIEW, CONST UINT[4]) { StubHit(0, 139); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD139), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnClearUnorderedAccessViewUint)), "ClearUnorderedAccessViewUint");
+static VOID APIENTRY SwrD140(D3D10DDI_HDEVICE, D3D11DDI_HUNORDEREDACCESSVIEW, CONST FLOAT[4]) { StubHit(0, 140); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD140), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnClearUnorderedAccessViewFloat)), "ClearUnorderedAccessViewFloat");
+static VOID APIENTRY SwrD141(D3D10DDI_HDEVICE, _In_range_(0, D3D11_1_UAV_SLOT_COUNT - 1) UINT StartSlot, _In_range_(0, D3D11_1_UAV_SLOT_COUNT - StartSlot) UINT NumViews, _In_reads_(NumViews) CONST D3D11DDI_HUNORDEREDACCESSVIEW*, _In_reads_(NumViews) CONST UINT*) { StubHit(0, 141); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD141), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCsSetUnorderedAccessViews)), "CsSetUnorderedAccessViews");
+static VOID APIENTRY SwrD142(D3D10DDI_HDEVICE, UINT, UINT, UINT) { StubHit(0, 142); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD142), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDispatch)), "Dispatch");
+static VOID APIENTRY SwrD143(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) { StubHit(0, 143); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD143), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDispatchIndirect)), "DispatchIndirect");
+static VOID APIENTRY SwrD144(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, FLOAT) { StubHit(0, 144); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD144), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetResourceMinLOD)), "SetResourceMinLOD");
+static VOID APIENTRY SwrD145(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D11DDI_HUNORDEREDACCESSVIEW) { StubHit(0, 145); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD145), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCopyStructureCount)), "CopyStructureCount");
+static VOID APIENTRY SwrD146(D3D10DDI_HDEVICE , D3D11DDI_HCOMMANDLIST) { StubHit(0, 146); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD146), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnRecycleCommandList)), "RecycleCommandList");
+static HRESULT APIENTRY SwrD147(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATECOMMANDLIST*, D3D11DDI_HCOMMANDLIST, D3D11DDI_HRTCOMMANDLIST) { return (HRESULT)StubHit(0, 147); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD147), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnRecycleCreateCommandList)), "RecycleCreateCommandList");
+static HRESULT APIENTRY SwrD148(D3D10DDI_HDEVICE, _In_ CONST D3D11DDIARG_CREATEDEFERREDCONTEXT*) { return (HRESULT)StubHit(0, 148); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD148), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnRecycleCreateDeferredContext)), "RecycleCreateDeferredContext");
+static VOID APIENTRY SwrD149(D3D10DDI_HDEVICE, D3D11DDI_HCOMMANDLIST) { StubHit(0, 149); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD149), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnRecycleDestroyCommandList)), "RecycleDestroyCommandList");
+static VOID APIENTRY SwrD150(D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE HandleType, VOID* hResourceOrView, _In_reads_opt_(NumRects) CONST D3D10_DDI_RECT*, UINT NumRects) { StubHit(0, 150); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD150), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDiscard)), "Discard");
+static VOID APIENTRY SwrD151(D3D10DDI_HDEVICE, D3D10DDI_HSHADER, UINT uBinarySize, _In_reads_bytes_(uBinarySize) CONST VOID* pBinary) { StubHit(0, 151); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD151), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnAssignDebugBinary)), "AssignDebugBinary");
+static VOID APIENTRY SwrD152(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, _Out_ D3D10DDI_MAPPED_SUBRESOURCE*) { StubHit(0, 152); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD152), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnDynamicConstantBufferMapNoOverwrite)), "DynamicConstantBufferMapNoOverwrite");
+static VOID APIENTRY SwrD153(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE, UINT CheckDirectFlipFlags, _Out_ BOOL* pSupported) { StubHit(0, 153); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD153), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCheckDirectFlipSupport)), "CheckDirectFlipSupport");
+static VOID APIENTRY SwrD154(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE viewType, VOID* hView, CONST FLOAT Color[4], _In_reads_opt_(NumRects) CONST D3D10_DDI_RECT* pRect, UINT NumRects) { StubHit(0, 154); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD154), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnClearView)), "ClearView");
+static VOID APIENTRY SwrD155(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hTiledResource, UINT NumTiledResourceRegions, _In_reads_(NumTiledResourceRegions) const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE* pTiledResourceRegionStartCoords, _In_reads_opt_(NumTiledResourceRegions) const D3DWDDM1_3DDI_TILE_REGION_SIZE* pTiledResourceRegionSizes, D3D10DDI_HRESOURCE hTilePool, UINT NumRanges, _In_reads_opt_(NumRanges) const UINT* pRangeFlags, _In_reads_opt_(NumRanges) const UINT* pTilePoolStartOffsets, _In_reads_opt_(NumRanges) const UINT* pRangeTileCounts, UINT Flags) { StubHit(0, 155); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD155), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnUpdateTileMappings)), "UpdateTileMappings");
+static VOID APIENTRY SwrD156(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDestTiledResource, _In_ const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE* pDestRegionStartCoord, D3D10DDI_HRESOURCE hSourceTiledResource, _In_ const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE* pSourceRegionStartCoord, _In_ const D3DWDDM1_3DDI_TILE_REGION_SIZE* pTileRegionSize, UINT Flags) { StubHit(0, 156); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD156), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCopyTileMappings)), "CopyTileMappings");
+static VOID APIENTRY SwrD157(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hTiledResource, _In_ const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE* pTileRegionStartCoord, _In_ const D3DWDDM1_3DDI_TILE_REGION_SIZE* pTileRegionSize, D3D10DDI_HRESOURCE hBuffer, UINT64 BufferStartOffsetInBytes, UINT Flags) { StubHit(0, 157); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD157), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnCopyTiles)), "CopyTiles");
+static VOID APIENTRY SwrD158(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDestTiledResource, _In_ const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE* pDestTileRegionStartCoord, _In_ const D3DWDDM1_3DDI_TILE_REGION_SIZE* pDestTileRegionSize, _In_ const VOID* pSourceTileData, UINT Flags) { StubHit(0, 158); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD158), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnUpdateTiles)), "UpdateTiles");
+static VOID APIENTRY SwrD159(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE TiledResourceAccessBeforeBarrierHandleType, _In_opt_ VOID* hTiledResourceAccessBeforeBarrier, D3D11DDI_HANDLETYPE TiledResourceAccessAfterBarrierHandleType, _In_opt_ VOID* hTiledResourceAccessAfterBarrier) { StubHit(0, 159); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD159), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnTiledResourceBarrier)), "TiledResourceBarrier");
+static VOID APIENTRY SwrD160(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hTiledResource, _Out_ UINT* pNumPackedMips, _Out_ UINT* pNumTilesForPackedMips) { StubHit(0, 160); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD160), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnGetMipPacking)), "GetMipPacking");
+static VOID APIENTRY SwrD161(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hTilePool, UINT64 NewSizeInBytes) { StubHit(0, 161); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD161), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnResizeTilePool)), "ResizeTilePool");
+static VOID APIENTRY SwrD162(D3D10DDI_HDEVICE hDevice) { StubHit(0, 162); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD162), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetMarker)), "SetMarker");
+static VOID APIENTRY SwrD163(D3D10DDI_HDEVICE hDevice, D3DWDDM1_3DDI_MARKER_TYPE Type, UINT Flags) { StubHit(0, 163); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrD163), __typeof__(((D3DWDDM1_3DDI_DEVICEFUNCS *)0)->pfnSetMarkerMode)), "SetMarkerMode");
+static HRESULT APIENTRY SwrX0(DXGI_DDI_ARG_PRESENT*) { return (HRESULT)StubHit(1, 0); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX0), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnPresent)), "Present");
+static HRESULT APIENTRY SwrX1(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS*) { return (HRESULT)StubHit(1, 1); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX1), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnGetGammaCaps)), "GetGammaCaps");
+static HRESULT APIENTRY SwrX2(DXGI_DDI_ARG_SETDISPLAYMODE*) { return (HRESULT)StubHit(1, 2); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX2), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnSetDisplayMode)), "SetDisplayMode");
+static HRESULT APIENTRY SwrX3(DXGI_DDI_ARG_SETRESOURCEPRIORITY*) { return (HRESULT)StubHit(1, 3); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX3), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnSetResourcePriority)), "SetResourcePriority");
+static HRESULT APIENTRY SwrX4(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY*) { return (HRESULT)StubHit(1, 4); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX4), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnQueryResourceResidency)), "QueryResourceResidency");
+static HRESULT APIENTRY SwrX5(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES*) { return (HRESULT)StubHit(1, 5); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX5), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnRotateResourceIdentities)), "RotateResourceIdentities");
+static HRESULT APIENTRY SwrX6(DXGI_DDI_ARG_BLT*) { return (HRESULT)StubHit(1, 6); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX6), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnBlt)), "Blt");
+static HRESULT APIENTRY SwrX7(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE*) { return (HRESULT)StubHit(1, 7); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX7), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnResolveSharedResource)), "ResolveSharedResource");
+static HRESULT APIENTRY SwrX8(DXGI_DDI_ARG_BLT1*) { return (HRESULT)StubHit(1, 8); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX8), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnBlt1)), "Blt1");
+static HRESULT APIENTRY SwrX9(DXGI_DDI_ARG_OFFERRESOURCES*) { return (HRESULT)StubHit(1, 9); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX9), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnOfferResources)), "OfferResources");
+static HRESULT APIENTRY SwrX10(DXGI_DDI_ARG_RECLAIMRESOURCES*) { return (HRESULT)StubHit(1, 10); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX10), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnReclaimResources)), "ReclaimResources");
+static HRESULT APIENTRY SwrX11(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS*) { return (HRESULT)StubHit(1, 11); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX11), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnGetMultiplaneOverlayCaps)), "GetMultiplaneOverlayCaps");
+static HRESULT APIENTRY SwrX12(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS*) { return (HRESULT)StubHit(1, 12); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX12), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnGetMultiplaneOverlayGroupCaps)), "GetMultiplaneOverlayGroupCaps");
+static HRESULT APIENTRY SwrX13(void*) { return (HRESULT)StubHit(1, 13); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX13), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnReserved1)), "Reserved1");
+static HRESULT APIENTRY SwrX14(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY*) { return (HRESULT)StubHit(1, 14); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX14), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnPresentMultiplaneOverlay)), "PresentMultiplaneOverlay");
+static HRESULT APIENTRY SwrX15(void*) { return (HRESULT)StubHit(1, 15); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX15), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnReserved2)), "Reserved2");
+static HRESULT APIENTRY SwrX16(DXGI_DDI_ARG_PRESENT1*) { return (HRESULT)StubHit(1, 16); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX16), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnPresent1)), "Present1");
+static HRESULT APIENTRY SwrX17(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT*) { return (HRESULT)StubHit(1, 17); }
+_Static_assert(__builtin_types_compatible_p(__typeof__(&SwrX17), __typeof__(((DXGI1_3_DDI_BASE_FUNCTIONS *)0)->pfnCheckPresentDurationSupport)), "CheckPresentDurationSupport");
+#endif
 static void *const g_devStubs[SWR_NDEV] = {
     (void *)SwrD0,
     (void *)SwrD1,

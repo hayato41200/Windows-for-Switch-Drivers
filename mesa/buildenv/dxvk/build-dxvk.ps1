@@ -17,6 +17,8 @@ if (-not (Test-Path $src)) {
   git clone --depth 1 --branch v2.7.1 --recurse-submodules --shallow-submodules https://github.com/doitsujin/dxvk.git $src
   git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-libcxx22.patch')
   git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-swgpu-share.patch')   # W8a: shared textures through switchgpu
+  git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-nvk-descriptor-sets.patch')   # 1.13.57: constants through hardware constant buffers
+  git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-out-of-memory.patch')   # 1.13.59: an error instead of a crash when memory runs out
 }
 $lm = (Join-Path $H3 'tools\llvm-mingw-20261117-ucrt-x86_64\bin') -replace '\', '/'
 $cross = Join-Path $src 'build-winarm64.txt'

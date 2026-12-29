@@ -19,17 +19,7 @@ typedef struct SWR_OBJ {
     UINT Kind;          /* shaders: 0 VS, 1 PS */
 } SWR_OBJ;
 
-/* 0.44.0: shader resource views keep their resource and view desc: RotateResourceIdentities
- * moves the textures under DWM's swap chain resources, and a view made before the rotation
- * still showed the old texture (render target views were already made again, 0.21.1). */
-typedef struct SWR_SRV {
-    IUnknown *Obj;      /* same place as SWR_OBJ.Obj */
-    UINT Kind;
-    struct SWR_RES *Res;
-    ID3D11Resource *Made;   /* the texture Obj was made from (not referenced) */
-    D3D11_SHADER_RESOURCE_VIEW_DESC Desc;
-} SWR_SRV;
-_Static_assert(sizeof(SWR_SRV) <= 64, "fits the Calc*Size answer");
+_Static_assert(sizeof(SWR_SRV) <= 96, "fits the Calc*Size answer");
 
 #define OBJ(h) ((SWR_OBJ *)(h).pDrvPrivate)
 #define OBJPTR(h, T) ((h).pDrvPrivate ? (T *)OBJ(h)->Obj : NULL)
@@ -90,6 +80,40 @@ static UINT ShSigFrom(SH_SIG *out, UINT max, const D3D11_1DDIARG_SIGNATURE_ENTRY
         k++;
     }
     return k;
+}
+
+/* 0.66.0: the runtime gives no signatures for geometry shaders (0 in / 0 out), and DXVK then lost every value that the
+ * vertex shader passes on. The declarations in the code say the same: register, components, system name. The type is
+ * not there: float, which moves the bits as they are. One entry for each register and system name. */
+static void ShSigAdd(SH_SIG *e, UINT *n, UINT max, UINT reg, UINT mask, UINT sv)
+{
+    UINT i;
+    for (i = 0; i < *n; i++) if (e[i].Register == reg && e[i].SystemValue == sv) { e[i].Mask |= mask; return; }
+    if (*n >= max) return;
+    e[i].Register = reg; e[i].Mask = mask; e[i].SystemValue = sv; e[i].Type = 3;
+    (*n)++;
+}
+
+static void ShSigFromCode(const UINT *code, SH_SIG *in, UINT *nin, SH_SIG *out, UINT *nout, UINT max)
+{
+    UINT i = 2, end = code[1], len;
+    for (; i < end; i += len) {
+        UINT t = code[i], op = t & 0x7FF, k = i + 1, o, dim, reg, sv = 0;
+        len = op == 53 ? code[i + 1] : (t >> 24) & 0x7F;   /* custom data has its length in the next dword */
+        if (!len || len > end - i) return;
+        if (op < 95 || op > 103) continue;                  /* dcl_input .. dcl_output_siv */
+        while (t & 0x80000000u) t = code[k++];
+        o = code[k++];
+        if (o & 0x80000000u) k++;
+        dim = (o >> 20) & 3;
+        if ((o & 3) != 2 || (o & 0xC) || !dim || dim == 3) continue;   /* registers with a component mask only */
+        if (((o >> 12) & 0xFF) != (op >= 101 ? 2u : 1u)) continue;
+        k += dim - 1;                                       /* v[3][r]: the register is the last index */
+        reg = code[k++];
+        if (op != 95 && op != 98 && op != 101 && k < i + len) sv = code[k] & 0xFFFF;
+        if (op >= 101) ShSigAdd(out, nout, max, reg, (o >> 4) & 0xF, sv);
+        else ShSigAdd(in, nin, max, reg, (o >> 4) & 0xF, sv);
+    }
 }
 
 /* Container: header (32 bytes + chunk offsets), then each chunk (tag, size, body).
@@ -694,6 +718,7 @@ static VOID APIENTRY BrDraw(D3D10DDI_HDEVICE h, UINT count, UINT start)
     if (InterlockedIncrement(&g_drawLogs) <= 20) Log("bridge: Draw %u vertices from %u", count, start);
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count);
     FtDrawData(FALSE, count, start, 0);
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_Draw(DEV(h)->Ctx, count, start);
     DhSnap(h);
 }
@@ -704,6 +729,7 @@ static VOID APIENTRY BrDrawIndexed(D3D10DDI_HDEVICE h, UINT count, UINT start, I
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count);
     FtDrawData(TRUE, count, start, base);
     VcDraw(count, start, base);   /* 0.48.1 */
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_DrawIndexed(DEV(h)->Ctx, count, start, base);
     DhSnap(h);
 }
@@ -711,6 +737,7 @@ static VOID APIENTRY BrDrawIndexed(D3D10DDI_HDEVICE h, UINT count, UINT start, I
 static VOID APIENTRY BrDrawInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, UINT start, UINT startInst)
 {
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count * inst);
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_DrawInstanced(DEV(h)->Ctx, count, inst, start, startInst);
     DhSnap(h);
 }
@@ -718,6 +745,7 @@ static VOID APIENTRY BrDrawInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, 
 static VOID APIENTRY BrDrawIndexedInstanced(D3D10DDI_HDEVICE h, UINT count, UINT inst, UINT start, INT base, UINT startInst)
 {
     FtAdd('D', NULL, NULL, 0, 0, 0, 0, count * inst);
+    FsDwmWait(DEV(h));   /* 0.61.0 */
     ID3D11DeviceContext_DrawIndexedInstanced(DEV(h)->Ctx, count, inst, start, base, startInst);
     DhSnap(h);
 }
@@ -727,6 +755,8 @@ static VOID APIENTRY BrUpdateSubresourceUP(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURC
 {
     SWR_RES *r = RES(hr_);
     _Static_assert(sizeof(D3D11_BOX) == sizeof(D3D10_DDI_BOX), "same layout");
+    if (r->Drop && !TrSub(r, &sub)) return;   /* 0.65.0 */
+    if (r->Keep) TkUpdate(r, sub, box, data, row);   /* 0.66.0 */
     if (r->Dim == D3D10DDIRESOURCE_BUFFER) FtAdd('u', NULL, NULL, box ? (LONG)box->left : -1, box ? (LONG)box->right : -1, (LONG)((ULONG_PTR)r->Res & 0xFFFF), 0, flags);   /* 0.48.0 */
     if (r->Dim == D3D10DDIRESOURCE_BUFFER && data && FtOn()) {   /* 0.45.0: hash of what a buffer got */
         UINT bytes = box ? box->right - box->left : 0, i;
@@ -818,7 +848,7 @@ static VOID APIENTRY BrCreateShaderResourceView(D3D10DDI_HDEVICE hDevice, const 
     D3D11_SHADER_RESOURCE_VIEW_DESC vd;
     HRESULT hr = E_NOTIMPL;
     (void)rt;
-    o->Obj = NULL;
+    memset(o, 0, sizeof(SWR_SRV));   /* 0.66.0: destroy looks at the list members */
     memset(&vd, 0, sizeof(vd));
     vd.Format = a->Format;
     switch (a->ResourceDimension) {
@@ -849,6 +879,7 @@ static VOID APIENTRY BrCreateShaderResourceView(D3D10DDI_HDEVICE hDevice, const 
             vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
             vd.Texture2DArray.MostDetailedMip = a->Tex2D.MostDetailedMip;
             vd.Texture2DArray.MipLevels = a->Tex2D.MipLevels;
+            if (r->Drop) TrView(r, &vd.Texture2DArray.MostDetailedMip, &vd.Texture2DArray.MipLevels);   /* 0.65.0 */
             vd.Texture2DArray.FirstArraySlice = a->Tex2D.FirstArraySlice;
             vd.Texture2DArray.ArraySize = a->Tex2D.ArraySize;
         }
@@ -879,6 +910,12 @@ static VOID APIENTRY BrCreateShaderResourceView(D3D10DDI_HDEVICE hDevice, const 
         vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
     else if (vd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBEARRAY && a->TexCube.NumCubes == 1 && a->TexCube.First2DArrayFace == 0)
         vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    if (r && r->Keep && vd.ViewDimension != D3D11_SRV_DIMENSION_UNKNOWN) {   /* 0.66.0: made when it is set for a shader */
+        SWR_SRV *sv = (SWR_SRV *)o;
+        sv->Res = r; sv->Made = NULL; sv->Desc = vd;
+        TkAddView(sv);
+        return;
+    }
     if (r && r->Res && vd.ViewDimension != D3D11_SRV_DIMENSION_UNKNOWN)
         hr = ID3D11Device_CreateShaderResourceView(d->Dev, r->Res, &vd, (ID3D11ShaderResourceView **)&o->Obj);
     {   /* 0.44.0 */
@@ -886,6 +923,7 @@ static VOID APIENTRY BrCreateShaderResourceView(D3D10DDI_HDEVICE hDevice, const 
         sv->Res = SUCCEEDED(hr) ? r : NULL;
         sv->Made = SUCCEEDED(hr) && r ? r->Res : NULL;
         sv->Desc = vd;
+        sv->Next = NULL;
     }
     static volatile LONG q;
     if (LogQuota(&q, 300)) Log("bridge: CreateShaderResourceView dim %u fmt %u -> 0x%08lX", (UINT)a->ResourceDimension, (UINT)a->Format,
@@ -902,6 +940,7 @@ static void SrvArray(ID3D11ShaderResourceView **v, UINT n, const D3D10DDI_HSHADE
     UINT i;
     for (i = 0; i < n; i++) {
         SWR_SRV *sv = (SWR_SRV *)hv[i].pDrvPrivate;
+        if (sv && sv->Res && sv->Res->Keep) TkUse(sv);   /* 0.66.0 */
         if (sv && sv->Obj && sv->Res && sv->Res->Res && sv->Res->Res != sv->Made) {
             LONG k;
             if (g_srvKeep < 0) {
@@ -930,11 +969,22 @@ static void SrvArray(ID3D11ShaderResourceView **v, UINT n, const D3D10DDI_HSHADE
     }
 }
 
+static VOID APIENTRY BrDestroyShaderResourceView(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW hv)
+{
+    SWR_SRV *v = (SWR_SRV *)hv.pDrvPrivate;
+    (void)h;
+    TkDropView(v);
+    if (v->Obj) IUnknown_Release(v->Obj);
+    v->Obj = NULL;
+    v->Res = NULL;
+}
+
 #define SRV_SETTER(Name, Call)                                                                            \
     static VOID APIENTRY Name(D3D10DDI_HDEVICE h, UINT start, UINT n, const D3D10DDI_HSHADERRESOURCEVIEW *hv) \
     {                                                                                                     \
         ID3D11ShaderResourceView *v[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];                        \
         if (n > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) n = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; \
+        TkBind(DEV(h), #Name[2], start, n, hv);   /* 0.66.0: before SrvArray */                            \
         SrvArray(v, n, hv);                                                                               \
         FtAdd('s', NULL, NULL, #Name[2], (LONG)start, (LONG)n, 0, 0);   /* 0.48.0 */                       \
         if (start == 0 && n && #Name[2] == 'P' && FtOn()) {                         \
@@ -1085,15 +1135,76 @@ static VOID APIENTRY BrCreateGeometryShader(D3D10DDI_HDEVICE hDevice, const UINT
     UINT nin = sig ? ShSigFrom(in, 64, sig->pInputSignature, sig->NumInputSignatureEntries) : 0;
     UINT nout = sig ? ShSigFrom(out, 64, sig->pOutputSignature, sig->NumOutputSignatureEntries) : 0;
     UINT size = 0;
-    BYTE *dxbc = ShBuildDxbc(code, in, nin, out, nout, &size);
+    BYTE *dxbc;
     HRESULT hr;
     (void)rt;
+    if (!nin && !nout) ShSigFromCode(code, in, &nin, out, &nout, 64);   /* 0.66.0 */
+    dxbc = ShBuildDxbc(code, in, nin, out, nout, &size);
     o->Kind = 2;
     o->Obj = NULL;
     hr = ID3D11Device_CreateGeometryShader(d->Dev, dxbc, size, NULL, (ID3D11GeometryShader **)&o->Obj);
     Log("bridge: CreateGeometryShader %u dwords, %u in / %u out -> 0x%08lX", code[1], nin, nout, (unsigned long)hr);
     free(dxbc);
     if (FAILED(hr)) { o->Obj = NULL; DevError(d, hr, "CreateGeometryShader"); }
+}
+
+/* 0.66.0: stream output (Unity bends its characters with it). The code is a geometry shader, or a vertex (domain) shader
+ * whose outputs go through as they are, or missing: then the declaration is all there is. DXVK finds an output by name and
+ * number: one entry for each register, named by the register (ShSigChunk). */
+static VOID APIENTRY BrCreateGeometryShaderSo(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *a,
+                                              D3D10DDI_HSHADER hs, D3D10DDI_HRTSHADER rt, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+    static const UINT nocode[3] = { 0x00010040, 3, 0x0100003E };   /* vs_4_0: ret */
+    SWR_DEV *d = DEV(hDevice);
+    SWR_OBJ *o = OBJ(hs);
+    const UINT *code = a->pShaderCode ? a->pShaderCode : nocode;
+    SH_SIG in[64], out[64], one[64];
+    D3D11_SO_DECLARATION_ENTRY so[D3D11_SO_STREAM_COUNT * D3D11_SO_OUTPUT_COMPONENT_COUNT];
+    UINT nin = 0, nout = 0, none = 0, size = 0, i, k, n = 0;
+    BYTE *dxbc;
+    HRESULT hr;
+    (void)rt;
+    ShSigFromCode(code, in, &nin, out, &nout, 64);
+    if (!nout && sig) nout = ShSigFrom(out, 64, sig->pOutputSignature, sig->NumOutputSignatureEntries);
+    for (i = 0; i < nout; i++) {   /* one entry for each register */
+        for (k = 0; k < none && one[k].Register != out[i].Register; k++) ;
+        if (k == none) one[none++] = out[i];
+        else { one[k].Mask |= out[i].Mask; if (!one[k].SystemValue) one[k].SystemValue = out[i].SystemValue; }
+    }
+    if (!nout)
+        for (i = 0; i < a->NumEntries; i++)
+            if (a->pOutputStreamDecl[i].RegisterIndex < 32) ShSigAdd(one, &none, 64, a->pOutputStreamDecl[i].RegisterIndex, a->pOutputStreamDecl[i].RegisterMask & 0xF, 0);
+    for (i = 0; i < a->NumEntries && n < sizeof(so) / sizeof(so[0]); i++) {
+        const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *e = &a->pOutputStreamDecl[i];
+        UINT m = e->RegisterMask & 0xF, first = 0, count = 0, base = 0;
+        while (m && !((m >> first) & 1)) first++;
+        for (k = 0; k < 4; k++) count += (m >> k) & 1;
+        if (!count) continue;
+        for (k = 0; k < none && one[k].Register != e->RegisterIndex; k++) ;
+        if (k < none) while (one[k].Mask && !((one[k].Mask >> base) & 1)) base++;
+        so[n].Stream = e->Stream;
+        so[n].SemanticName = k < none ? "TEXCOORD" : NULL;   /* NULL: a gap in the buffer */
+        so[n].SemanticIndex = e->RegisterIndex;
+        so[n].StartComponent = (BYTE)(k < none && first > base ? first - base : 0);
+        so[n].ComponentCount = (BYTE)count;
+        so[n].OutputSlot = (BYTE)e->OutputSlot;
+        n++;
+    }
+    dxbc = ShBuildDxbc(code, in, nin, one, none, &size);
+    o->Kind = 2;
+    o->Obj = NULL;
+    hr = ID3D11Device_CreateGeometryShaderWithStreamOutput(d->Dev, dxbc, size, so, n, a->BufferStridesInBytes, a->NumStrides,
+                                                           a->RasterizedStream, NULL, (ID3D11GeometryShader **)&o->Obj);
+    Log("bridge: CreateGeometryShaderWithStreamOutput %s version 0x%08X, %u in / %u out, %u entries, %u strides (%u), raster %d -> 0x%08lX",
+        a->pShaderCode ? "code" : "no code", code[0], nin, none, n, a->NumStrides, a->NumStrides ? a->BufferStridesInBytes[0] : 0,
+        (int)a->RasterizedStream, (unsigned long)hr);
+    free(dxbc);
+    if (FAILED(hr)) { o->Obj = NULL; DevError(d, hr, "CreateGeometryShaderWithStreamOutput"); }
+}
+
+static VOID APIENTRY BrDrawAuto(D3D10DDI_HDEVICE h)
+{
+    ID3D11DeviceContext_DrawAuto(DEV(h)->Ctx);
 }
 
 static VOID APIENTRY BrGsSetShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
@@ -1118,7 +1229,7 @@ static VOID APIENTRY BrGsSetSamplers(D3D10DDI_HDEVICE h, UINT start, UINT n, con
 static void ViewBridgeInstall(D3DWDDM1_3DDI_DEVICEFUNCS *f)
 {
     f->pfnCreateShaderResourceView = BrCreateShaderResourceView;
-    f->pfnDestroyShaderResourceView = (PFND3D10DDI_DESTROYSHADERRESOURCEVIEW)(void *)BrDestroyObj;
+    f->pfnDestroyShaderResourceView = BrDestroyShaderResourceView;
     f->pfnVsSetShaderResources = BrVsSetShaderResources;
     f->pfnPsSetShaderResources = BrPsSetShaderResources;
     f->pfnGsSetShaderResources = BrGsSetShaderResources;
@@ -1132,6 +1243,8 @@ static void ViewBridgeInstall(D3DWDDM1_3DDI_DEVICEFUNCS *f)
     f->pfnQueryGetData = BrQueryGetData;
     f->pfnSetPredication = BrSetPredication;
     f->pfnCreateGeometryShader = BrCreateGeometryShader;
+    f->pfnCreateGeometryShaderWithStreamOutput = BrCreateGeometryShaderSo;
+    f->pfnDrawAuto = BrDrawAuto;
     f->pfnGsSetShader = BrGsSetShader;
     f->pfnGsSetConstantBuffers = BrGsSetConstantBuffers;
     f->pfnGsSetSamplers = BrGsSetSamplers;

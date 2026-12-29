@@ -44,6 +44,12 @@ function Show-Status {
   $p = Get-ItemProperty $Key -ErrorAction SilentlyContinue
   if (-not $p) { Log 'driver record: none'; return }
   Log ("driver: version=0x{0:X} Stage={1} BootPending={2} SafeMode={3} ThreadStatus=0x{4:X} HighResTimer={5} Pa5Before={6}" -f (U32 $p.Version), $p.Stage, $p.BootPending, $p.SafeMode, (U32 $p.ThreadStatus), $p.HighResTimer, $p.Pa5Before)
+  $ut = { param($v) if (U32 $v) { [DateTimeOffset]::FromUnixTimeSeconds([int64](U32 $v)).LocalDateTime.ToString('MM-dd HH:mm:ss') } else { 'never' } }
+  Log ("power pins (CNF OE OUT IN): K=0x{0:X8} CC=0x{1:X8} A=0x{2:X8} G in=0x{3:X2} mux PK3=0x{4:X} PCC3=0x{5:X} PMC no power=0x{6:X} 3.3 V=0x{7:X}, set to 1.8 V {8}x, before 0x{9:X}" -f (U32 $p.PinK), (U32 $p.PinCC), (U32 $p.PinA), (U32 $p.PinG), (U32 $p.MuxPk3), (U32 $p.MuxPcc3), (U32 $p.PmcNoIoPower), (U32 $p.PmcPwrDet), (U32 $p.PadFixes), (U32 $p.PadBefore))
+  foreach ($s in 'L', 'R') {
+    Log ("{0} silence: starts={1} cuts={2} cut now=0x{3:X} msr=0x{4:X} answers at 3M={5}; battery log 0x{6:X8} (newest right) since {7}" -f $s, (U32 $p."$($s)_Silent"), (U32 $p."$($s)_PowerCycles"), (U32 $p."$($s)_CutMs"), (U32 $p."$($s)_Msr"), (U32 $p."$($s)_Answers3M"), (U32 $p."$($s)_BatteryLog"), (& $ut $p."$($s)_BatteryTime"))
+    Log ("{0} lost {1}x, last {2} after {3} s, state 0x{4:X} (keep, charge, battery); woke {5}x, last {6}, how 0x{7:X} (starts, way), cut {8} ms" -f $s, (U32 $p."$($s)_Lost"), (& $ut $p."$($s)_LostTime"), (U32 $p."$($s)_LostSeconds"), (U32 $p."$($s)_LostState"), (U32 $p."$($s)_Wokes"), (& $ut $p."$($s)_WokeTime"), (U32 $p."$($s)_WokeHow"), (U32 $p."$($s)_WokeCutMs"))
+  }
   Log ("gamepad: present={0} VhfStatus=0x{1:X} Reports={2} ReportErrors={3}" -f $p.Gamepad, (U32 $p.VhfStatus), $p.Reports, $p.ReportErrors)
   Log ("xinput: present={0} create=0x{1:X} led={2} rumble=0x{3:X} calls: info={4} caps={5} state={6} set={7} guide={8} unknown=0x{9:X}" -f $p.XInput, (U32 $p.XusbStatus), $p.XLed, (U32 $p.XRumble), $p.XCallsInfo, $p.XCallsCaps, $p.XCallsState, $p.XCallsSet, $p.XCallsGuide, (U32 $p.XUnknown))
   foreach ($s in 'L', 'R') {

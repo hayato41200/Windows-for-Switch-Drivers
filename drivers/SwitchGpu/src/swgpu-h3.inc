@@ -22,9 +22,17 @@
 #define H3_VA_START       0x20000000ull       /* below: kernel window (PDE 3) */
 #define H3_VA_END         (1ull << 39)
 #define H3_PDES           (unsigned)(H3_VA_END >> 27)   /* 4096 */
-#define H3_IOVA_BASE      0x50000000u
+/* 0.23.20: was 0x50000000 (768 MB for all programs together: a game that needed 435 MB got no more).
+ * The display windows and the H1 slots + meta table lie inside; H3Reserved keeps them out of the
+ * bitmap and H3PublishOuter leaves their outer PDEs alone. */
+#define H3_IOVA_BASE      0x02000000u
 #define H3_IOVA_END       0x80000000u
 #define H3_IOVA_PAGES     ((H3_IOVA_END - H3_IOVA_BASE) / PAGE_SIZE)
+#define H3_HOLE1          GR_VM_BLIT_BASE                                     /* display present windows */
+#define H3_HOLE1_END      (GR_VM_BLIT_BASE + GR_VM_BLIT_PDES * 0x400000u)
+#define H3_HOLE2          H1_IOVA_BASE                                        /* H1 slots and meta table */
+#define H3_HOLE2_END      0x50000000u
+#define H3_MAX_PAGES      (0x50000000u / PAGE_SIZE)   /* 1280 MB locked at most, of 4 GB */
 #define H3_OUTER_FIRST    (H3_IOVA_BASE >> 22)
 #define H3_OUTER_COUNT    ((H3_IOVA_END - H3_IOVA_BASE) >> 22)
 #define H3_MAX_MEMS       4096u
@@ -41,7 +49,10 @@
 #define H3_BLK_FENCE      36u
 #define H3_MAX_INFLIGHT   64u
 
-C_ASSERT(H3_IOVA_BASE >= H1_META_IOVA + 0x400000u);
+C_ASSERT(H3_HOLE2_END >= H1_META_IOVA + 0x400000u);
+C_ASSERT(H3_IOVA_BASE < H3_HOLE1 && H3_HOLE1_END < H3_HOLE2 && H3_HOLE2_END < H3_IOVA_END);
+C_ASSERT(((H3_IOVA_BASE | H3_HOLE1 | H3_HOLE1_END | H3_HOLE2 | H3_HOLE2_END | H3_IOVA_END) & 0x3FFFFFu) == 0u);
+C_ASSERT(H3_MAX_PAGES <= H3_IOVA_PAGES - (H3_HOLE1_END - H3_HOLE1 + H3_HOLE2_END - H3_HOLE2) / PAGE_SIZE);
 C_ASSERT(H3_CTX_VA(H3_CTX_WINDOWS) <= GR_VM_GPU_VA + 0x8000000u);
 C_ASSERT(H2_CTL_VA + 3u * PAGE_SIZE <= H3_CTX_VA(0));
 C_ASSERT(H3_CHID_FIRST > H1_SLOTS);
@@ -112,6 +123,8 @@ static VOID H3InitGlobals(PSWGPU_DEVICE Dev)
     if (g_H3.Ready) return;
     RtlInitializeBitMap(&g_H3.Map, g_H3.Bits, H3_IOVA_PAGES);
     RtlClearAllBits(&g_H3.Map);
+    RtlSetBits(&g_H3.Map, (H3_HOLE1 - H3_IOVA_BASE) / PAGE_SIZE, (H3_HOLE1_END - H3_HOLE1) / PAGE_SIZE);
+    RtlSetBits(&g_H3.Map, (H3_HOLE2 - H3_IOVA_BASE) / PAGE_SIZE, (H3_HOLE2_END - H3_HOLE2) / PAGE_SIZE);
     InitializeListHead(&g_H3.VmList);
     g_H3.Ready = TRUE;
 }
@@ -158,6 +171,11 @@ static VOID H3MarkFaulted(ULONG Id)
 
 /* ---- IOVA and SMMU ---------------------------------------------------- */
 
+static BOOLEAN H3Reserved(ULONG Iova)
+{
+    return (Iova >= H3_HOLE1 && Iova < H3_HOLE1_END) || (Iova >= H3_HOLE2 && Iova < H3_HOLE2_END);
+}
+
 /* Lock held. Outer SMMU PDEs for every H3 table made so far. Called before
  * any GPU use: the outer directory (ACR arena) is rebuilt by each restart. */
 static VOID H3PublishOuter(PSWGPU_DEVICE Dev)
@@ -167,6 +185,7 @@ static VOID H3PublishOuter(PSWGPU_DEVICE Dev)
     ULONG i, v;
     if (outerPd == NULL) return;
     for (i = 0u; i < H3_OUTER_COUNT; ++i) {
+        if (H3Reserved(H3_IOVA_BASE + (i << 22))) continue;   /* H1 and the display own these */
         v = g_H3.OuterPt[i] != NULL ? ((ULONG)(g_H3.OuterPtPa[i].QuadPart >> 12) | SMMU_ATTR_RWNS | SMMU_PDE_NEXT) : 0u;
         if (outerPd[H3_OUTER_FIRST + i] != v) { outerPd[H3_OUTER_FIRST + i] = v; changed = TRUE; }
     }
@@ -198,6 +217,7 @@ static NTSTATUS H3ObjAlloc(H3_OBJ *O, ULONG Pages, BOOLEAN User, BOOLEAN Cached)
     ULONG first, i;
     RtlZeroMemory(O, sizeof(*O));
     if (Pages == 0u || Pages > H3_IOVA_PAGES) return STATUS_INVALID_PARAMETER;
+    if (Pages > H3_MAX_PAGES || g_H3.PagesUsed > H3_MAX_PAGES - Pages) return STATUS_INSUFFICIENT_RESOURCES;
     low.QuadPart = 0; high.QuadPart = 0x3FFFFFFFFll; skip.QuadPart = 0;
     O->Mdl = MmAllocatePagesForMdlEx(low, high, skip, (SIZE_T)Pages * PAGE_SIZE,
                                      User ? userType : MmNonCached, MM_ALLOCATE_FULLY_REQUIRED);
@@ -1219,7 +1239,7 @@ static VOID H3Info(PSWGPU_DEVICE Dev, struct swgpu_h3_info *I)
     I->gpc_count = 1u; I->tpc_count = 2u; I->sm_arch = 53u;
     I->page_size = PAGE_SIZE;
     I->va_start = H3_VA_START; I->va_end = H3_VA_END;
-    I->mem_total = (ULONGLONG)H3_IOVA_PAGES * PAGE_SIZE;
+    I->mem_total = (ULONGLONG)H3_MAX_PAGES * PAGE_SIZE;
     I->cls_3d = 0xB197u; I->cls_compute = 0xB1C0u; I->cls_copy = 0xB0B5u; I->cls_2d = 0x902Du; I->cls_m2mf = 0xA140u;
     if (InterlockedCompareExchange(&Dev->BlitGate, 1, 0) == 0) {
         if (Dev->ResidentActive && !Dev->BlitReset && InterlockedCompareExchange(&Dev->BlitOnline, 0, 0)) {

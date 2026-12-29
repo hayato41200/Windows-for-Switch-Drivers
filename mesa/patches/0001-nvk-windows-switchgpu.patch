@@ -85,7 +85,7 @@ index de6d458..4c10f62 100644
    subdir('vulkan')
  endif
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index 029ecbd..4f73627 100644
+index 029ecbd..904c4d0 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -34,8 +34,6 @@ nvk_files = files(
@@ -97,7 +97,15 @@ index 029ecbd..4f73627 100644
    'nvk_debug.h',
    'nvk_descriptor_set.h',
    'nvk_descriptor_set.c',
-@@ -92,12 +90,6 @@ nvk_files = files(
+@@ -71,6 +69,7 @@ nvk_files = files(
+   'nvk_mem_stream.h',
+   'nvk_mme.c',
+   'nvk_mme.h',
++  'nvk_nir_flatten_bounded_loads.c',
+   'nvk_nir_lower_descriptors.c',
+   'nvk_nir_lower_mesh_shader.c',
+   'nvk_physical_device.c',
+@@ -92,12 +91,6 @@ nvk_files = files(
    'nvk_wsi.h',
    'layers/nvk_app_workarounds.c',
    'layers/nvk_app_workarounds.h',
@@ -110,7 +118,7 @@ index 029ecbd..4f73627 100644
    'nvkmd/nvkmd.c',
    'nvkmd/nvkmd.h',
  )
-@@ -154,6 +146,27 @@ nvk_drirc = custom_target(
+@@ -154,6 +147,27 @@ nvk_drirc = custom_target(
    ],
  )
  
@@ -138,7 +146,7 @@ index 029ecbd..4f73627 100644
  nvk_deps = [
    dep_libdrm,
    dep_elf,
-@@ -162,7 +175,6 @@ nvk_deps = [
+@@ -162,7 +176,6 @@ nvk_deps = [
    idep_nir,
    idep_nir_headers,
    idep_mesautil,
@@ -146,7 +154,7 @@ index 029ecbd..4f73627 100644
    idep_nouveau_mme,
    idep_nouveau_ws,
    idep_nvidia_headers,
-@@ -173,6 +185,13 @@ nvk_deps = [
+@@ -173,6 +186,13 @@ nvk_deps = [
    idep_vulkan_wsi,
    idep_vulkan_wsi_headers,
  ]
@@ -160,7 +168,7 @@ index 029ecbd..4f73627 100644
  
  nvk_include_directories = [
    fs.relative_to(meson.project_build_root(), meson.current_source_dir()),
-@@ -299,6 +318,10 @@ libvulkan_nouveau = shared_library(
+@@ -299,6 +319,10 @@ libvulkan_nouveau = shared_library(
    link_whole : [libnvk],
    link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
    gnu_symbol_visibility : 'hidden',
@@ -189,7 +197,7 @@ index 58f01b0..e4f917f 100644
        goto unsupported;
     }
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 168e00a..2ba64e2 100644
+index 168e00a..2359995 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -1,3 +1,4 @@
@@ -236,6 +244,33 @@ index 168e00a..2ba64e2 100644
           if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
              P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
                 .lines = LINES_ALL,
+@@ -1368,6 +1390,26 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
+    }
+ 
+    case NVK_CBUF_TYPE_UBO_DESC: {
++#ifdef _WIN32
++      /* switchgpu: only mapped for sets that cannot change after the bind */
++      if (pdev->info.cls_eng3d < TURING_A &&
++          desc->sets[cbuf->desc_set].type == NVK_DESCRIPTOR_SET_TYPE_SET) {
++         const struct nvk_descriptor_set *set = desc->sets[cbuf->desc_set].set;
++         union nvk_buffer_descriptor ubo_desc;
++         assert(cbuf->desc_offset + sizeof(ubo_desc) <= set->size_B);
++         memcpy(&ubo_desc, (const char *)set->map + cbuf->desc_offset,
++                sizeof(ubo_desc));
++         *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
++         if (addr_out->size == 0) {
++            /* A null descriptor reads 0: past the end of a bound cbuf */
++            *addr_out = (struct nvk_buffer_address) {
++               .base_addr = dev->zero_page->va->addr,
++               .size = 256,
++            };
++         }
++         return true;
++      }
++#endif
+       if (desc->sets[cbuf->desc_set].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)
+          return false;
+ 
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
 index 2261c84..a655488 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.h
@@ -258,10 +293,10 @@ index 2261c84..a655488 100644
  
  struct nvk_compute_state {
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 3fbd54f..11b806e 100644
+index 3fbd54f..9907763 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -140,6 +140,32 @@ nvk_mme_select_cb0(struct mme_builder *b)
+@@ -140,6 +140,34 @@ nvk_mme_select_cb0(struct mme_builder *b)
  
  static uint32_t nvk_mme_anti_alias_init(void);
  
@@ -271,7 +306,7 @@ index 3fbd54f..11b806e 100644
 + * Method offsets from deko3d's engine_3d.def (not in clb197.h).
 + * NVK_SWR_TC: 1 = disable it at queue init, 2 = tiled cache barrier + WFI
 + * before each draw, 3 = only a WFI before each draw, 4 = WFI + texture, data
-+ * and constant cache invalidate before each draw, 0/unset = leave alone.
++ * and constant cache invalidate before each draw, 0 = leave alone, 3 is the default.
 + * Narrower forms of 3, to find what the WFI really orders and to make it
 + * cheaper: 5 = WFI only before a draw that got a new constant buffer binding
 + * (root table included), 6 = WFI only before the first draw of a render pass,
@@ -285,7 +320,9 @@ index 3fbd54f..11b806e 100644
 +   static int mode = -1;
 +   if (mode < 0) {
 +      const char *e = getenv("NVK_SWR_TC");
-+      mode = e ? atoi(e) : 0;
++      /* Without it GM20B shows stale content (flicker, missing text), so it is
++       * the default for every program, not only for those swrumd loads. */
++      mode = e ? atoi(e) : 3;
 +   }
 +   return mode;
 +}
@@ -294,7 +331,7 @@ index 3fbd54f..11b806e 100644
  VkResult
  nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
  {
-@@ -153,6 +179,20 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -153,6 +181,20 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
        .engine_id = 0,
     });
  
@@ -315,7 +352,7 @@ index 3fbd54f..11b806e 100644
     for (uint32_t mme = 0, mme_pos = 0; mme < NVK_MME_COUNT; mme++) {
        size_t size;
        uint32_t *dw = nvk_build_mme(&pdev->info, mme, &size);
-@@ -426,6 +466,22 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -426,6 +468,22 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
        .vtg_primitives_out_enable = false,
     });
  
@@ -338,7 +375,7 @@ index 3fbd54f..11b806e 100644
     P_IMMD(p, NV9097, SET_POINT_SIZE, fui(1.0));
     P_IMMD(p, NV9097, SET_ATTRIBUTE_POINT_SIZE, { .enable = ENABLE_TRUE });
  
-@@ -678,8 +734,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -678,8 +736,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     P_NV9097_SET_MME_SHADOW_SCRATCH(p, NVK_MME_SCRATCH_ZERO_ADDR_LO, zero_addr);
  
     /* We leave CB0 selected by default */
@@ -357,7 +394,7 @@ index 3fbd54f..11b806e 100644
  
     /* Bind CB0 to all shader groups */
     for (uint32_t group = 0; group < 5; group++) {
-@@ -738,11 +804,129 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
+@@ -738,11 +806,129 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
     BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
  }
  
@@ -487,7 +524,7 @@ index 3fbd54f..11b806e 100644
     const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
-@@ -812,6 +996,10 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
+@@ -812,6 +998,10 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
     }
  
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -498,7 +535,7 @@ index 3fbd54f..11b806e 100644
  
     if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
         (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
-@@ -884,6 +1072,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
+@@ -884,6 +1074,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
  
     /* We need to keep the flush_root callback */
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -508,7 +545,7 @@ index 3fbd54f..11b806e 100644
  
     cmd->state.gfx.shaders_dirty = ~0;
  }
-@@ -1178,6 +1369,9 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1178,6 +1371,9 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     struct nvk_rendering_state *render = &cmd->state.gfx.render;
  
     memset(render, 0, sizeof(*render));
@@ -518,7 +555,7 @@ index 3fbd54f..11b806e 100644
  
     render->flags = pRenderingInfo->flags;
     render->area = pRenderingInfo->renderArea;
-@@ -4385,15 +4579,29 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -4385,15 +4581,29 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
        group->dirty &= ~rebind;
     }
  
@@ -548,7 +585,7 @@ index 3fbd54f..11b806e 100644
     }
  }
  
-@@ -4404,6 +4612,10 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+@@ -4404,6 +4614,10 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
     nvk_cmd_flush_gfx_dynamic_state(cmd);
     nvk_cmd_flush_gfx_shaders(cmd);
     nvk_cmd_flush_gfx_cbufs(cmd);
@@ -559,7 +596,7 @@ index 3fbd54f..11b806e 100644
  
     if (NAK_CAN_PRINTF)
        nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
-@@ -4904,6 +5116,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -4904,6 +5118,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
     if (unlikely(!vertexCount || !instanceCount))
        return;
  
@@ -569,7 +606,7 @@ index 3fbd54f..11b806e 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-@@ -4931,6 +5146,13 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+@@ -4931,6 +5148,13 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
     nvk_cmd_flush_gfx_state(cmd);
  
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
@@ -583,7 +620,7 @@ index 3fbd54f..11b806e 100644
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
        P_INLINE_DATA(p, draw_index);
-@@ -5082,6 +5304,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+@@ -5082,6 +5306,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
     if (unlikely(!indexCount || !instanceCount))
        return;
  
@@ -593,7 +630,7 @@ index 3fbd54f..11b806e 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
-@@ -5113,6 +5338,12 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+@@ -5113,6 +5340,12 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
        const uint32_t vertex_offset =
           pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
@@ -606,6 +643,21 @@ index 3fbd54f..11b806e 100644
  
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED));
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+index 108b903..0d67c77 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+@@ -338,6 +338,10 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
+    BLAKE3_UPDATE_VALUE(layout->non_variable_descriptor_buffer_size);
+    BLAKE3_UPDATE_VALUE(layout->vk.dynamic_descriptor_count);
+    BLAKE3_UPDATE_VALUE(layout->binding_count);
++#ifdef _WIN32
++   /* decides whether shaders read UBOs as cbufs (nvk_swgpu_bind_ubos) */
++   BLAKE3_UPDATE_VALUE(layout->flags);
++#endif
+ 
+    for (uint32_t b = 0; b < num_bindings; b++) {
+       BLAKE3_UPDATE_VALUE(layout->binding[b].type);
 diff --git a/src/nouveau/vulkan/nvk_descriptor_table.c b/src/nouveau/vulkan/nvk_descriptor_table.c
 index 4bb5e1d..b05f5d9 100644
 --- a/src/nouveau/vulkan/nvk_descriptor_table.c
@@ -950,6 +1002,212 @@ index ce217ce..8d6dc0e 100644
  
     *pInstance = nvk_instance_to_handle(instance);
     return VK_SUCCESS;
+diff --git a/src/nouveau/vulkan/nvk_nir_flatten_bounded_loads.c b/src/nouveau/vulkan/nvk_nir_flatten_bounded_loads.c
+new file mode 100644
+index 0000000..21e7048
+--- /dev/null
++++ b/src/nouveau/vulkan/nvk_nir_flatten_bounded_loads.c
+@@ -0,0 +1,160 @@
++/*
++ * SwitchWOA: reads outside a buffer without a branch.
++ * SPDX-License-Identifier: MIT
++ *
++ * A bounds-checked read becomes
++ *
++ *    if (in_bounds) { x = load_global(addr); } else { 0 }
++ *
++ * On Maxwell that is ssy + bra + sync, some 50 cycles of delays and a thread
++ * split for every dword.  switchgpu maps one read-only page of zeros behind
++ * GPU VA 0 (H3NullPage, driver 0.23.4), so the same is
++ *
++ *    x = load_global(in_bounds ? addr : 0);
++ */
++#include "nvk_private.h"
++#include "nvk_shader.h"
++
++#include "nir_builder.h"
++#include "util/u_dynarray.h"
++
++static bool
++is_plain_load(const nir_intrinsic_instr *load)
++{
++   if (load->intrinsic != nir_intrinsic_load_global &&
++       load->intrinsic != nir_intrinsic_load_global_constant)
++      return false;
++
++   if (nir_intrinsic_has_access(load) &&
++       (nir_intrinsic_access(load) & (ACCESS_VOLATILE | ACCESS_COHERENT |
++                                      ACCESS_ATOMIC)))
++      return false;
++
++   /* The page behind address 0 is far larger than any vector */
++   return load->def.num_components * load->def.bit_size <= 256;
++}
++
++/* then { constants, exactly one load } else { constants } */
++static nir_intrinsic_instr *
++match_bounded_load(nir_if *nif)
++{
++   nir_block *then_block = nir_if_first_then_block(nif);
++   nir_block *else_block = nir_if_first_else_block(nif);
++   if (then_block != nir_if_last_then_block(nif) ||
++       else_block != nir_if_last_else_block(nif))
++      return NULL;
++
++   nir_intrinsic_instr *load = NULL;
++   nir_foreach_instr(instr, then_block) {
++      if (instr->type == nir_instr_type_load_const)
++         continue;
++      if (instr->type != nir_instr_type_intrinsic || load != NULL)
++         return NULL;
++      load = nir_instr_as_intrinsic(instr);
++      if (!is_plain_load(load))
++         return NULL;
++   }
++   nir_foreach_instr(instr, else_block) {
++      if (instr->type != nir_instr_type_load_const)
++         return NULL;
++   }
++   if (load == NULL)
++      return NULL;
++
++   /* Every value that leaves the if must be the load or zero */
++   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
++   nir_foreach_phi(phi, after) {
++      nir_foreach_phi_src(src, phi) {
++         if (src->pred == then_block) {
++            if (src->src.ssa != &load->def)
++               return NULL;
++         } else {
++            if (!nir_src_is_const(src->src))
++               return NULL;
++            for (unsigned c = 0; c < src->src.ssa->num_components; c++) {
++               if (nir_src_comp_as_uint(src->src, c) != 0)
++                  return NULL;
++            }
++         }
++      }
++   }
++
++   return load;
++}
++
++/* off + 3 < bound is off < bound when both are multiples of 4: bounds are
++ * rounded up to 4 bytes (NVK_SSBO_BOUNDS_CHECK_ALIGNMENT, 256 for UBOs). */
++static nir_def *
++simplify_dword_bound(nir_builder *b, nir_def *cond,
++                     const nir_intrinsic_instr *load)
++{
++   if (load->def.num_components * load->def.bit_size != 32 ||
++       nir_intrinsic_align(load) < 4)
++      return cond;
++
++   nir_alu_instr *ult = nir_def_as_alu_or_null(cond);
++   if (ult == NULL || ult->op != nir_op_ult)
++      return cond;
++
++   nir_alu_instr *add = nir_src_as_alu(ult->src[0].src);
++   if (add == NULL || add->op != nir_op_iadd || add->def.bit_size != 32 ||
++       add->def.num_components != 1 ||
++       !nir_src_is_const(add->src[1].src) ||
++       nir_alu_src_as_uint(add->src[1]) != 3)
++      return cond;
++
++   return nir_ult(b, nir_mov_alu(b, add->src[0], 1),
++                     nir_mov_alu(b, ult->src[1], 1));
++}
++
++static bool
++flatten_impl(nir_function_impl *impl)
++{
++   struct util_dynarray ifs;
++   util_dynarray_init(&ifs, NULL);
++
++   nir_foreach_block(block, impl) {
++      nir_if *nif = nir_block_get_following_if(block);
++      if (nif != NULL && match_bounded_load(nif) != NULL)
++         util_dynarray_append(&ifs, nif);
++   }
++
++   const bool progress = ifs.size > 0;
++   nir_builder b = nir_builder_create(impl);
++
++   util_dynarray_foreach(&ifs, nir_if *, nif_p) {
++      nir_if *nif = *nif_p;
++      nir_intrinsic_instr *load = match_bounded_load(nif);
++      assert(load != NULL);
++
++      nir_block *then_block = nir_if_first_then_block(nif);
++      nir_foreach_instr_safe(instr, then_block)
++         nir_instr_move(nir_before_cf_node(&nif->cf_node), instr);
++
++      b.cursor = nir_before_instr(&load->instr);
++      nir_def *cond = simplify_dword_bound(&b, nif->condition.ssa, load);
++      nir_def *addr = nir_bcsel(&b, cond, load->src[0].ssa,
++                                nir_imm_int64(&b, 0));
++      nir_src_rewrite(&load->src[0], addr);
++
++      nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
++      nir_foreach_phi_safe(phi, after) {
++         nir_def_rewrite_uses(&phi->def, &load->def);
++         nir_instr_remove(&phi->instr);
++      }
++
++      nir_cf_node_remove(&nif->cf_node);
++   }
++
++   util_dynarray_fini(&ifs);
++   return nir_progress(progress, impl, nir_metadata_none);
++}
++
++bool
++nvk_nir_flatten_bounded_loads(nir_shader *nir)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir)
++      progress |= flatten_impl(impl);
++   return progress;
++}
+diff --git a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+index 00b1f30..35a676d 100644
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -239,7 +239,10 @@ ubo_deref_to_cbuf(nir_deref_instr *deref,
+              nir_src_is_const(deref->arr.index)) {
+             offset += nir_src_as_uint(deref->arr.index) * stride;
+          } else {
+-            range = glsl_get_length(parent->type) * stride;
++            /* From here to the last byte the last element can reach.  The
++             * whole array would count a constant offset inside the element
++             * twice and push arr[i].y of a 64 KiB UBO out of the cbuf. */
++            range += (uint64_t)(glsl_get_length(parent->type) - 1) * stride;
+          }
+          break;
+       }
+@@ -464,8 +467,22 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
+        * probably more overhead than it's worth.
+        */
+       if (ctx->dev_info->cls_eng3d < TURING_A &&
+-          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
++          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC) {
++#ifdef _WIN32
++         /* switchgpu: a UBO that is not a cbuf costs a bounds check, a branch
++          * and a global load for every read.  When the application may not
++          * change the set after binding it, the CPU knows the address at draw
++          * time (nvk_cmd_buffer_get_cbuf_addr), so it can be bound directly.
++          */
++         const struct nvk_descriptor_set_layout *layout =
++            ctx->set_layouts[cbufs[i].key.desc_set];
++         if (!nvk_swgpu_bind_ubos() || layout == NULL ||
++             (layout->flags & NVK_SWGPU_NO_CPU_UBO_LAYOUT_FLAGS))
++            continue;
++#else
+          continue;
++#endif
++      }
+ 
+       ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
+    }
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
 index c66a394..20b4671 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
@@ -1197,10 +1455,33 @@ index 0b543a6..e70cb62 100644
        struct nvk_cmd_buffer *cmd =
           container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
 diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
-index f0680fb..170c5e6 100644
+index f0680fb..ad0a296 100644
 --- a/src/nouveau/vulkan/nvk_shader.c
 +++ b/src/nouveau/vulkan/nvk_shader.c
-@@ -1687,3 +1687,33 @@ const struct vk_device_shader_ops nvk_device_shader_ops = {
+@@ -84,6 +84,10 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
+    return (no_cbufs ? 1 << 12 : 0)
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
++#ifdef _WIN32
++      | (nvk_swgpu_bind_ubos() ? 1 << 15 : 0)
++      | (nvk_swgpu_flatten_loads() ? 1 << 16 : 0)
++#endif
+       | (nak_flags << 48);
+ }
+ 
+@@ -476,6 +480,11 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
+             nvk_ubo_addr_format(pdev, rs));
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+             lower_load_intrinsic, nir_metadata_none, pdev);
++#ifdef _WIN32
++   /* Needs the zero page that switchgpu maps behind address 0 */
++   if (nvk_swgpu_flatten_loads())
++      NIR_PASS(_, nir, nvk_nir_flatten_bounded_loads);
++#endif
+ 
+    if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
+       nir_variable_mode var_modes = nir_var_mem_shared;
+@@ -1687,3 +1696,33 @@ const struct vk_device_shader_ops nvk_device_shader_ops = {
     .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
     .cmd_bind_shaders = nvk_cmd_bind_shaders,
  };
@@ -1234,6 +1515,50 @@ index f0680fb..170c5e6 100644
 +   return r;
 +}
 +#endif
+diff --git a/src/nouveau/vulkan/nvk_shader.h b/src/nouveau/vulkan/nvk_shader.h
+index 782a788..a1fbb59 100644
+--- a/src/nouveau/vulkan/nvk_shader.h
++++ b/src/nouveau/vulkan/nvk_shader.h
+@@ -73,6 +73,30 @@ enum ENUM_PACKED nvk_cbuf_type {
+ 
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
++#ifdef _WIN32
++/* switchgpu: bind the UBOs of ordinary descriptor sets as cbufs on GM20B.
++ * NVK_SWGPU_BIND_UBOS=0 goes back to global loads (for comparisons; it must
++ * be the same while shaders are compiled and drawn, and skips the shader cache). */
++static inline bool
++nvk_swgpu_bind_ubos(void)
++{
++   const char *e = getenv("NVK_SWGPU_BIND_UBOS");
++   return e == NULL || e[0] != '0';
++}
++
++/* NVK_SWGPU_FLATTEN_LOADS=0 keeps the branches around bounds-checked reads */
++static inline bool
++nvk_swgpu_flatten_loads(void)
++{
++   const char *e = getenv("NVK_SWGPU_FLATTEN_LOADS");
++   return e == NULL || e[0] != '0';
++}
++
++#define NVK_SWGPU_NO_CPU_UBO_LAYOUT_FLAGS \
++   (VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT | \
++    VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT)
++#endif
++
+ struct nvk_cbuf {
+    enum nvk_cbuf_type type;
+    uint8_t desc_set;
+@@ -150,6 +174,8 @@ nir_address_format
+ nvk_ssbo_addr_format(const struct nvk_physical_device *pdev,
+                      const struct vk_pipeline_robustness_state *rs);
+ 
++bool nvk_nir_flatten_bounded_loads(nir_shader *nir);
++
+ bool
+ nvk_nir_lower_descriptors(nir_shader *nir,
+                           const struct nvk_physical_device *pdev,
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
 index ae36a88..6e0953e 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
@@ -1340,10 +1665,10 @@ index 06f602f..6a4514a 100644
        dev_t primary_dev;
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
 new file mode 100644
-index 0000000..b41af67
+index 0000000..2b70dad
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
-@@ -0,0 +1,1754 @@
+@@ -0,0 +1,1848 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -1720,12 +2045,99 @@ index 0000000..b41af67
 +
 +/* ---- ioctl helpers ------------------------------------------------------ */
 +
++#ifdef SWGPU_FAKE
++/* Developer build for a PC without the GPU (-DSWGPU_FAKE, never shipped): memory is plain memory and
++ * every submit is done at once, so that shaders can be compiled and looked at (NAK_DEBUG=print). */
++static bool
++swgpu_fake_ioctl(uint32_t code, void *buf)
++{
++   static volatile LONG next_handle;
++   static volatile LONG64 next_fence;
++   static void *mems[1 << 16];
++   switch (code) {
++   case SWGPU_IOCTL_H3_INFO:
++      *(struct swgpu_h3_info *)buf = (struct swgpu_h3_info) {
++         .version = SWGPU_UAPI_VERSION, .driver_version = 0x1714, .chipset = 0x12b, .gpc_count = 1, .tpc_count = 2,
++         .sm_arch = 53, .resident = 1, .page_size = 4096, .va_start = 1ull << 32, .va_end = 1ull << 39,
++         .mem_total = 1280ull << 20, .timestamp = GetTickCount64() * 1000000ull,
++         .cls_3d = 0xb197, .cls_compute = 0xb1c0, .cls_copy = 0xb0b5, .cls_2d = 0x902d, .cls_m2mf = 0xa140,
++      };
++      return true;
++   case SWGPU_IOCTL_H3_MEM_ALLOC: {
++      struct swgpu_h3_mem_alloc *a = buf;
++      a->size = align64(a->size, 65536);
++      a->handle = InterlockedIncrement(&next_handle) & 0xffff;
++      mems[a->handle] = VirtualAlloc(NULL, a->size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
++      a->cpu_ptr = (uintptr_t)mems[a->handle];
++      return a->cpu_ptr != 0;
++   }
++   case SWGPU_IOCTL_H3_MEM_FREE:
++      VirtualFree(mems[((struct swgpu_h3_mem_free *)buf)->handle & 0xffff], 0, MEM_RELEASE);
++      return true;
++   case SWGPU_IOCTL_H3_VM_BIND:
++      ((struct swgpu_h3_vm_bind *)buf)->result = 0;
++      ((struct swgpu_h3_vm_bind *)buf)->done = ((struct swgpu_h3_vm_bind *)buf)->count;
++      return true;
++   case SWGPU_IOCTL_H3_CTX_CREATE:
++      ((struct swgpu_h3_ctx_create *)buf)->ctx = 3;
++      ((struct swgpu_h3_ctx_create *)buf)->result = 0;
++      return true;
++   case SWGPU_IOCTL_H3_EXEC:
++      ((struct swgpu_h3_exec *)buf)->result = 0;
++      ((struct swgpu_h3_exec *)buf)->fence = InterlockedIncrement64(&next_fence);
++      return true;
++   case SWGPU_IOCTL_H3_WAIT:
++      ((struct swgpu_h3_wait *)buf)->result = 0;
++      ((struct swgpu_h3_wait *)buf)->completed = next_fence;
++      return true;
++   case SWGPU_IOCTL_H3_CTX_DESTROY:
++   case SWGPU_IOCTL_H3_MEM_SYNC:
++      return true;
++   default:
++      return false;
++   }
++}
++#endif
++
++/* Windows lets only one request at a time through a handle opened for
++ * synchronous I/O. While DXVK's fence thread sat in H3_WAIT (up to 100 ms a
++ * slice), the next H3_EXEC of the same device did not even reach the driver:
++ * the CPU and the GPU worked one after the other. So the handles are opened
++ * overlapped. SWGPU_SYNC_IO=1 = the old way (for comparison). */
++static bool
++swgpu_sync_io(void)
++{
++   static int sync = -1;
++   if (sync < 0) {
++      const char *e = getenv("SWGPU_SYNC_IO");
++      sync = e != NULL && e[0] == '1';
++   }
++   return sync != 0;
++}
++
 +bool
 +nvkmd_swgpu_ioctl(HANDLE h, uint32_t code, void *buf, uint32_t in_size, uint32_t out_size)
 +{
++#ifdef SWGPU_FAKE
++   return swgpu_fake_ioctl(code, buf);
++#endif
 +   DWORD got = 0;
-+   return DeviceIoControl(h, code, in_size ? buf : NULL, in_size,
-+                          out_size ? buf : NULL, out_size, &got, NULL) != 0;
++   if (swgpu_sync_io())
++      return DeviceIoControl(h, code, in_size ? buf : NULL, in_size,
++                             out_size ? buf : NULL, out_size, &got, NULL) != 0;
++   /* The handle is overlapped (swgpu_open), each call still waits for its own end. */
++   OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
++   if (ov.hEvent == NULL)
++      return false;
++   bool ok = DeviceIoControl(h, code, in_size ? buf : NULL, in_size,
++                             out_size ? buf : NULL, out_size, &got, &ov) != 0;
++   if (!ok && GetLastError() == ERROR_IO_PENDING)
++      ok = GetOverlappedResult(h, &ov, &got, TRUE) != 0;
++   DWORD err = ok ? 0 : GetLastError();
++   CloseHandle(ov.hEvent);
++   if (!ok)
++      SetLastError(err);
++   return ok;
 +}
 +
 +static VkResult
@@ -1764,13 +2176,20 @@ index 0000000..b41af67
 +static HANDLE
 +swgpu_open(const wchar_t *path)
 +{
++#ifdef SWGPU_FAKE
++   path = L"NUL";
++#endif
 +   return CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-+                      NULL, OPEN_EXISTING, 0, NULL);
++                      NULL, OPEN_EXISTING, swgpu_sync_io() ? 0 : FILE_FLAG_OVERLAPPED, NULL);
 +}
 +
 +static bool
 +swgpu_find_interface(wchar_t *path, size_t path_len)
 +{
++#ifdef SWGPU_FAKE
++   wcscpy(path, L"NUL");
++   return true;
++#endif
 +   ULONG len = 0;
 +   GUID guid = swgpu_interface_guid;
 +   if (CM_Get_Device_Interface_List_SizeW(&len, &guid, NULL,
@@ -4132,6 +4551,54 @@ index 05f778b..81461ec 100644
  struct vk_pipeline_cache_create_info {
     /* The pCreateInfo for this pipeline cache, if any.
      *
+diff --git a/src/vulkan/util/vk_alloc.c b/src/vulkan/util/vk_alloc.c
+index 8ab1166..2b03e49 100644
+--- a/src/vulkan/util/vk_alloc.c
++++ b/src/vulkan/util/vk_alloc.c
+@@ -16,6 +16,13 @@
+ #define MAX_ALIGN alignof(uint64_t)
+ #endif
+ 
++/* 32-bit Windows: malloc() only gives 8-byte alignment, but nvk_cmd_buffer has
++ * a 16-byte aligned member and SSE code relies on it. */
++#if defined(_WIN32) && defined(__i386__)
++#include <malloc.h>
++#define VK_ALLOC_WIN32_X86 16
++#endif
++
+ static VKAPI_ATTR void * VKAPI_CALL
+ vk_default_alloc(void *pUserData,
+                  size_t size,
+@@ -23,6 +30,9 @@ vk_default_alloc(void *pUserData,
+                  VkSystemAllocationScope allocationScope)
+ {
+    assert(MAX_ALIGN % alignment == 0);
++#ifdef VK_ALLOC_WIN32_X86
++   return _aligned_malloc(size, VK_ALLOC_WIN32_X86);
++#endif
+    return malloc(size);
+ }
+ 
+@@ -34,12 +44,19 @@ vk_default_realloc(void *pUserData,
+                    VkSystemAllocationScope allocationScope)
+ {
+    assert(MAX_ALIGN % alignment == 0);
++#ifdef VK_ALLOC_WIN32_X86
++   return _aligned_realloc(pOriginal, size, VK_ALLOC_WIN32_X86);
++#endif
+    return realloc(pOriginal, size);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL
+ vk_default_free(void *pUserData, void *pMemory)
+ {
++#ifdef VK_ALLOC_WIN32_X86
++   _aligned_free(pMemory);
++   return;
++#endif
+    free(pMemory);
+ }
+ 
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 index f40f078..cbb5e9e 100644
 --- a/src/vulkan/wsi/wsi_common.c

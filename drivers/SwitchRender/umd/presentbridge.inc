@@ -58,10 +58,6 @@ static int g_noCpuPres = -1;   /* 0.34.0 */
  * on the GPU by now): the CPU does not wait for the GPU, one frame of latency.
  * The first present after (re)creating the ring reads its own copy. Times are
  * summed per stage and logged as averages every 100 presents. */
-static double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
-{
-    return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
-}
 
 /* 0.37.0 (W8b3 flicker): fl-0310 showed the flash frames are content seen only once, never an
  * old or early frame: DWM composed while an app was writing the one shared buffer of its swap
@@ -239,7 +235,7 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     LARGE_INTEGER f, t0, t1, t2, t3, t4;
     UINT y, x, cur = 0, rd = 0, i, pitch = 0;
     const BYTE *pix = NULL;
-    BOOL same = FALSE, prev = FALSE, vk = FALSE;
+    BOOL same = FALSE, prev = FALSE;
     LONG n = InterlockedIncrement(&g_cpuPresents);
     if (!r || !r->Res || r->Dim != D3D10DDIRESOURCE_TEXTURE2D) return S_OK;
     /* 0.34.0 (W8b3 flicker): with swrumd-nocpupresent.txt a swap chain buffer that has a kernel
@@ -287,15 +283,9 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
         { char cls[64] = ""; if (p.Best) GetClassNameA(p.Best, cls, sizeof(cls)); Log("dxgi: CPU present window %p class %s (client area %ld)", (void *)p.Best, cls, p.Area); }
     }
     if (!d->PresWnd) return S_OK;
-    /* W7e: Vulkan copy into cached memory first */
-    vk = VkrbRead(d, r, sub, &pix, &pitch, &prev);
-    if (vk) {
-        /* the staging ring below no longer matches: drop it */
-        for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
-        d->PresW = td.Width; d->PresH = td.Height; d->PresFmt = (UINT)td.Format;
-        QueryPerformanceCounter(&t1);
-        t2 = t1;
-    } else {
+    /* W7e: Vulkan copy into cached memory first; 0.67.0: a thread paints it. The staging textures are the fallback. */
+    if (VkrbShow(d, r, sub, d->PresWnd, n)) return S_OK;
+    {
     if (!d->PresStage[0] || !d->PresStage[1] || d->PresW != td.Width || d->PresH != td.Height || d->PresFmt != (UINT)td.Format) {
         for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
         d->PresCopies = 0;
@@ -334,7 +324,7 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
             else for (x = 0; x < d->PresW; x++) { UINT v = src[x]; dst[x] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16); }
         }
     }
-    if (!vk) ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)d->PresStage[rd], 0);
+    ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)d->PresStage[rd], 0);
     QueryPerformanceCounter(&t3);
     if (!d->PresBits) return S_OK;
     memset(&bi, 0, sizeof(bi));
@@ -366,11 +356,11 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     d->PresTN++;
     if (n <= 5)
         Log("dxgi: CPU present #%ld %ux%u fmt %u -> window %ldx%ld (%s, %s, read %s) in %.2f ms: copy %.2f, map wait %.2f, swizzle %.2f, gdi %.2f",
-            n, d->PresW, d->PresH, d->PresFmt, rc.right - rc.left, rc.bottom - rc.top, vk ? "vulkan readback" : "staging",
+            n, d->PresW, d->PresH, d->PresFmt, rc.right - rc.left, rc.bottom - rc.top, "staging",
             same ? "SetDIBitsToDevice" : "StretchDIBits", prev ? "previous frame" : "this frame", QpcMs(t0, t4, f), QpcMs(t0, t1, f), QpcMs(t1, t2, f), QpcMs(t2, t3, f),
             QpcMs(t3, t4, f));
     if (n % 100 == 0 && d->PresTN) {
-        Log("dxgi: CPU present #%ld (%s) average of %u: total %.2f ms = copy %.2f + map wait %.2f + swizzle %.2f + gdi %.2f", n, vk ? "vulkan readback" : "staging", d->PresTN,
+        Log("dxgi: CPU present #%ld (%s) average of %u: total %.2f ms = copy %.2f + map wait %.2f + swizzle %.2f + gdi %.2f", n, "staging", d->PresTN,
             d->PresT[4] / d->PresTN, d->PresT[0] / d->PresTN, d->PresT[1] / d->PresTN, d->PresT[2] / d->PresTN, d->PresT[3] / d->PresTN);
         memset(d->PresT, 0, sizeof(d->PresT));
         d->PresTN = 0;
@@ -846,7 +836,13 @@ static DWORD WINAPI ProfThread(LPVOID p)
             memset(&c, 0, sizeof(c));
             c.ContextFlags = CONTEXT_CONTROL;
             if (SuspendThread(th[t]) != (DWORD)-1) {
+#ifdef __aarch64__
                 if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Lr; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Pc; thCount[t]++; }
+#elif defined(__i386__)
+                if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Eip; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Eip; thCount[t]++; }
+#else
+                if (GetThreadContext(th[t], &c)) { g_profLr[n] = c.Rip; g_profTh[n] = (UCHAR)t; g_profPc[n++] = c.Rip; thCount[t]++; }
+#endif
                 ResumeThread(th[t]);
             }
         }
@@ -988,6 +984,8 @@ static HRESULT KmPresent(SWR_DEV *d, SWR_RES *r, void *dxgiCtx)
     HRESULT hr;
     LONGLONG tStart = KmNow(), tWaited;
     LONG n = InterlockedIncrement(&g_kmPresents);
+    FsDwmEnd(d);    /* 0.64.0 */
+    FsNewFrame();   /* 0.61.0 */
     if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) {
         if (n <= 3) Log("dxgi: kernel present: no pfnPresentCb");
         return S_OK;
@@ -1070,13 +1068,16 @@ present:
  * changed and recomposed only the regions it had other reasons to redraw: parts of a menu
  * stayed at an older animation frame. swrumd-appkmpresent.txt: after the copy, the app's
  * present goes to the kernel too (pfnPresentCb, the app's own DXGI context). */
+#include "framesync.inc"   /* 0.61.0 */
+
 static int g_appKm = -1;
 static HRESULT AppKmPresent(SWR_DEV *d, SWR_RES *r, UINT sub, void *dxgiCtx)
 {
     DXGIDDICB_PRESENT p;
     HRESULT hr;
     static volatile LONG q;
-    CpuPresent(d, r, sub);   /* copy into the shared buffer (compose lock), GPU work waited for */
+    /* 0.61.0: hand the frame over without waiting; else copy into the shared buffer and wait for the GPU */
+    if (!FsPresent(d, r)) CpuPresent(d, r, sub);
     if (!d->DxgiCb || !d->DxgiCb->pfnPresentCb) return S_OK;
     KmContextEnsure(d, "app kernel present");
     if (!d->KmCtx) return S_OK;
@@ -1093,8 +1094,12 @@ static HRESULT AppKmPresent(SWR_DEV *d, SWR_RES *r, UINT sub, void *dxgiCtx)
 static BOOL AppKmWanted(SWR_RES *r)
 {
     if (g_appKm < 0) {
+        /* 0.60.0: on for ordinary programs. DWM learns of a window's flip swap chain only through the kernel:
+         * without this the window stayed transparent (2026-12-21). Explorer shows its parts through
+         * DirectComposition and was tested without it; swrumd-appkmpresent.txt turns it on there. */
         g_appKm = lstrcmpiA(g_exe, "dwm.exe") != 0 &&
-                  TestFile("C:\\Users\\Public\\swrumd-appkmpresent.txt") != INVALID_FILE_ATTRIBUTES;
+                  (lstrcmpiA(g_exe, "explorer.exe") != 0 ||
+                   TestFile("C:\\Users\\Public\\swrumd-appkmpresent.txt") != INVALID_FILE_ATTRIBUTES);
         if (lstrcmpiA(g_exe, "dwm.exe") != 0) Log("dxgi: app kernel present: %s (swrumd-appkmpresent.txt)", g_appKm ? "on" : "off");
     }
     return g_appKm == 1 && r && r->KmAlloc;
@@ -1272,7 +1277,7 @@ static HRESULT APIENTRY BrDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 static HRESULT APIENTRY BrDxgiRotate0(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 {
     SWR_RES *first, *cur, *next;
-    ID3D11Resource *res0;
+    ID3D11Resource *res0, *pres0;
     D3DKMT_HANDLE km0, kr0;
     UINT i;
     LONG n = InterlockedIncrement(&g_presentLogs);
@@ -1293,15 +1298,17 @@ static HRESULT APIENTRY BrDxgiRotate0(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a
         if (n <= 20) Log("dxgi: RotateResourceIdentities %u resources (single draw buffer): present alloc now 0x%X", a->Resources, first->KmAlloc);
         return S_OK;
     }
-    res0 = first->Res; km0 = first->KmAlloc; kr0 = first->KmRes;
+    /* 0.64.2 (osu! flicker): Pres is the texture of KmAlloc and must go with it (AppDoubleBuf). It stayed behind, so
+     * every second frame of a program with two buffers was drawn straight into the texture DWM was showing. */
+    res0 = first->Res; pres0 = first->Pres; km0 = first->KmAlloc; kr0 = first->KmRes;
     for (i = 0; i + 1 < a->Resources; i++) {
         cur = (SWR_RES *)a->pResources[i];
         next = (SWR_RES *)a->pResources[i + 1];
         if (!cur || !next) return S_OK;
-        cur->Res = next->Res; cur->KmAlloc = next->KmAlloc; cur->KmRes = next->KmRes;
+        cur->Res = next->Res; cur->Pres = next->Pres; cur->KmAlloc = next->KmAlloc; cur->KmRes = next->KmRes;
     }
     cur = (SWR_RES *)a->pResources[a->Resources - 1];
-    cur->Res = res0; cur->KmAlloc = km0; cur->KmRes = kr0;
+    cur->Res = res0; cur->Pres = pres0; cur->KmAlloc = km0; cur->KmRes = kr0;
     if (n <= 20) Log("dxgi: RotateResourceIdentities %u resources: back buffer now kernel alloc 0x%X", a->Resources, first->KmAlloc);
     return S_OK;
 }

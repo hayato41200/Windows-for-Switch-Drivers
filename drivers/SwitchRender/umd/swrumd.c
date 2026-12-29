@@ -57,13 +57,16 @@
 #include <stdarg.h>
 #include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.59.4"
+#define SWRUMD_VERSION "0.69.0"
 
 static char g_exe[MAX_PATH];
+static char g_exePath[MAX_PATH];
 
 /* 0.59.0 (step 2e, release): no log, no trace and no test files unless an administrator sets
  * Services\\switchdisplay\\Parameters RenderDebug = 1 (read once per process). The test files are in
- * C:\\Users\\Public, which every user can write, so they must not steer dwm.exe on a user's machine. */
+ * C:\\Users\\Public, which every user can write, so they must not steer dwm.exe on a user's machine.
+ * 0.69.0: RenderDebug = 2 writes only the frame rate lines (LogStat), into the small swrumd-fps.log: no test
+ * files, no trace. With 1 a game wrote ~230 lines/s, which may cost the frame rate that is measured. */
 static DWORD DisplayParam(const char *name)
 {
     DWORD v = 0, cb = sizeof(v);
@@ -74,7 +77,7 @@ static DWORD DisplayParam(const char *name)
 static volatile LONG g_debug = -1;
 static BOOL SwrDebug(void)
 {
-    if (g_debug < 0) InterlockedExchange(&g_debug, DisplayParam("RenderDebug") == 1);
+    if (g_debug < 0) { DWORD v = DisplayParam("RenderDebug"); InterlockedExchange(&g_debug, v <= 2 ? (LONG)v : 0); }
     return g_debug == 1;
 }
 static DWORD TestFile(const char *path) { return SwrDebug() ? GetFileAttributesA(path) : INVALID_FILE_ATTRIBUTES; }
@@ -86,6 +89,9 @@ static DWORD TestFile(const char *path) { return SwrDebug() ? GetFileAttributesA
 
 #define LOG_PATH "C:\\Users\\Public\\swrumd.log"
 #define LOG_OLD "C:\\Users\\Public\\swrumd-old.log"
+#define LOG_FPS "C:\\Users\\Public\\swrumd-fps.log"   /* RenderDebug = 2 */
+#define LOG_FPS_OLD "C:\\Users\\Public\\swrumd-fps-old.log"
+#define LOG_FPS_MAX (256u * 1024u)
 #define LOG_MAX (16u * 1024u * 1024u)
 
 static HANDLE g_logFile;
@@ -96,14 +102,16 @@ static void LogOpen(void)
 {
     LARGE_INTEGER size;
     int i;
+    const BOOL fps = g_debug == 2;
+    const char *path = fps ? LOG_FPS : LOG_PATH;
     for (i = 0; i < 2; i++) {
         g_logOpened = GetTickCount64();
-        g_logFile = CreateFileA(LOG_PATH, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        g_logFile = CreateFileA(path, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, NULL);
-        if (g_logFile == INVALID_HANDLE_VALUE || i == 1 || !GetFileSizeEx(g_logFile, &size) || size.QuadPart < LOG_MAX) return;
+        if (g_logFile == INVALID_HANDLE_VALUE || i == 1 || !GetFileSizeEx(g_logFile, &size) || size.QuadPart < (fps ? LOG_FPS_MAX : LOG_MAX)) return;
         /* too big: keep it as the old log and start a new one */
         CloseHandle(g_logFile);
-        (void)MoveFileExA(LOG_PATH, LOG_OLD, MOVEFILE_REPLACE_EXISTING);
+        (void)MoveFileExA(path, fps ? LOG_FPS_OLD : LOG_OLD, MOVEFILE_REPLACE_EXISTING);
     }
 }
 
@@ -124,20 +132,16 @@ static void LogWrite(const char *data, DWORD n)
 static char g_logBuf[2][ALOG_SIZE];
 static struct alog g_log = { .lock = SRWLOCK_INIT, .write = LogWrite, .buf = g_logBuf };
 
-static void Log(const char *fmt, ...)
+static void LogV(const char *fmt, va_list ap)
 {
     char line[1024];
     int n, k;
-    va_list ap;
     SYSTEMTIME st;
-    if (!SwrDebug()) return;
     GetLocalTime(&st);
     n = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u %5lu %s: ", st.wHour, st.wMinute, st.wSecond,
                  st.wMilliseconds, GetCurrentProcessId(), g_exe);
     if (n < 0 || n > (int)sizeof(line) - 3) return;
-    va_start(ap, fmt);
     k = vsnprintf(line + n, sizeof(line) - (size_t)n - 2, fmt, ap);
-    va_end(ap);
     if (k > 0) n += k;
     if (n > (int)sizeof(line) - 3) n = (int)sizeof(line) - 3;
     line[n++] = '\r';
@@ -146,6 +150,25 @@ static void Log(const char *fmt, ...)
     alog_put(&g_log, line, (unsigned)n);
     if (g_logSync) alog_wait(&g_log, 2000);
     if (IsDebuggerPresent()) { line[n < (int)sizeof(line) ? n : (int)sizeof(line) - 1] = 0; OutputDebugStringA(line); }
+}
+
+static void Log(const char *fmt, ...)
+{
+    va_list ap;
+    if (!SwrDebug()) return;
+    va_start(ap, fmt);
+    LogV(fmt, ap);
+    va_end(ap);
+}
+
+/* A line every 100 frames or so: also with RenderDebug = 2. */
+static void LogStat(const char *fmt, ...)
+{
+    va_list ap;
+    if (!SwrDebug() && g_debug != 2) return;
+    va_start(ap, fmt);
+    LogV(fmt, ap);
+    va_end(ap);
 }
 
 /* 0.25.0: per-call lines (Map, Flush, view creation, kmt calls) are logged the first
@@ -202,7 +225,7 @@ static SIZE_T StubHit(int table, int i)
     LONG n = InterlockedIncrement(&g_hits[table][i]);
     if ((n <= 3 || n % 1000 == 0) && InterlockedIncrement(&g_stubLines) < 2000)
         Log("%s %s #%ld", table ? "dxgi" : "dev", name, n);
-    if (!table && strncmp(name, "Calc", 4) == 0) return 64;
+    if (!table && strncmp(name, "Calc", 4) == 0) return 96;   /* 0.66.0: was 64 */
     return 0;
 }
 
@@ -564,6 +587,43 @@ static BOOL ExplorerAllowed(void)
     return g_explOk;
 }
 
+/* 0.60.0: ordinary programs. Until now everything but DWM and Explorer was refused, and Windows does
+ * NOT fall back to its own CPU drawing by itself then: a "hardware" Direct3D 11 device simply failed
+ * (umd-try desk-0713..0716). In GPU mode they now draw here, ARM64 and x64 alike, except
+ *  - programs of Windows itself (the Windows folder) and packaged (Store) programs, which draw on the
+ *    CPU by themselves when refused and were tested that way,
+ *  - browsers (their GPU process runs in a sandbox and has its own fallback; not tested here yet),
+ *  - all of them with switchdisplay Parameters AppsOnCpu = 1. */
+static BOOL g_progOk;
+static BOOL CALLBACK ProgramDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    static const char *const browsers[] = { "msedge.exe", "msedgewebview2.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe" };
+    typedef LONG(WINAPI *PFN_PKG)(UINT32 *, WCHAR *);
+    char win[MAX_PATH];
+    const char *why = NULL;
+    UINT32 len = 0;
+    UINT n;
+    PFN_PKG pkg = (PFN_PKG)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetCurrentPackageFullName");
+    (void)once; (void)param; (void)ctx;
+    n = GetSystemWindowsDirectoryA(win, sizeof(win) - 1);
+    if (!n || n >= sizeof(win) - 1) { win[0] = 0; n = 0; }
+    if (n && win[n - 1] != '\\') { win[n++] = '\\'; win[n] = 0; }
+    if (DisplayParam("ModeNow") != 1) why = "GPU mode is off";
+    else if (DisplayParam("AppsOnCpu") == 1) why = "AppsOnCpu = 1";
+    else if (!n || _strnicmp(g_exePath, win, n) == 0) why = "part of Windows";
+    else if (pkg && pkg(&len, NULL) != 15700 /* APPMODEL_ERROR_NO_PACKAGE */) why = "packaged program";
+    else for (UINT i = 0; i < ARRAYSIZE(browsers); i++) if (lstrcmpiA(g_exe, browsers[i]) == 0) why = "browser";
+    g_progOk = !why;
+    Log("program in GPU mode: %s%s", why ? "refused: " : "allowed", why ? why : "");
+    return TRUE;
+}
+static BOOL ProgramAllowed(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, ProgramDecide, NULL, NULL);
+    return g_progOk;
+}
+
 static BOOL AllowedList(void);
 static BOOL Allowed(void)
 {
@@ -580,6 +640,7 @@ static BOOL AllowedList(void)
     if (lstrcmpiA(g_exe, "explorer.exe") == 0 && ExplorerAllowed()) return TRUE;   /* 0.51.1 */
     if (lstrcmpiA(g_exe, "d3dprobe.exe") == 0) return TRUE;
     if (lstrcmpiA(g_exe, "d3dh6.exe") == 0 || lstrcmpiA(g_exe, "d3dh6w.exe") == 0) return TRUE;   /* 0.13.0 (W7a) */
+    if (ProgramAllowed()) return TRUE;   /* 0.60.0 */
     h = CreateFileA("C:\\Users\\Public\\swrumd-allow.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
@@ -702,6 +763,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         char path[MAX_PATH];
         const char *base;
         GetModuleFileNameA(NULL, path, sizeof(path));
+        lstrcpynA(g_exePath, path, sizeof(g_exePath));
         base = strrchr(path, '\\');
         lstrcpynA(g_exe, base ? base + 1 : path, sizeof(g_exe));
         if (lstrcmpiA(g_exe, "dwm.exe") != 0) Log("loaded");
