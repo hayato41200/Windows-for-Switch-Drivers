@@ -6,7 +6,7 @@ English | [日本語](README-ja.md)
 
 Drivers, a control center (SwitchCenter) and a PC tool that prepares the SD (SwitchPatcher) for Windows on ARM (ARM64) on the Nintendo Switch (Tegra210 / Erista).
 
-The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R449H, started from hekate; it is attached to this repository's releases as `bl33-R449H.bin`.
+The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R453H, started from hekate; it is attached to this repository's releases as `bl33-R453H.bin`.
 
 ## Drivers
 
@@ -14,7 +14,7 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 |---|---|---|---|
 | `tegra210gpio` | ACPI\SWOA0101 | R367 | GPIO controller (GpioClx) |
 | `tegra210i2c` | ACPI\SWOA0201 | R370 | I2C controller (SpbCx). I2C1 / I2C3 / I2C5 |
-| `switchbattery` | ACPI\SWOA0301 | R371 (USB-C: R378, TV: R440H, unpowered adapters: R444H) | Battery (battc); switches VBUS and charging when a USB-C device is plugged in or removed. Since 1.0.0.7 it enters DP Alt Mode when a DP Alt hub is plugged in and tells switchdisplay; since 1.0.0.8 also with unpowered adapters (the Switch powers VBUS). 1.0.0.10 logs battery current, power and remaining capacity every 10 s (for power measurements) |
+| `switchbattery` | ACPI\SWOA0301 | R371 (USB-C: R378, TV: R440H, unpowered adapters: R444H) | Battery (battc); switches VBUS and charging when a USB-C device is plugged in or removed. Since 1.0.0.7 it enters DP Alt Mode when a DP Alt hub is plugged in and tells switchdisplay; since 1.0.0.8 also with unpowered adapters (the Switch powers VBUS). 1.0.0.10 logs battery current, power and remaining capacity every 10 s. 1.0.0.14 restores the charging limit when it drops while a charger is plugged in, takes the level from the voltage while the gauge is not set up, and can be removed while it runs (needs control center 0.19.1 or later to replace an older version) (for power measurements) |
 | `switchfan` | ACPI\SWOA0401 | R372 (brightness: R376) | Fan control by temperature, screen brightness, backlight off when the screen turns off. Since 1.0.0.3 the fan can be set by hand in the control center (back to automatic at every restart; 100 % at 68 °C or more even in manual) |
 | `switchtouch` | ACPI\SWOA0501 | R373 | Touch screen (VHF HID multi-touch). 1.0.0.9: a scroll no longer ends in an unwanted tap |
 | `switchpwrbtn` | ACPI\SWOA0601 | R374 | Power button (VHF HID). Since 1.0.2.0 a Windows restart returns to hekate (reboot-to-payload, Erista) and shut down powers the console off (MAX77620). Since 1.0.4.0 it keeps Windows fast startup off so Shut down is not a hybrid hibernate (`FastStartup` = 1 under `switchpwrbtn\Parameters` leaves it alone). Details: `drivers/SwitchPowerButton` ([English](drivers/SwitchPowerButton/README.md), [日本語](drivers/SwitchPowerButton/README-ja.md)) |
@@ -54,18 +54,21 @@ If Windows cannot start in GPU mode, the next start goes back to the usual drawi
 |---|---|
 | The desktop (built-in panel and TV) and File Explorer | GPU |
 | ARM64 Vulkan programs | GPU |
-| Other Direct3D programs | CPU, as before |
-| The files for x64 and OpenGL programs | not in the current release |
+| Direct3D 11 programs (feature level 11_0; Arm64, x64 and 32-bit x86), since drivers-2026.12.29 | GPU |
+| Steam's own windows and browsers such as Edge | CPU, as before |
+| Direct3D 9 and 12, OpenGL | CPU or not at all; not supported on the GPU |
 
-**How it works:** `switchdisplay` runs as one WDDM driver for both display and rendering. DWM's Direct3D 11 calls go through `swrumd` -> DXVK -> NVK (Mesa), and `switchgpu` runs them on the GM20B. All the parts are in `switchdisplay`; no separate zip is needed.
+Direct3D 10 has not been checked. Games tried so far: Among Us (x64, about 21 fps in practice mode), Human: Fall Flat (32-bit, about 18 fps on the title screen with lowered graphics), osu! (menus and song selection), SHRED A BILLION (drawn correctly, about 3 fps, not playable). The console has 4 GB of memory, so games can take very long to load. Games with anti-cheat may not run.
+
+**How it works:** `switchdisplay` runs as one WDDM driver for both display and rendering. The Direct3D 11 calls of DWM and of programs go through `swrumd` -> DXVK -> NVK (Mesa), and `switchgpu` runs them on the GM20B. All the parts are in `switchdisplay`; no separate zip is needed.
 
 **Known problems:**
-- A blue screen or a frozen screen is possible, so save your work first.
+- A blue screen or a frozen screen is possible, so save your work first. Now and then a start stops with CRITICAL_PROCESS_DIED; the cause is not known yet. Since `switchdisplay` 1.13.65 the text at the bottom of the blue screen names the program that ended, so a photo of it helps. No crash dump is written; if it stays at 0 %, hold the power button.
 - "Duplicate" (the same picture on the panel and the TV) may not work. Use Extend or the TV only.
 - Up to UEFI R448H a restart with the TV adapter plugged in can hang in the UEFI (fixed in R449H). When R449H starts with a TV connected, USB keyboards and drives do not work in the UEFI screens (they do in Windows).
 - Task Manager does not show the GPU usage (the driver is WDDM 1.3). The control center does.
 
-**Planned:** a faster and more stable GPU mode, the GPU for other Direct3D programs, and TV-only output in the official dock.
+**Planned:** a faster and more stable GPU mode, and TV-only output in the official dock.
 
 ## Joy-Con and the quick menu
 
@@ -258,7 +261,7 @@ Installing asks for administrator approval first. The control center, restarted 
 
 How to use: in the control center's "Drivers" tab, "Check for updates" → look at the blue rows (updates available) → "Update". Available from control center v0.5.0.
 
-GPIO and I2C (the other drivers sit on them), the display driver and the GPU driver are not replaced on the spot. They are registered with Windows and replaced at the next boot (v0.5.1 and later).
+GPIO and I2C (the other drivers sit on them), the battery driver, the display driver and the GPU driver are not replaced on the spot. They are registered with Windows and replaced at the next boot (v0.5.1 and later). The battery driver is only offered by v0.19.1 and later: update the control center first. Do not replace a battery driver older than 1.0.0.14 by hand; it cannot be removed while it runs, and the restart may hang.
 
 The control center can update itself from the same tab when a new version exists (v0.5.1 and later). It checks the ZIP's SHA-256, overwrites itself and restarts.
 
