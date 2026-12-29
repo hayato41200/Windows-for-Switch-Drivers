@@ -60,6 +60,26 @@
  * time) of the read: a test script compares two readings to get the average
  * current over a stretch Windows spent in modern standby, when user-mode
  * scripts are paused.
+ * v11: DIAGNOSIS, READ ONLY: every battery poll also puts the charger's registers
+ * (REG00..REG0A, live) and the gauge's capacity values into Parameters: the input
+ * limit is only set when the charger is plugged in, and the gauge seems to believe
+ * in a ~430 mAh battery.
+ * v12: the input limit is checked at every battery poll (10 s) and set again when it
+ * is lower than the USB PD contract allows (same table as before, 18 W at most).
+ * Until v11 it was set only when a charger was plugged in while Windows ran, so a
+ * limit lost at start or later stayed low until the next replug and the battery ran
+ * down in games. BqLimitFixes / BqLimitWas = how often, and the REG00 found.
+ * v13: a gauge that was reset and never set up for this battery (Status.POR set, or
+ * DesignCap still 2000) learns a wrong full capacity (seen: 474 mAh), so its RepSOC
+ * jumps between 0 and 100 % and Windows hibernates with charge left. For such a
+ * gauge the percentage is the gauge's own voltage based estimate (VFSOC), moved by
+ * 1 % per 5 s at most. A gauge that is set up keeps RepSOC. The gauge is only read.
+ * SocSource = 1 RepSOC, 2 VFSOC, 3 = 2 capped because the average voltage is low.
+ * v14: the running driver never answered a query-remove (pnputil exit 480, then the
+ * restart hung). Battery IOCTLs now reach the battery class in a WDM preprocess
+ * callback, before the framework owns the IRP, like Microsoft's simbatt sample: the
+ * class completes these IRPs itself. Until v13 they came through a framework queue,
+ * whose requests were then never completed for the framework. There is no queue now.
  */
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -68,6 +88,16 @@
 #include <spb.h>
 
 #define GAUGE_REPSOC   0x06
+#define GAUGE_STATUS   0x00
+#define GAUGE_DESIGNCAP 0x18
+#define GAUGE_AVGVCELL 0x19
+#define GAUGE_VFSOC    0xFF
+#define GAUGE_STATUS_POR      0x0002u
+#define GAUGE_DESIGNCAP_RESET 2000u    /* chip default */
+#define SOC_LOW_MV     3300u           /* average cell voltage: nearly empty */
+#define SOC_LOW_PCT    3u              /* below the 5 % alert */
+#define SOC_STEP_100NS 50000000ull     /* 1 % per 5 s */
+#define SOC_GAP_100NS  600000000ull    /* not read for 60 s (sleep): take the value as it is */
 #define GAUGE_TEMP     0x08
 #define GAUGE_VCELL    0x09
 #define GAUGE_CURRENT  0x0A
@@ -147,6 +177,7 @@ typedef struct _SWBAT_DEVICE {
     LARGE_INTEGER GaugeId, ChargerId, PdId;
     ULONG Connections;
     WDFWAITLOCK Lock;
+    WDFWAITLOCK ClassLock;         /* v14: ClassHandle; taken before Lock, never after it */
     PVOID ClassHandle;
     WDFTIMER Timer;
     WDFTIMER UsbcTimer;
@@ -156,6 +187,10 @@ typedef struct _SWBAT_DEVICE {
     USBC_STATE Usbc;
     ULONG HostStreak, SinkStreak, GoneStreak;
     ULONG UsbcChanges;
+    ULONG LimitFixes;              /* v12 */
+    BOOLEAN SocValid;              /* v13 */
+    ULONG SocShown;
+    ULONGLONG SocStepAt, SocReadAt;
     ULONG BoostBad, BoostRestartsInRow, BoostWait, BoostRestarts;
     ULONG StuckPolls;
     /* v7 DP Alt Mode */
@@ -178,7 +213,7 @@ EVT_WDF_DRIVER_DEVICE_ADD SwBatEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE SwBatEvtPrepareHardware;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT SwBatEvtSelfManagedIoInit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP SwBatEvtSelfManagedIoCleanup;
-EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL SwBatEvtIoDeviceControl;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS SwBatPreprocessDeviceControl;
 EVT_WDF_TIMER SwBatEvtTimer;
 EVT_WDF_TIMER SwBatEvtUsbcTimer;
 BCLASS_QUERY_TAG_CALLBACK SwBatQueryTag;
@@ -373,13 +408,37 @@ static ULONG SwBatLe32(const UCHAR *P)
     return (ULONG)P[0] | ((ULONG)P[1] << 8) | ((ULONG)P[2] << 16) | ((ULONG)P[3] << 24);
 }
 
+static const ULONG BqLimits[8] = { 100, 150, 500, 900, 1200, 1500, 2000, 3000 };
+
+/* REG00 code of the input current limit for a contract (L4T: 5/9 V 2 A, 12 V 1.5 A, 15 V 1.2 A). */
+static ULONG SwBatLimitCode(BOOLEAN Contract, ULONG Mv, ULONG Ma)
+{
+    ULONG LimitMa, Code;
+
+    if (!Contract) {
+        LimitMa = 500;
+    } else if (Mv <= 9500) {
+        LimitMa = 2000;
+    } else if (Mv <= 12500) {
+        LimitMa = 1500;
+    } else if (Mv <= 15500) {
+        LimitMa = 1200;
+    } else {
+        LimitMa = 500;
+    }
+    if (Contract && Ma != 0 && Ma < LimitMa) {
+        LimitMa = Ma;
+    }
+    for (Code = 7; Code > 0 && BqLimits[Code] > LimitMa; --Code) {}
+    return Code;
+}
+
 /* Charger hub attached: UEFI R363ConfigureSink. Caller holds Dev->Lock. */
 static NTSTATUS SwBatConfigureSink(PSWBAT_DEVICE Dev)
 {
-    static const ULONG Limits[8] = { 100, 150, 500, 900, 1200, 1500, 2000, 3000 };
     UCHAR Pdos[29], Cur[5], In = 0;
     USHORT Status1 = 0;
-    ULONG Pdo1 = 0, Pdo, Mv = 0, Ma = 0, LimitMa, Code, I;
+    ULONG Pdo1 = 0, Pdo, Mv = 0, Ma = 0, Code, I;
     BOOLEAN Contract = FALSE;
     NTSTATUS Status;
 
@@ -422,27 +481,12 @@ static NTSTATUS SwBatConfigureSink(PSWBAT_DEVICE Dev)
     }
     SwBatTrace(L"UsbcDataRole", (Status1 >> BM_DR_SHIFT) & 3);
 
-    /* Input current limit from the contract (L4T: 5/9 V 2 A, 12 V 1.5 A, 15 V 1.2 A). */
-    if (!Contract) {
-        LimitMa = 500;
-    } else if (Mv <= 9500) {
-        LimitMa = 2000;
-    } else if (Mv <= 12500) {
-        LimitMa = 1500;
-    } else if (Mv <= 15500) {
-        LimitMa = 1200;
-    } else {
-        LimitMa = 500;
-    }
-    if (Contract && Ma != 0 && Ma < LimitMa) {
-        LimitMa = Ma;
-    }
-    for (Code = 7; Code > 0 && Limits[Code] > LimitMa; --Code) {}
+    Code = SwBatLimitCode(Contract, Mv, Ma);
     Status = SwBatReadRegs(Dev->Charger, BQ_INPUT_SRC, &In, 1);
     if (NT_SUCCESS(Status)) {
         Status = SwBatWrite8(Dev->Charger, BQ_INPUT_SRC, (UCHAR)((In & ~(BQ_HIZ | BQ_IINLIM_MASK)) | Code));
     }
-    SwBatTrace(L"UsbcInputLimitMa", Limits[Code]);
+    SwBatTrace(L"UsbcInputLimitMa", BqLimits[Code]);
     SwBatDisableBqWatchdog(Dev);
     return Status;
 }
@@ -814,6 +858,7 @@ static VOID SwBatUsbcStart(PSWBAT_DEVICE Dev)
         SwBatDpAltCheck(Dev);                       /* v7: UEFI R424 may have entered DP too */
     }
     SwBatTrace(L"UsbcStartState", Dev->Usbc);
+    SwBatTrace(L"BqLimitFixes", 0);                /* v12: of this boot */
     SwBatTrace(L"UsbcState", Dev->Usbc);           /* v5: otherwise a value from an earlier boot stays */
     SwBatTrace(L"UsbcStartReg01", Pwr);
 }
@@ -856,6 +901,123 @@ static VOID SwBatTraceCurrent(PSWBAT_DEVICE Dev, ULONG VoltageMv)
     }
 }
 
+/* v12: raise a lost input limit back to what the present contract allows. Never lowers it, never
+ * touches it without a contract or while the Switch supplies VBUS. Caller holds Dev->Lock. */
+static VOID SwBatCheckInputLimit(PSWBAT_DEVICE Dev)
+{
+    USHORT Status1 = 0;
+    UCHAR Cur[5], In = 0, Now = 0;
+    ULONG Pdo, Mv, Ma, Code;
+
+    if (Dev->Usbc != UsbcSink ||
+        !NT_SUCCESS(SwBatRead16(Dev->Pd, BM_STATUS1, &Status1)) ||
+        (Status1 & BM_INSERT) == 0 || (Status1 & BM_SRC_MODE) != 0 || (Status1 & BM_SPDSNK) == 0 ||
+        !NT_SUCCESS(SwBatReadRegs(Dev->Pd, BM_CURRENT_PDO, Cur, sizeof(Cur)))) {
+        return;
+    }
+    Pdo = SwBatLe32(&Cur[1]);
+    if ((Pdo >> 30) != 0 || Pdo == 0) {
+        return;
+    }
+    Mv = ((Pdo >> 10) & 0x3FF) * 50;
+    Ma = (Pdo & 0x3FF) * 10;
+    Code = SwBatLimitCode(TRUE, Mv, Ma);
+    if (!NT_SUCCESS(SwBatReadRegs(Dev->Charger, BQ_INPUT_SRC, &In, 1)) ||
+        ((In & BQ_HIZ) == 0 && (ULONG)(In & BQ_IINLIM_MASK) >= Code)) {
+        return;
+    }
+    (VOID)SwBatWrite8(Dev->Charger, BQ_INPUT_SRC, (UCHAR)((In & ~(BQ_HIZ | BQ_IINLIM_MASK)) | Code));
+    (VOID)SwBatReadRegs(Dev->Charger, BQ_INPUT_SRC, &Now, 1);
+    SwBatTrace(L"UsbcContractMv", Mv);
+    SwBatTrace(L"UsbcContractMa", Ma);
+    SwBatTrace(L"UsbcInputLimitMa", BqLimits[Now & BQ_IINLIM_MASK]);
+    SwBatTrace(L"BqLimitWas", In);
+    SwBatTrace(L"BqLimitRunAt", (ULONG)Dev->TimerRuns);
+    SwBatTrace(L"BqLimitFixes", ++Dev->LimitFixes);
+    SwBatDisableBqWatchdog(Dev);
+}
+
+/* v11: read only. MAX17050 values are raw: capacity 1 mAh per LSB with 5 mOhm, VFOCV 0.078125 mV per LSB, SOC 1/256 %.
+ * REG09 is read last: reading it clears a latched fault. Caller holds Dev->Lock. */
+static VOID SwBatTraceDiag(PSWBAT_DEVICE Dev)
+{
+    static const struct { UCHAR Reg; PCWSTR Name; } G[] = {
+        { 0x10, L"GgFullCap" }, { 0x23, L"GgFullCapNom" }, { 0x18, L"GgDesignCap" }, { 0x0F, L"GgRemCap" },
+        { 0x0D, L"GgMixedSoc" }, { 0x0E, L"GgAvSoc" }, { 0xFB, L"GgVfOcv" }, { 0xFF, L"GgVfSoc" }, { 0x17, L"GgCycles" },
+        { 0x00, L"GgStatus" }, { 0x1D, L"GgConfig" }, { 0x2E, L"GgCGain" }, { 0x28, L"GgLearnCfg" }, { 0x12, L"GgVEmpty" },
+        { 0x38, L"GgRComp0" }, { 0x39, L"GgTempCo" }, { 0x08, L"GgTemp" }
+    };
+    static const UCHAR B[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0A, 0x09 };
+    static const PCWSTR N[] = { L"BqReg00", L"BqReg01", L"BqReg02", L"BqReg03", L"BqReg04", L"BqReg05", L"BqReg06", L"BqReg07",
+                                L"BqReg08", L"BqReg0A", L"BqReg09" };
+    ULONG I;
+    USHORT W;
+    UCHAR V;
+
+    for (I = 0; I < RTL_NUMBER_OF(G); ++I) {
+        W = 0;
+        SwBatTrace(G[I].Name, NT_SUCCESS(SwBatRead16(Dev->Gauge, G[I].Reg, &W)) ? W : 0xFFFFFFFFu);
+    }
+    for (I = 0; I < RTL_NUMBER_OF(B); ++I) {
+        V = 0;
+        SwBatTrace(N[I], NT_SUCCESS(SwBatReadRegs(Dev->Charger, B[I], &V, 1)) ? V : 0xFFFFFFFFu);
+    }
+}
+
+/* v13: percentage for a gauge without a setup for this battery; RepPercent for any other.
+ * Caller holds Dev->Lock. */
+static ULONG SwBatPercent(PSWBAT_DEVICE Dev, ULONG RepPercent)
+{
+    USHORT St = 0, Design = 0, Vf = 0, Avg = 0;
+    ULONG Target, AvgMv, Steps, Source = 2;
+    ULONGLONG Now;
+
+    if (!NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_STATUS, &St)) ||
+        !NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_DESIGNCAP, &Design)) ||
+        !NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_VFSOC, &Vf))) {
+        /* a failed read must not switch to the wrong source for one poll */
+        return Dev->SocValid ? Dev->SocShown : RepPercent;
+    }
+    if ((St & GAUGE_STATUS_POR) == 0 && Design != GAUGE_DESIGNCAP_RESET) {
+        Dev->SocValid = FALSE;
+        SwBatTrace(L"SocSource", 1);
+        return RepPercent;
+    }
+    Target = Vf >> 8;
+    if (Target > 100) {
+        Target = 100;
+    }
+    if (NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_AVGVCELL, &Avg))) {
+        AvgMv = ((ULONG)(Avg >> 3) * 625u) / 1000u;
+        SwBatTrace(L"LastAvgVoltage", AvgMv);
+        if (AvgMv > 2000 && AvgMv < SOC_LOW_MV && Target > SOC_LOW_PCT) {
+            Target = SOC_LOW_PCT;
+            Source = 3;
+        }
+    }
+    Now = KeQueryInterruptTime();
+    if (!Dev->SocValid || Now - Dev->SocReadAt > SOC_GAP_100NS) {
+        Dev->SocShown = Target;
+        Dev->SocStepAt = Now;
+        Dev->SocValid = TRUE;
+    } else if (Target == Dev->SocShown) {
+        Dev->SocStepAt = Now;
+    } else {
+        Steps = (ULONG)((Now - Dev->SocStepAt) / SOC_STEP_100NS);
+        if (Steps != 0) {
+            if (Target > Dev->SocShown) {
+                Dev->SocShown += min(Steps, Target - Dev->SocShown);
+            } else {
+                Dev->SocShown -= min(Steps, Dev->SocShown - Target);
+            }
+            Dev->SocStepAt = Now;
+        }
+    }
+    Dev->SocReadAt = Now;
+    SwBatTrace(L"SocSource", Source);
+    return Dev->SocShown;
+}
+
 /* Read gauge + charger into a BATTERY_STATUS. Caller holds Dev->Lock. */
 static NTSTATUS SwBatReadStatus(PSWBAT_DEVICE Dev, PBATTERY_STATUS Out)
 {
@@ -877,6 +1039,8 @@ static NTSTATUS SwBatReadStatus(PSWBAT_DEVICE Dev, PBATTERY_STATUS Out)
     if (Percent > 100) {
         Percent = 100;
     }
+    SwBatTrace(L"LastRepSoc", Percent);
+    Percent = SwBatPercent(Dev, Percent);                         /* v13 */
     if (!NT_SUCCESS(SwBatReadRegs(Dev->Charger, CHARGER_SYSSTAT, &Sys, 1))) {
         Sys = 0;                     /* unknown: treat as on battery */
     }
@@ -1033,6 +1197,8 @@ VOID SwBatEvtTimer(WDFTIMER Timer)
         SwBatTrace(L"LastCapacity", Now.Capacity);
         SwBatTrace(L"LastVoltage", Now.Voltage);
         SwBatTraceCurrent(Dev, Now.Voltage);
+        SwBatTraceDiag(Dev);                                      /* v11: before the fix below, so a lost limit is seen */
+        SwBatCheckInputLimit(Dev);                                /* v12 */
     }
     WdfWaitLockRelease(Dev->Lock);
     SwBatTrace(L"TimerRuns", (ULONG)InterlockedIncrement(&Dev->TimerRuns));
@@ -1118,12 +1284,15 @@ NTSTATUS SwBatEvtSelfManagedIoInit(WDFDEVICE Device)
     Info.DisableStatusNotify = SwBatDisableStatusNotify;
     Info.Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
     Info.DeviceName = NULL;
+    WdfWaitLockAcquire(Dev->ClassLock, NULL);
     Status = BatteryClassInitializeDevice(&Info, &Dev->ClassHandle);
     SwBatTrace(L"ClassInitStatus", (ULONG)Status);
     if (!NT_SUCCESS(Status)) {
         Dev->ClassHandle = NULL;
+        WdfWaitLockRelease(Dev->ClassLock);
         return Status;
     }
+    WdfWaitLockRelease(Dev->ClassLock);
 
     if (Dev->Timer == NULL) {
         WDF_TIMER_CONFIG TimerConfig;
@@ -1204,34 +1373,38 @@ VOID SwBatEvtSelfManagedIoCleanup(WDFDEVICE Device)
         ObDereferenceObject(Dev->DpCallback);       /* the object itself stays (OBJ_PERMANENT) */
         Dev->DpCallback = NULL;
     }
+    SwBatTrace(L"CleanupDone", 0);                 /* v14: timers have stopped, unloading from the class */
+    WdfWaitLockAcquire(Dev->ClassLock, NULL);
     if (Dev->ClassHandle != NULL) {
         (VOID)BatteryClassUnload(Dev->ClassHandle);
         Dev->ClassHandle = NULL;
     }
+    WdfWaitLockRelease(Dev->ClassLock);
+    SwBatTrace(L"CleanupDone", 1);
 }
 
-VOID SwBatEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t InputLength, ULONG IoControlCode)
+NTSTATUS SwBatPreprocessDeviceControl(WDFDEVICE Device, PIRP Irp)
 {
-    PSWBAT_DEVICE Dev = SwBatGetDevice(WdfIoQueueGetDevice(Queue));
+    PSWBAT_DEVICE Dev = SwBatGetDevice(Device);
     NTSTATUS Status = STATUS_NOT_SUPPORTED;
-    UNREFERENCED_PARAMETER(OutputLength);
-    UNREFERENCED_PARAMETER(InputLength);
-    UNREFERENCED_PARAMETER(IoControlCode);
 
+    WdfWaitLockAcquire(Dev->ClassLock, NULL);
     if (Dev->ClassHandle != NULL) {
-        /* battc completes the IRP itself unless it does not handle it. */
-        Status = BatteryClassIoctl(Dev->ClassHandle, WdfRequestWdmGetIrp(Request));
+        /* battc completes or pends the IRP itself unless it does not handle it. */
+        Status = BatteryClassIoctl(Dev->ClassHandle, Irp);
     }
+    WdfWaitLockRelease(Dev->ClassLock);
     if (Status == STATUS_NOT_SUPPORTED) {
-        WdfRequestComplete(Request, Status);
+        IoSkipCurrentIrpStackLocation(Irp);
+        Status = WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);    /* no queue: the framework fails it */
     }
+    return Status;
 }
 
 NTSTATUS SwBatEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
     WDF_OBJECT_ATTRIBUTES Attributes;
-    WDF_IO_QUEUE_CONFIG QueueConfig;
     WDFDEVICE Device;
     PSWBAT_DEVICE Dev;
     NTSTATUS Status;
@@ -1242,6 +1415,10 @@ NTSTATUS SwBatEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     Pnp.EvtDeviceSelfManagedIoInit = SwBatEvtSelfManagedIoInit;
     Pnp.EvtDeviceSelfManagedIoCleanup = SwBatEvtSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &Pnp);
+    Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, SwBatPreprocessDeviceControl, IRP_MJ_DEVICE_CONTROL, NULL, 0);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, SWBAT_DEVICE);
     Status = WdfDeviceCreate(&DeviceInit, &Attributes, &Device);
@@ -1254,9 +1431,7 @@ NTSTATUS SwBatEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return Status;
     }
 
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&QueueConfig, WdfIoQueueDispatchParallel);
-    QueueConfig.EvtIoDeviceControl = SwBatEvtIoDeviceControl;
-    return WdfIoQueueCreate(Device, &QueueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    return WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &Dev->ClassLock);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
@@ -1268,7 +1443,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwBatParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwBatParamsPath);
     }
-    SwBatTrace(L"DriverVersion", 10);
+    SwBatTrace(L"DriverVersion", 14);
 
     WDF_DRIVER_CONFIG_INIT(&Config, SwBatEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
