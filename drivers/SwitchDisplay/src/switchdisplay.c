@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010D3Au   /* 1.13.58: 32-bit programs (SysWOW64 files in the INF); 1.13.57: faster shaders: constants through the hardware constant buffers, buffer reads without branches (NVK, DXVK). 1.13.56: the shared texture rotates with its buffer (swrumd 0.64.2). 1.13.55: longer waits, counted (swrumd 0.64.1). 1.13.54: a program's next frame is not copied while DWM composes from the shared texture (swrumd 0.64.0). 1.13.53: programs with frames up to 35 ms draw ahead, DWM waits for them up to 45 ms (swrumd 0.63.0). 1.13.51: programs with slow frames wait for them again (swrumd 0.61.2). 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
+#define SWD_VERSION        0x00010D41u   /* 1.13.65: the blue screen names the process that ended (swd-stopinfo.inc). 1.13.64: RenderDebug = 2 logs only frame rates (swrumd 0.69.0). 1.13.63: NVK sends new work while another thread waits for the GPU (overlapped handle, swrumd 0.68.0). 1.13.62: windows of old-style swap chains painted by a thread, colors swapped by the GPU (swrumd 0.67.0). 1.13.61: shader textures in GPU memory only while they are used, values from vertex to geometry shaders, stream output (swrumd 0.66.0). 1.13.60: drawing into 3D, cube, 1D and buffer targets and into any array slice (swrumd 0.65.1). 1.13.59: big textures lose their largest mips when a program holds many (swrumd 0.65.0), DXVK reports out of memory instead of crashing. 1.13.58: 32-bit programs (SysWOW64 files in the INF); 1.13.57: faster shaders: constants through the hardware constant buffers, buffer reads without branches (NVK, DXVK). 1.13.56: the shared texture rotates with its buffer (swrumd 0.64.2). 1.13.55: longer waits, counted (swrumd 0.64.1). 1.13.54: a program's next frame is not copied while DWM composes from the shared texture (swrumd 0.64.0). 1.13.53: programs with frames up to 35 ms draw ahead, DWM waits for them up to 45 ms (swrumd 0.63.0). 1.13.51: programs with slow frames wait for them again (swrumd 0.61.2). 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 
@@ -450,6 +450,7 @@ static VOID SwdModeConfirmCheck(VOID)
     RegFlushParams();
 }
 
+#include "swd-stopinfo.inc"   /* 1.13.65 */
 #include "swd-gpu-present.inc"
 #include "swd-flip.inc"
 #include "swd-g2a.inc"
@@ -2366,6 +2367,7 @@ VOID SwdResetDevice(IN_CONST_PVOID MiniportDeviceContext)
 DXGKDDI_UNLOAD SwdUnload;
 VOID SwdUnload(VOID)
 {
+    SwdStopExit();     /* 1.13.65: the process callback must not outlive the driver */
 }
 
 DXGKDDI_QUERY_INTERFACE SwdQueryInterface;
@@ -3206,6 +3208,9 @@ VOID SwdSystemDisplayWrite(PVOID MiniportDeviceContext, PVOID Source, UINT Sourc
             RtlCopyMemory(SwdFlipVa(ctx, FALSE, 1 - front) + offset,
                           (PUCHAR)Source + (SIZE_T)y * SourceStride, (SIZE_T)w * 4);
     }
+    SwdStopDraw(dest, ctx->FbPitch, ctx->FbWidth, ctx->FbHeight);
+    if (ctx->FbFlip.Pending && ctx->FbFlip.Second)
+        SwdStopDraw(SwdFlipVa(ctx, FALSE, 1 - front), ctx->FbPitch, ctx->FbWidth, ctx->FbHeight);
 }
 
 /* ------------------------------------------------------------ DDI wrappers (count / fail / last status) */
@@ -3640,11 +3645,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, gParamPathBuf);
     }
     ExInitializePushLock(&gFrameGate);
-    SwdModeDecide();
+    {
+        ULONG decided = RegGetDword(L"BootDecisions", 0);
+        SwdModeDecide();
+        SwdStopInit((BOOLEAN)(RegGetDword(L"BootDecisions", 0) != decided));
+    }
     BuildEdid();
     if (gModeNow) {
         /* 1.13.0 (step 2a): GPU mode = full WDDM display + render adapter */
         NTSTATUS fs = SwdInitializeFull(DriverObject, RegistryPath);
+        if (!NT_SUCCESS(fs)) SwdStopExit();
         RegPutDword(L"FullInitStatus", (ULONG)fs);
         RegFlushParams();
         return fs;
@@ -3688,5 +3698,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * DSDT (R408+), dxgkrnl stopped the adapter right after start (problem 43,
      * 0xC00000E5) from 1.2.0 on; 1.1.0 did not register it. */
 
-    return DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &init);
+    {
+        NTSTATUS st = DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &init);
+        if (!NT_SUCCESS(st)) SwdStopExit();
+        return st;
+    }
 }

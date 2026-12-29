@@ -58,10 +58,6 @@ static int g_noCpuPres = -1;   /* 0.34.0 */
  * on the GPU by now): the CPU does not wait for the GPU, one frame of latency.
  * The first present after (re)creating the ring reads its own copy. Times are
  * summed per stage and logged as averages every 100 presents. */
-static double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
-{
-    return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
-}
 
 /* 0.37.0 (W8b3 flicker): fl-0310 showed the flash frames are content seen only once, never an
  * old or early frame: DWM composed while an app was writing the one shared buffer of its swap
@@ -239,7 +235,7 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     LARGE_INTEGER f, t0, t1, t2, t3, t4;
     UINT y, x, cur = 0, rd = 0, i, pitch = 0;
     const BYTE *pix = NULL;
-    BOOL same = FALSE, prev = FALSE, vk = FALSE;
+    BOOL same = FALSE, prev = FALSE;
     LONG n = InterlockedIncrement(&g_cpuPresents);
     if (!r || !r->Res || r->Dim != D3D10DDIRESOURCE_TEXTURE2D) return S_OK;
     /* 0.34.0 (W8b3 flicker): with swrumd-nocpupresent.txt a swap chain buffer that has a kernel
@@ -287,15 +283,9 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
         { char cls[64] = ""; if (p.Best) GetClassNameA(p.Best, cls, sizeof(cls)); Log("dxgi: CPU present window %p class %s (client area %ld)", (void *)p.Best, cls, p.Area); }
     }
     if (!d->PresWnd) return S_OK;
-    /* W7e: Vulkan copy into cached memory first */
-    vk = VkrbRead(d, r, sub, &pix, &pitch, &prev);
-    if (vk) {
-        /* the staging ring below no longer matches: drop it */
-        for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
-        d->PresW = td.Width; d->PresH = td.Height; d->PresFmt = (UINT)td.Format;
-        QueryPerformanceCounter(&t1);
-        t2 = t1;
-    } else {
+    /* W7e: Vulkan copy into cached memory first; 0.67.0: a thread paints it. The staging textures are the fallback. */
+    if (VkrbShow(d, r, sub, d->PresWnd, n)) return S_OK;
+    {
     if (!d->PresStage[0] || !d->PresStage[1] || d->PresW != td.Width || d->PresH != td.Height || d->PresFmt != (UINT)td.Format) {
         for (i = 0; i < 2; i++) { if (d->PresStage[i]) ID3D11Texture2D_Release(d->PresStage[i]); d->PresStage[i] = NULL; }
         d->PresCopies = 0;
@@ -334,7 +324,7 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
             else for (x = 0; x < d->PresW; x++) { UINT v = src[x]; dst[x] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16); }
         }
     }
-    if (!vk) ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)d->PresStage[rd], 0);
+    ID3D11DeviceContext_Unmap(d->Ctx, (ID3D11Resource *)d->PresStage[rd], 0);
     QueryPerformanceCounter(&t3);
     if (!d->PresBits) return S_OK;
     memset(&bi, 0, sizeof(bi));
@@ -366,11 +356,11 @@ static HRESULT CpuPresent(SWR_DEV *d, SWR_RES *r, UINT sub)
     d->PresTN++;
     if (n <= 5)
         Log("dxgi: CPU present #%ld %ux%u fmt %u -> window %ldx%ld (%s, %s, read %s) in %.2f ms: copy %.2f, map wait %.2f, swizzle %.2f, gdi %.2f",
-            n, d->PresW, d->PresH, d->PresFmt, rc.right - rc.left, rc.bottom - rc.top, vk ? "vulkan readback" : "staging",
+            n, d->PresW, d->PresH, d->PresFmt, rc.right - rc.left, rc.bottom - rc.top, "staging",
             same ? "SetDIBitsToDevice" : "StretchDIBits", prev ? "previous frame" : "this frame", QpcMs(t0, t4, f), QpcMs(t0, t1, f), QpcMs(t1, t2, f), QpcMs(t2, t3, f),
             QpcMs(t3, t4, f));
     if (n % 100 == 0 && d->PresTN) {
-        Log("dxgi: CPU present #%ld (%s) average of %u: total %.2f ms = copy %.2f + map wait %.2f + swizzle %.2f + gdi %.2f", n, vk ? "vulkan readback" : "staging", d->PresTN,
+        Log("dxgi: CPU present #%ld (%s) average of %u: total %.2f ms = copy %.2f + map wait %.2f + swizzle %.2f + gdi %.2f", n, "staging", d->PresTN,
             d->PresT[4] / d->PresTN, d->PresT[0] / d->PresTN, d->PresT[1] / d->PresTN, d->PresT[2] / d->PresTN, d->PresT[3] / d->PresTN);
         memset(d->PresT, 0, sizeof(d->PresT));
         d->PresTN = 0;

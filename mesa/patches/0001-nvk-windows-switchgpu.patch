@@ -1665,10 +1665,10 @@ index 06f602f..6a4514a 100644
        dev_t primary_dev;
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
 new file mode 100644
-index 0000000..04ea01d
+index 0000000..2b70dad
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
-@@ -0,0 +1,1818 @@
+@@ -0,0 +1,1848 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -2099,6 +2099,22 @@ index 0000000..04ea01d
 +}
 +#endif
 +
++/* Windows lets only one request at a time through a handle opened for
++ * synchronous I/O. While DXVK's fence thread sat in H3_WAIT (up to 100 ms a
++ * slice), the next H3_EXEC of the same device did not even reach the driver:
++ * the CPU and the GPU worked one after the other. So the handles are opened
++ * overlapped. SWGPU_SYNC_IO=1 = the old way (for comparison). */
++static bool
++swgpu_sync_io(void)
++{
++   static int sync = -1;
++   if (sync < 0) {
++      const char *e = getenv("SWGPU_SYNC_IO");
++      sync = e != NULL && e[0] == '1';
++   }
++   return sync != 0;
++}
++
 +bool
 +nvkmd_swgpu_ioctl(HANDLE h, uint32_t code, void *buf, uint32_t in_size, uint32_t out_size)
 +{
@@ -2106,8 +2122,22 @@ index 0000000..04ea01d
 +   return swgpu_fake_ioctl(code, buf);
 +#endif
 +   DWORD got = 0;
-+   return DeviceIoControl(h, code, in_size ? buf : NULL, in_size,
-+                          out_size ? buf : NULL, out_size, &got, NULL) != 0;
++   if (swgpu_sync_io())
++      return DeviceIoControl(h, code, in_size ? buf : NULL, in_size,
++                             out_size ? buf : NULL, out_size, &got, NULL) != 0;
++   /* The handle is overlapped (swgpu_open), each call still waits for its own end. */
++   OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
++   if (ov.hEvent == NULL)
++      return false;
++   bool ok = DeviceIoControl(h, code, in_size ? buf : NULL, in_size,
++                             out_size ? buf : NULL, out_size, &got, &ov) != 0;
++   if (!ok && GetLastError() == ERROR_IO_PENDING)
++      ok = GetOverlappedResult(h, &ov, &got, TRUE) != 0;
++   DWORD err = ok ? 0 : GetLastError();
++   CloseHandle(ov.hEvent);
++   if (!ok)
++      SetLastError(err);
++   return ok;
 +}
 +
 +static VkResult
@@ -2150,7 +2180,7 @@ index 0000000..04ea01d
 +   path = L"NUL";
 +#endif
 +   return CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-+                      NULL, OPEN_EXISTING, 0, NULL);
++                      NULL, OPEN_EXISTING, swgpu_sync_io() ? 0 : FILE_FLAG_OVERLAPPED, NULL);
 +}
 +
 +static bool

@@ -321,7 +321,13 @@ static VOID APIENTRY BrResourceCopyRegion(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE
     InterlockedIncrement(&g_stCopyRgn);
     if (InterlockedIncrement(&g_copyLogs) <= 20)
         Log("bridge: ResourceCopyRegion dst sub %u at %u,%u,%u src sub %u%s", dstSub, x, y, z, srcSub, box ? " (box)" : "");
+    if (dst->Keep) TkPin(dst);   /* 0.66.0; first, it may push src out */
+    if (src->Keep) TkNeed(src);
     FtAdd('C', dst->Res, src->Res, (LONG)x, (LONG)y, box ? (LONG)(box->right - box->left) : -1, box ? (LONG)(box->bottom - box->top) : -1, box ? ((box->left << 16) | (box->top & 0xFFFF)) : 0xFFFFFFFFu);   /* 0.46.4: N = source box origin */
+    if ((dst->Drop && !TrSub(dst, &dstSub)) || (src->Drop && !TrSub(src, &srcSub))) {   /* 0.65.0 */
+        if (dst->Drop == 0) TrLost("CopyRegion from a mip that is not there");
+        return;
+    }
     if (dst->Res && src->Res)
         ID3D11DeviceContext_CopySubresourceRegion(DEV(h)->Ctx, dst->Res, dstSub, x, y, z, src->Res, srcSub, (const D3D11_BOX *)box);
 }
@@ -329,7 +335,8 @@ static VOID APIENTRY BrResourceCopyRegion(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE
 static VOID APIENTRY BrSetResourceMinLOD(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hr_, FLOAT lod)
 {
     SWR_RES *r = RES(hr_);
-    if (r->Res) ID3D11DeviceContext_SetResourceMinLOD(DEV(h)->Ctx, r->Res, lod);
+    if (r->Keep) TkPin(r);   /* 0.66.0: DXVK holds the value */
+    if (r->Res) ID3D11DeviceContext_SetResourceMinLOD(DEV(h)->Ctx, r->Res, lod > r->Drop ? lod - r->Drop : 0.0f);
 }
 
 static void ComputeBridgeInstall(D3DWDDM1_3DDI_DEVICEFUNCS *f)

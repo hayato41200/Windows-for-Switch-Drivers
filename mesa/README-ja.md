@@ -62,7 +62,7 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 
 ## DXVK（H6）
 
-- `buildenv/dxvk/build-dxvk.ps1` … DXVK 2.7.1 を ARM64 向けにビルドする。ソースが無ければ取得して、`dxvk-2.7.1-libcxx22.patch`（llvm-mingw の新しい libc++ で通すための 2 か所の修正）、`dxvk-2.7.1-swgpu-share.patch`（テクスチャーの共有）、`dxvk-2.7.1-nvk-descriptor-sets.patch`（Turing より前の NVK では descriptor buffer を使わない。下の定数バッファーの対策に必要）を当てる。必要なもの: git、MSYS2 mingw64 の glslang（`pacman -S mingw-w64-x86_64-glslang`）、上の H3 のビルド環境。
+- `buildenv/dxvk/build-dxvk.ps1` … DXVK 2.7.1 を ARM64 向けにビルドする。ソースが無ければ取得して、`dxvk-2.7.1-libcxx22.patch`（llvm-mingw の新しい libc++ で通すための 2 か所の修正）、`dxvk-2.7.1-swgpu-share.patch`（テクスチャーの共有）、`dxvk-2.7.1-nvk-descriptor-sets.patch`（Turing より前の NVK では descriptor buffer を使わない。下の定数バッファーの対策に必要）、`dxvk-2.7.1-out-of-memory.patch`（メモリーを確保できないときに落ちずにエラーを返す）を当てる。必要なもの: git、MSYS2 mingw64 の glslang（`pacman -S mingw-w64-x86_64-glslang`）、上の H3 のビルド環境。
 - `buildenv/dxvk/build-winarm64.txt.in` … meson のクロス設定のひな形（llvm-mingw の場所は `build-dxvk.ps1` が埋める）。
 - 出来た `d3d11.dll`・`dxgi.dll`・`d3d9.dll`・`d3d10core.dll` は、`package.ps1` がキットの `vulkan` に入れる。DXVK は zlib ライセンス。
 

@@ -1,0 +1,44 @@
+diff --git a/src/dxvk/dxvk_buffer.cpp b/src/dxvk/dxvk_buffer.cpp
+index 907b318..f1820a4 100644
+--- a/src/dxvk/dxvk_buffer.cpp
++++ b/src/dxvk/dxvk_buffer.cpp
+@@ -31,7 +31,16 @@ namespace dxvk {
+     m_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+ 
+     // Create and assign actual buffer resource
+-    assignStorage(allocateStorage());
++    // SwitchWOA: report a failed allocation to the application instead
++    // of dereferencing a null allocation later.
++    auto storage = allocateStorage();
++
++    if (!storage) {
++      m_allocator->unregisterResource(this);
++      throw DxvkError("DXVK: Failed to allocate memory for buffer");
++    }
++
++    assignStorage(std::move(storage));
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index b862865..64d0734 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -39,7 +39,16 @@ namespace dxvk {
+     if (m_info.sharing.mode != DxvkSharedHandleMode::Import)
+       m_uninitializedSubresourceCount = m_info.numLayers * m_info.mipLevels;
+ 
+-    assignStorage(allocateStorage());
++    // SwitchWOA: report a failed allocation to the application instead
++    // of dereferencing a null allocation later.
++    auto storage = allocateStorage();
++
++    if (!storage) {
++      m_allocator->unregisterResource(this);
++      throw DxvkError("DXVK: Failed to allocate memory for image");
++    }
++
++    assignStorage(std::move(storage));
+   }
+ 
+ 

@@ -48,7 +48,7 @@ foreach ($k in $map32.Keys) {
 $dxFiles = @(@($map.Values) + 'vulkan-1-system.dll' + @($mapX.Values) + @($map32.Values) | ForEach-Object { Join-Path $dx $_ })
 # libcntpr.lib: __security_push_cookie / __security_pop_cookie used by displib.lib on ARM64.
 & (Join-Path $Root 'tools\Build-Driver.ps1') -Wdm -Name switchdisplay -Sources (Join-Path $PSScriptRoot 'src\switchdisplay.c') `
-  -Libs displib.lib, libcntpr.lib -Inf $Inf -ExtraFiles ($umds + $dxFiles) -OutDir $Build -Wdk 10.0.26100.0 -Ntddi 0x0A00000C -NoSign:$NoSign
+  -Libs displib.lib, libcntpr.lib, aux_klib.lib -Inf $Inf -ExtraFiles ($umds + $dxFiles) -OutDir $Build -Wdk 10.0.26100.0 -Ntddi 0x0A00000C -NoSign:$NoSign
 
 $ver = (Select-String -Path $Inf -Pattern '^\s*DriverVer\s*=\s*[^,]+,\s*(\S+)').Matches[0].Groups[1].Value
 $suffix = if ($NoSign) { '-unsigned' } else { '' }
