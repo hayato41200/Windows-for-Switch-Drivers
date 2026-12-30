@@ -31,7 +31,7 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
   - `cross-arm64.ini` / `native.ini` … meson のクロス設定（llvm-mingw、aarch64-w64-mingw32、`-mno-ms-bitfields`）。
   - `build-host.sh` … MSYS2 mingw64 でホスト用の `mesa_clc` / `vtn_bindgen2` を作る。
   - `deps/` … `sys/ioccom.h` の互換ヘッダー、bindgen 用の `endian.h`。
-  - `build-vk.sh` は、キット用のローダー（管理者でも `VK_DRIVER_FILES` が効く版）と、`System32` に入れる標準のローダー（`b-loader-sys`）の 2 つを作る。
+  - `build-vk.sh` は、キット用のローダー（管理者でも `VK_DRIVER_FILES` が効く版）と、Windows に入れる標準のローダー（`b-loader-sys`、`-x64`、`-x86`）を作る。`System32\vulkan-1.dll` 自体は転送だけの ARM64X で、`drivers/SwitchRender/umd/build-umd.sh` が作る。
   - `build-vk.sh` / `build-cube.sh` … Khronos の Vulkan ローダー・vulkaninfo・vkcube を ARM64 向けにビルドする（`toolchain-arm64.cmake`）。
   - `package.ps1` … 出来上がった `vulkan_nouveau.dll`、Khronos の `vulkan-1.dll`、`vulkaninfo.exe`、`vkcube.exe`、H4 の `vkh4.exe` を `build\Vulkan-arm64` に集める。`drivers\SwitchGpu\build.ps1` は、このフォルダーがあればキットの `vulkan` フォルダーに入れる。
 
@@ -99,3 +99,17 @@ H3 の段階で使う Mesa（Vulkan の NVK）への修正と、ビルドの設�
 - Vulkan ローダー: `buildenv/toolchain-x86.cmake` で `b-loader-x86`（オプションは x64 と同じ）。
 - DXVK: `buildenv/dxvk/build-winx86-llvm.txt` で `build-dxvk-x86`。
 - 出来た 4 つの DLL と `nouveau_icd.json`（`library_arch` は `"32"`）を `build\Vulkan-x86` に置くと、`drivers\SwitchDisplay\build.ps1` が取り込む。Switch では `SysWOW64\swrumd.dll` と `SysWOW64\swrdxvk` に入る。
+
+## ふつうの OpenGL / Vulkan のアプリへの対応（switchdisplay 1.13.73・1.13.74）
+
+- OpenGL: `build-<arch>-gl` の `libgallium_wgl.dll`（Zink）を `swrgl_*.dll` として入れ、GPU モードのときだけドライバーキーに `OpenGLDriverName` / `Wow` を書く。
+- Vulkan: 同じ場所に `VulkanDriverName`（ARM64 と x64 の json）と `VulkanDriverNameWow` を書く。
+- `VK_DRIVER_FILES` は、DXVK や Zink が Vulkan のインスタンスを作る間だけ設定して元に戻す（起動した子のプログラムに引き継がれるため）。
+- `VK_EXT_descriptor_buffer` は、GM20B では GPU の例外になるので Windows では出さない。
+- GPU の L2 キャッシュ（DXVK 以外のデバイス。DXVK は従来どおり全部使う）:
+  - ふつうの（タイル化しない）割り当ては L2 を通さない。通すと、CPU が古いクエリ結果を読むことがある。`NVK_SWR_VOL=0/1/2`（既定 2）。
+  - 圧縮テクスチャ（BC）も通さない。通すと古い中身が見えることがあり、原因は不明（`gltest bc` で再現する）。`NVK_SWR_BC_L2=1` で通す。
+  - 投入の前に書き戻しと破棄、後に書き戻しをする。`NVK_SWR_L2SYNC=0..3`（既定 3）。
+- ウィンドウへの表示は専用のスレッドで行う。`SWGPU_PRESENT=sync` で元に戻る。
+- 既知の問題: 1 枚ずつの細かい描画を 1 フレームに 1 万回出すような使い方は遅い（約 4.6 fps、`gltest poly`）。描画ごとの待ち（`NVK_SWR_TC=3`、ちらつき対策）と CPU の準備が主な理由。
+- パッチは DXVK が 5 つになった（`dxvk-2.7.1-device-lost.patch`: GPU を起動し直したあと、プログラムが待ち続けるのを防ぐ）。

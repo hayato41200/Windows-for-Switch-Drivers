@@ -70,7 +70,9 @@ struct swgpu_h3_info {             /* out */
    uint64_t mem_total;             /* bytes the driver may hand out */
    uint64_t timestamp;             /* PTIMER ns, or 0 if the GPU is off */
    uint32_t cls_3d, cls_compute, cls_copy, cls_2d, cls_m2mf;
-   uint32_t reserved[7];
+   uint32_t zcull_aliquots;        /* driver 0.23.21: Z cull RAM size; 0 = do not use Z cull */
+   uint32_t zcull_ctx_bytes;
+   uint32_t reserved[5];
 };
 
 /* Usage between two reads = delta busy_us / delta sampled_us. */

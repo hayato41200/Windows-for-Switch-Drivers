@@ -43,6 +43,9 @@
  * 0.7.0: 0.6.0 answered quality 1 for 4x MSAA on R32G32B32A32_FLOAT and the
  * runtime destroyed the device at once. No MSAA (and no MSAA format bits).
  *
+ * 0.71.0: 4x and 8x MSAA (required by Direct3D 10.1 and 11.0), ResolveSubresource and the
+ * resolving Blt of a multisampled swap chain.
+ *
  * dwm.exe is refused unless a W8b test allows it (DwmAllowed below): a
  * half-done render adapter must not be used by the desktop compositor.
  *
@@ -57,7 +60,7 @@
 #include <stdarg.h>
 #include <dbghelp.h>
 
-#define SWRUMD_VERSION "0.69.0"
+#define SWRUMD_VERSION "0.73.0"
 
 static char g_exe[MAX_PATH];
 static char g_exePath[MAX_PATH];
@@ -86,6 +89,7 @@ static DWORD TestFile(const char *path) { return SwrDebug() ? GetFileAttributesA
  * from the frame path stopped DWM for 8.3 s while the SD card was busy.
  * Test: C:\\Users\\Public\\swrumd-synclog.txt writes each line at once again (for a crash). */
 #include "alog.h"
+#include "d3d9route.h"
 
 #define LOG_PATH "C:\\Users\\Public\\swrumd.log"
 #define LOG_OLD "C:\\Users\\Public\\swrumd-old.log"
@@ -155,6 +159,9 @@ static void LogV(const char *fmt, va_list ap)
 static void Log(const char *fmt, ...)
 {
     va_list ap;
+#ifdef SWR_TESTDIR
+    if (GetEnvironmentVariableA("SWR_TESTLOG", NULL, 0)) { va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); puts(""); fflush(stdout); }
+#endif
     if (!SwrDebug()) return;
     va_start(ap, fmt);
     LogV(fmt, ap);
@@ -233,6 +240,14 @@ static SIZE_T StubHit(int table, int i)
 
 static const char *StubName(int table, int i) { return table ? g_dxgiNames[i] : g_devNames[i]; }
 
+/* 0.71.0: MSAA for programs. swrumd-nomsaa.txt turns it off; never in the desktop's own processes. */
+static BOOL MsaaOn(void)
+{
+    static volatile LONG on = -1;
+    if (on < 0) on = GetFileAttributesA("C:\\Users\\Public\\swrumd-nomsaa.txt") == INVALID_FILE_ATTRIBUTES && !GetModuleHandleA("dwmcore.dll");
+    return on == 1;
+}
+
 /* 0.6.0: per-format answers. 0.5.0 answered 0x7FFFFFFF (undefined, video, tiled
  * and overlay bits too) and the runtime destroyed the device after 21 queries. */
 static UINT FormatBits(UINT f)
@@ -242,19 +257,21 @@ static UINT FormatBits(UINT f)
                MSL = D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD, VB = D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER,
                UAV = D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES, BUF = D3D11_1DDI_FORMAT_SUPPORT_BUFFER,
                G = D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
-    const UINT color = S | RT | BL | VB | UAV | BUF | G;      /* 0.7.0: no MSAA bits (no MSAA reported) */
-    const UINT integer = RT | VB | UAV | BUF | G;
-    (void)MSRT; (void)MSL;
+    const UINT MS = MsaaOn() ? MSRT | MSL : 0;                /* 0.71.0 */
+    const UINT color = S | RT | BL | VB | UAV | BUF | G | (f == 2 ? 0 : MS);   /* 2 (128 bit): MSAA is optional */
+    const UINT integer = RT | VB | UAV | BUF | G | (f == 3 || f == 4 ? 0 : MS);
     switch (f) {
     /* typeless */
     case 1: case 5: case 9: case 15: case 19: case 23: case 27: case 33: case 39: case 44: case 48: case 53: case 60:
     case 70: case 73: case 76: case 79: case 82: case 90: case 92: case 94: case 97:
         return 0;
     /* depth / stencil formats and their stencil views */
-    case 20: case 40: case 45: case 55: case 22: case 47:
+    case 20: case 40: case 45: case 55:
+        return MS & MSRT;                       /* 0.71.0: must agree with the sample levels, or the runtime destroys the device */
+    case 22: case 47:
         return 0;
     case 21: case 46:                           /* depth read as colour */
-        return S | G;
+        return S | G | (MS & MSL);
     /* integer */
     case 3: case 4: case 12: case 14: case 17: case 18: case 25: case 30: case 32: case 36: case 38: case 42: case 43:
     case 50: case 52: case 57: case 59: case 62: case 64:
@@ -263,9 +280,9 @@ static UINT FormatBits(UINT f)
     case 7: case 8: return VB | BUF;            /* R32G32B32_UINT/SINT */
     /* sRGB: no UAV, no buffer, no vertex buffer */
     case 29: case 91: case 93:
-        return S | RT | BL | G;
+        return S | RT | BL | G | MS;
     case 88:                                    /* B8G8R8X8_UNORM */
-        return S | RT | BL | G;
+        return S | RT | BL | G | MS;
     case 66: case 67: case 68: case 69:         /* R1, shared exponent, packed 4:2:2 */
         return S;
     /* block compressed */
@@ -273,7 +290,7 @@ static UINT FormatBits(UINT f)
     case 95: case 96: case 98: case 99:
         return S;
     case 85: case 86: case 115:                 /* B5G6R5, B5G5R5A1, B4G4R4A4 */
-        return S | RT | BL;
+        return S | RT | BL | MS;
     case 89:                                    /* R10G10B10_XR_BIAS_A2_UNORM */
         return D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
     default:
@@ -292,16 +309,27 @@ static VOID APIENTRY SwrCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT
     { static volatile LONG q; if (LogQuota(&q, 200)) Log("dev CheckFormatSupport format %u -> 0x%08X", (UINT)Format, b); }
 }
 
+static UINT DxvkSampleQuality(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT f, UINT n);   /* dxvkbridge.inc */
 static VOID APIENTRY SwrCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount,
                                                       UINT Flags, UINT *pNumQualityLevels)
 {
-    (void)hDevice;
+    UINT f = (UINT)Format, q = SampleCount == 1 ? 1 : 0, t = f;
+    /* 0.7.0: no MSAA, because the runtime destroyed the device after 4x was answered for format 2.
+     * 0.71.0: 2x, 4x and 8x for the formats with the MULTISAMPLE_RENDERTARGET bit and for depth. The runtime
+     * destroys the device when a typed format has levels and its typeless parent has none: ask for a typed one. */
+    switch (f) {
+    case 9: t = 10; break;   case 15: t = 16; break;  case 19: t = 20; break;  case 23: t = 24; break;
+    case 27: t = 28; break;  case 33: t = 34; break;  case 39: t = 41; break;  case 44: t = 45; break;
+    case 48: t = 49; break;  case 53: t = 54; break;  case 60: t = 61; break;  case 90: t = 87; break;
+    case 92: t = 88; break;
+    }
+    if ((SampleCount == 2 || SampleCount == 4 || SampleCount == 8) && !Flags && MsaaOn() &&
+        (FormatBits(t) & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET))
+        q = DxvkSampleQuality(hDevice, (DXGI_FORMAT)t, SampleCount);
     InterlockedIncrement(&g_hits[0][SWR_DEV_CHECKMULTISAMPLEQUALITYLEVELS]);
-    /* 0.7.0: no MSAA. 0.6.0 answered 1 for 4x and the runtime destroyed the device right after. */
-    if (pNumQualityLevels) *pNumQualityLevels = SampleCount == 1 ? 1 : 0;
-    if (g_hits[0][SWR_DEV_CHECKMULTISAMPLEQUALITYLEVELS] <= 40)
-        Log("dev CheckMultisampleQualityLevels format %u count %u flags %u -> %u", (UINT)Format, SampleCount, Flags,
-            pNumQualityLevels ? *pNumQualityLevels : 0);
+    if (pNumQualityLevels) *pNumQualityLevels = q;
+    if (q && SampleCount > 1 && g_hits[0][SWR_DEV_CHECKMULTISAMPLEQUALITYLEVELS] <= 4000)
+        Log("dev CheckMultisampleQualityLevels format %u count %u flags %u -> %u", f, SampleCount, Flags, q);
 }
 
 static VOID APIENTRY SwrCheckCounterInfo(D3D10DDI_HDEVICE hDevice, D3D10DDI_COUNTER_INFO *pInfo)
@@ -754,6 +782,36 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10(D3D10DDIARG_OPENADAPTER *a)
         if (k <= 20) RefusedCallers("OpenAdapter10");
     }
     return hr;
+}
+
+/* 0.70.0: entry of the Direct3D 9 runtime. There is no Direct3D 9 DDI here: allowed programs are sent
+ * to DXVK's d3d9 (d3d9route.c). The adapter itself is always refused, as it was without this export,
+ * so other programs see no change. WPF composes with Direct3D 9 by itself and draws on the CPU when
+ * refused; it is not tested here yet and stays there. */
+static HMODULE LoadDxvk9(void)
+{
+    return DxPrepare() ? DxLoad("swr_d3d9.dll") : NULL;
+}
+
+__declspec(dllexport) HRESULT APIENTRY OpenAdapter(void *a)
+{
+    static const D9R_HOST host = { Log, LoadDxvk9, IcdEnv };
+    static const char *const wpf[] = { "wpfgfx_v0400.dll", "wpfgfx_cor3.dll", "milcore.dll" };
+    static volatile LONG seen, no;
+    void *caller = __builtin_return_address(0);
+    (void)a;
+    if (no) return E_FAIL;
+    for (UINT i = 0; i < ARRAYSIZE(wpf); i++)
+        if (GetModuleHandleA(wpf[i])) {
+            if (!InterlockedExchange(&seen, 1)) Log("OpenAdapter (Direct3D 9): WPF program, refused");
+            return E_FAIL;
+        }
+    if (lstrcmpiA(g_exe, "dwm.exe") == 0 || lstrcmpiA(g_exe, "explorer.exe") == 0 || !Allowed()) {
+        if (!InterlockedExchange(&no, 1)) Log("OpenAdapter (Direct3D 9): refused");
+        return E_FAIL;
+    }
+    D9rInstall(&host, caller);
+    return E_FAIL;
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)

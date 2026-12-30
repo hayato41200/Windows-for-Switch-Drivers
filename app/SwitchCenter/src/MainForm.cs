@@ -681,10 +681,10 @@ namespace SwitchCenter
                 if (r == null) deskState.Text = T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled.");
                 RefreshGpu();
             };
-            Label deskNote = Theme.Note(T("・デスクトップ全体を GPU で合成します（Windows から GPU が見えるようになります）。ARM64 の Vulkan のアプリも GPU で動きます。\n" +
+            Label deskNote = Theme.Note(T("・デスクトップ全体を GPU で合成します（Windows から GPU が見えるようになります）。Direct3D 9〜11・OpenGL・Vulkan のアプリも GPU で動きます（Direct3D 12 は未対応）。\n" +
                                           "・切り替えは Windows の再起動から有効です。「GPU で画面を描く」をオンにしてから使えます。\n" +
                                           "・GPU モードで起動できなかったときは、次の起動で自動的に今までの表示に戻ります。",
-                                          "- The whole desktop is composed on the GPU (Windows sees the GPU). ARM64 Vulkan programs use it too.\n" +
+                                          "- The whole desktop is composed on the GPU (Windows sees the GPU). Direct3D 9 to 11, OpenGL and Vulkan programs use it too (not Direct3D 12).\n" +
                                           "- Changes apply from the next Windows restart. Needs \"Draw the screen with the GPU\" on.\n" +
                                           "- If Windows could not start in GPU mode, the next start goes back to the usual drawing by itself."));
             box.Controls.Add(deskOn);

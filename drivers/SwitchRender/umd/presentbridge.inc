@@ -516,6 +516,7 @@ static void WaitDxvkIdle(SWR_DEV *d, LONG n)
     for (;;) {
         hr = ID3D11DeviceContext_GetData(d->Ctx, (ID3D11Asynchronous *)d->PresQuery, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH);
         if (hr == S_OK && done) break;
+        if (DevLost(d)) return;   /* 0.72.0 */
         if (FAILED(hr) || GetTickCount() - t0 > 2000) {
             Log("dxgi: kernel present #%ld: GPU wait gave up after %lu ms (0x%08lX)", n, GetTickCount() - t0, (unsigned long)hr);
             return;
@@ -1108,6 +1109,7 @@ static BOOL AppKmWanted(SWR_RES *r)
 static HRESULT APIENTRY BrDxgiPresent(DXGI_DDI_ARG_PRESENT *a)
 {
     char s[160], t[160];
+    if (DevLost((SWR_DEV *)a->hDevice)) { InterlockedExchange(&((SWR_DEV *)a->hDevice)->Lost, 2); return SWR_REMOVED; }   /* 0.72.0 */
     if (InterlockedIncrement(&g_presentLogs) <= 20)
         Log("dxgi: Present src %s sub %u -> dst %s sub %u flags 0x%X interval %u ctx %p",
             ResDesc(a->hSurfaceToPresent, s, sizeof(s)), a->SrcSubResourceIndex, ResDesc(a->hDstResource, t, sizeof(t)),
@@ -1123,6 +1125,7 @@ static HRESULT APIENTRY BrDxgiPresent(DXGI_DDI_ARG_PRESENT *a)
 static HRESULT APIENTRY BrDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *a)
 {
     char s[160], t[160];
+    if (DevLost((SWR_DEV *)a->hDevice)) { InterlockedExchange(&((SWR_DEV *)a->hDevice)->Lost, 2); return SWR_REMOVED; }   /* 0.72.0 */
     if (InterlockedIncrement(&g_presentLogs) <= 20)
         Log("dxgi: Present1 %u surfaces, first %s -> dst %s flags 0x%X interval %u dirty %u",
             a->SurfacesToPresent, ResDesc(a->SurfacesToPresent ? a->phSurfacesToPresent[0].hSurface : 0, s, sizeof(s)),
@@ -1159,6 +1162,18 @@ static HRESULT APIENTRY BrDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *a)
     return S_OK;
 }
 
+/* 0.71.0: a multisampled back buffer is resolved into the surface that is presented */
+static BOOL BltResolve(DXGI_DDI_HDEVICE hd, DXGI_DDI_HRESOURCE hdst, UINT dsub, DXGI_DDI_HRESOURCE hsrc, UINT ssub)
+{
+    SWR_DEV *d = (SWR_DEV *)hd;
+    SWR_RES *dst = (SWR_RES *)hdst, *src = (SWR_RES *)hsrc;
+    D3D11_TEXTURE2D_DESC td;
+    if (!d || !dst || !src || !dst->Res || !src->Res || src->Samples <= 1 || dst->Samples > 1 || dst->Dim != D3D10DDIRESOURCE_TEXTURE2D) return FALSE;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)dst->Res, &td);
+    ID3D11DeviceContext_ResolveSubresource(d->Ctx, dst->Res, dsub, src->Res, ssub, td.Format);
+    return TRUE;
+}
+
 static HRESULT APIENTRY BrDxgiBlt(DXGI_DDI_ARG_BLT *a)
 {
     char s[160], t[160];
@@ -1167,6 +1182,7 @@ static HRESULT APIENTRY BrDxgiBlt(DXGI_DDI_ARG_BLT *a)
         Log("dxgi: Blt src %s sub %u -> dst %s sub %u rect %u,%u-%u,%u flags 0x%X rotate %u",
             ResDesc(a->hSrcResource, s, sizeof(s)), a->SrcSubresource, ResDesc(a->hDstResource, t, sizeof(t)),
             a->DstSubresource, a->DstLeft, a->DstTop, a->DstRight, a->DstBottom, a->Flags.Value, (UINT)a->Rotate);
+    BltResolve(a->hDevice, a->hDstResource, a->DstSubresource, a->hSrcResource, a->SrcSubresource);
     return S_OK;
 }
 
@@ -1176,6 +1192,7 @@ static HRESULT APIENTRY BrDxgiBlt1(DXGI_DDI_ARG_BLT1 *a)
     if (InterlockedIncrement(&g_presentLogs) <= 20)
         Log("dxgi: Blt1 src %s -> dst %s flags 0x%X", ResDesc(a->hSrcResource, s, sizeof(s)),
             ResDesc(a->hDstResource, t, sizeof(t)), a->Flags.Value);
+    BltResolve(a->hDevice, a->hDstResource, a->DstSubresource, a->hSrcResource, a->SrcSubresource);
     return S_OK;
 }
 

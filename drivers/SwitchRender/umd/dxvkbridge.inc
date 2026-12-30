@@ -59,6 +59,7 @@ static IDXGIAdapter1 *g_dxAdapter;
 static PFN_D3D11CREATEDEVICE g_dxCreate;
 static HRESULT g_dxInitHr = S_FALSE;    /* S_FALSE = not tried yet */
 static char g_dxDir[MAX_PATH];
+static BOOL g_dxPrepared;
 
 static HMODULE DxLoad(const char *name)
 {
@@ -70,26 +71,44 @@ static HMODULE DxLoad(const char *name)
     return h;
 }
 
-/* Once per process. The DLLs stay loaded. */
-static HRESULT DxInit(void)
+/* 0.73.0: the Vulkan loader finds NVK with these two variables. Only while DXVK makes its Vulkan instance:
+ * explorer.exe uses this driver, and every program started from it inherited the ARM64 path, so that
+ * OpenGL and Vulkan did not start in x64 programs. */
+static char g_icdJson[MAX_PATH];
+static void IcdEnv(BOOL on)
 {
-    char icd[MAX_PATH];
-    HMODULE hDxgi, hD3d11;
-    PFN_CREATEDXGIFACTORY1 createFactory;
-    DXGI_ADAPTER_DESC1 d;
-    HRESULT hr;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static char old[2][1024];
+    static BOOL had[2];
+    static int depth;
+    static const char *const name[2] = { "VK_DRIVER_FILES", "LOADER_USE_UNSAFE_FILE_SEARCH" };   /* the loader ignores the first when elevated without the second */
+    if (!g_icdJson[0]) return;
+    AcquireSRWLockExclusive(&lock);
+    if (on ? depth++ == 0 : --depth == 0)
+        for (int i = 0; i < 2; i++) {
+            if (on) {
+                DWORD n = GetEnvironmentVariableA(name[i], old[i], sizeof(old[i]));
+                had[i] = n > 0 && n < sizeof(old[i]);
+                SetEnvironmentVariableA(name[i], i == 0 ? g_icdJson : "1");
+            } else SetEnvironmentVariableA(name[i], had[i] ? old[i] : NULL);
+        }
+    ReleaseSRWLockExclusive(&lock);
+}
 
-    if (g_dxInitHr != S_FALSE) return g_dxInitHr;
-    g_dxInitHr = E_FAIL;
+/* Folder, environment and Vulkan loader for DXVK, once per process (0.70.0: Direct3D 9 needs only this part). */
+static BOOL CALLBACK DxPrepareOnce(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once; (void)param; (void)ctx;
     GetSystemDirectoryA(g_dxDir, sizeof(g_dxDir) - 16);
 #ifdef __x86_64__
     lstrcatA(g_dxDir, "\\swrdxvk-x64");   /* 0.60.0: x64 programs (emulated) use x64 DXVK + NVK */
 #else
     lstrcatA(g_dxDir, "\\swrdxvk");
 #endif
-    snprintf(icd, sizeof(icd), "%s\\nouveau_icd.json", g_dxDir);
-    SetEnvironmentVariableA("VK_DRIVER_FILES", icd);
-    SetEnvironmentVariableA("LOADER_USE_UNSAFE_FILE_SEARCH", "1");   /* the loader ignores VK_DRIVER_FILES when elevated otherwise */
+#ifdef SWR_TESTDIR   /* test builds only, never shipped: DXVK and NVK from another folder */
+    { char t[MAX_PATH]; if (GetEnvironmentVariableA("SWR_TESTDIR", t, sizeof(t))) lstrcpyA(g_dxDir, t); }
+#endif
+    snprintf(g_icdJson, sizeof(g_icdJson), "%s\\nouveau_icd.json", g_dxDir);
     /* 0.20.1 (W8b1): dwm.exe and the IDD host log into C:\Users\Public\swidd (the kit
      * makes it writable for them), one NVK trace per process. */
     if (!SwrDebug()) {   /* 0.59.0: no files on a user's machine */
@@ -176,14 +195,37 @@ static HRESULT DxInit(void)
     } else {
         _putenv_s("MESA_LOG", "null");
     }
-    if (!DxLoad("vulkan-1.dll")) return g_dxInitHr;                  /* DXVK's LoadLibrary("vulkan-1.dll") gets this one */
+    g_dxPrepared = DxLoad("vulkan-1.dll") != NULL;                   /* DXVK's LoadLibrary("vulkan-1.dll") gets this one */
+    return TRUE;
+}
+
+static BOOL DxPrepare(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, DxPrepareOnce, NULL, NULL);
+    return g_dxPrepared;
+}
+
+/* Once per process. The DLLs stay loaded. */
+static HRESULT DxInit(void)
+{
+    HMODULE hDxgi, hD3d11;
+    PFN_CREATEDXGIFACTORY1 createFactory;
+    DXGI_ADAPTER_DESC1 d;
+    HRESULT hr;
+
+    if (g_dxInitHr != S_FALSE) return g_dxInitHr;
+    g_dxInitHr = E_FAIL;
+    if (!DxPrepare()) return g_dxInitHr;
     hDxgi = DxLoad("swr_dxgi.dll");
     hD3d11 = DxLoad("swr_d3d11.dll");
     if (!hDxgi || !hD3d11) return g_dxInitHr;
     createFactory = (PFN_CREATEDXGIFACTORY1)(void *)GetProcAddress(hDxgi, "CreateDXGIFactory1");
     g_dxCreate = (PFN_D3D11CREATEDEVICE)(void *)GetProcAddress(hD3d11, "D3D11CreateDevice");
     if (!createFactory || !g_dxCreate) { Log("bridge: DXVK exports missing"); return g_dxInitHr; }
+    IcdEnv(TRUE);
     hr = createFactory(&IID_IDXGIFactory1, (void **)&g_dxFactory);
+    IcdEnv(FALSE);
     Log("bridge: DXVK CreateDXGIFactory1 -> 0x%08lX", (unsigned long)hr);
     if (FAILED(hr)) return g_dxInitHr = hr;
     hr = IDXGIFactory1_EnumAdapters1(g_dxFactory, 0, &g_dxAdapter);
@@ -225,6 +267,7 @@ typedef struct SWR_DEV {
     struct SWR_KMA *Kma;              /* 0.23.0: present thread (presentbridge.inc) */
     ID3D11DeviceContext1 *C1;         /* 0.43.0: constant buffer offsets (not referenced; lives with Ctx) */
     int C1Tried;
+    volatile LONG Lost;               /* 0.72.0: 1 = the GPU was restarted, 2 = the runtime knows (devlost.inc) */
     struct SWR_KEEP **Bound;          /* 0.66.0: kept textures set for shaders, 6 stages x 128 slots (texkeep.inc) */
 } SWR_DEV;
 _Static_assert(sizeof(SWR_DEV) <= 256, "fits CalcPrivateDeviceSize");
@@ -263,8 +306,15 @@ _Static_assert(sizeof(SWR_RES) <= 96 && sizeof(SWR_RTV) <= 96, "fits the Calc*Si
 #define RES(h) ((SWR_RES *)(h).pDrvPrivate)
 #define RTV(h) ((SWR_RTV *)(h).pDrvPrivate)
 
+static BOOL DevLost(SWR_DEV *d);                            /* devlost.inc */
+static BOOL DevLostTell(SWR_DEV *d, const char *where);
+static void LwAdd(SWR_DEV *d);
+static void LwRemove(SWR_DEV *d);
+static void RtDevGone(void *dev);                           /* drawbridge.inc */
+
 static void DevError(SWR_DEV *d, HRESULT hr, const char *what)
 {
+    if (hr != DXGI_DDI_ERR_WASSTILLDRAWING && DevLostTell(d, what)) return;   /* 0.72.0 */
     Log("bridge: %s failed 0x%08lX", what, (unsigned long)hr);
     if (d->Cb && d->Cb->pfnSetErrorCb) d->Cb->pfnSetErrorCb(d->RtCore, hr);
 }
@@ -738,6 +788,26 @@ static VOID APIENTRY BrResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
     Log("bridge: ResourceCopy%s", dst->Res && src->Res ? "" : " (missing resource)");
 }
 
+/* 0.71.0: MSAA */
+static UINT DxvkSampleQuality(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT f, UINT n)
+{
+    SWR_DEV *d = DEV(hDevice);
+    UINT q = 0;
+    if (!d || !d->Dev || FAILED(ID3D11Device_CheckMultisampleQualityLevels(d->Dev, f, n, &q))) return 0;
+    return q ? 1 : 0;
+}
+
+static VOID APIENTRY BrResolve(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT dsub, D3D10DDI_HRESOURCE hSrc, UINT ssub, DXGI_FORMAT f)
+{
+    SWR_DEV *d = DEV(hDevice);
+    SWR_RES *dst = RES(hDst), *src = RES(hSrc);
+    static volatile LONG q;
+    InterlockedIncrement(&g_stCopy);
+    if (dst->Keep) TkPin(dst);
+    if (dst->Res && src->Res) ID3D11DeviceContext_ResolveSubresource(d->Ctx, dst->Res, dsub, src->Res, ssub, f);
+    if (LogQuota(&q, 20)) Log("bridge: ResolveSubresource sub %u -> %u fmt %u%s", ssub, dsub, (UINT)f, dst->Res && src->Res ? "" : " (missing resource)");
+}
+
 static VOID APIENTRY BrMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT sub, D3D10_DDI_MAP type,
                            UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *out)
 {
@@ -766,6 +836,7 @@ static VOID APIENTRY BrMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResourc
         if (r->Dim == D3D10DDIRESOURCE_BUFFER && r->Res) { D3D11_BUFFER_DESC bd0; ID3D11Buffer_GetDesc((ID3D11Buffer *)r->Res, &bd0); sz = (LONG)bd0.ByteWidth; }
         FtAdd('M', NULL, NULL, (LONG)type, r->Dim == D3D10DDIRESOURCE_BUFFER ? 1 : 2, sz, (LONG)((ULONG_PTR)r->Res & 0xFFFF), flags);
     }
+    if (DevLostTell(d, "Map")) { memset(out, 0, sizeof(*out)); return; }   /* 0.72.0 */
     if (r->Res) hr = ID3D11DeviceContext_Map(d->Ctx, r->Res, sub, (D3D11_MAP)type, flags, &m);
     if (SUCCEEDED(hr) && r->Dim == D3D10DDIRESOURCE_BUFFER && type != D3D10_DDI_MAP_READ && FtOn()) {   /* 0.45.0 */
         D3D11_BUFFER_DESC bd;
@@ -811,6 +882,7 @@ static BOOL APIENTRY BrFlush(D3D10DDI_HDEVICE hDevice, UINT flags)
         ID3D11DeviceContext_Flush(d->Ctx);
     }
     { static volatile LONG q; if (LogQuota(&q, 300)) Log("bridge: Flush"); }
+    (void)DevLostTell(d, "Flush");   /* 0.72.0 */
     return TRUE;
 }
 
@@ -819,6 +891,7 @@ static double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f)
     return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
 }
 
+#include "devlost.inc"      /* 0.72.0 */
 #include "vkreadback.inc"   /* W7e: present readback through cached memory */
 
 static void KmaDestroy(SWR_DEV *d);   /* presentbridge.inc */
@@ -827,6 +900,8 @@ static VOID APIENTRY BrDestroyDevice(D3D10DDI_HDEVICE hDevice)
     SWR_DEV *d = DEV(hDevice);
     int i;
     Log("bridge: DestroyDevice");
+    LwRemove(d);         /* 0.72.0 */
+    RtDevGone(d);
     TkDevGone(d);
     VkrbDestroy(d->Vk);
     d->Vk = NULL;
@@ -887,6 +962,7 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
     f->pfnDestroyRenderTargetView = BrDestroyRenderTargetView;
     f->pfnClearRenderTargetView = BrClearRenderTargetView;
     f->pfnResourceCopy = BrResourceCopy;
+    f->pfnResourceResolveSubresource = BrResolve;
     f->pfnFlush = BrFlush;
     f->pfnDestroyDevice = BrDestroyDevice;
     DrawBridgeInstall(f);
@@ -900,5 +976,6 @@ static HRESULT BridgeCreateDevice(D3D10DDIARG_CREATEDEVICE *a)
         if (strstr(n, "Unmap")) ((void **)f)[i] = (void *)BrUnmap;
         else if (strstr(n, "Map")) ((void **)f)[i] = (void *)BrMap;
     }
+    LwAdd(d);   /* 0.72.0 */
     return S_OK;
 }

@@ -1,0 +1,16 @@
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index 6d2d153..4b3d69d 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -206,6 +206,11 @@ namespace dxvk {
+ 
+           if (m_lastError != VK_ERROR_DEVICE_LOST)
+             m_device->waitForIdle();
++          else if (entry.submit.cmdList != nullptr)
++            // switchgpu: a lost command list must still release its resources and
++            // signal its events. Dropping it left waitForResource() (Map) waiting
++            // for ever. The finish thread does not wait for the GPU in this state.
++            m_finishQueue.push(std::move(entry));
+         }
+ 
+         m_submitQueue.pop();

@@ -1100,6 +1100,9 @@ static VOID APIENTRY BrQueryEnd(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 
 static LONG g_queryLogs;
 
+/* 0.72.0: the bound views die with their device */
+static void RtDevGone(void *dev) { if (dev == g_rtDev) { g_rtN = 0; g_rtDsv = NULL; g_rtDev = NULL; } }
+
 static VOID APIENTRY BrQueryGetData(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, VOID *data, UINT size, UINT flags)
 {
     SWR_DEV *d = DEV(h);
@@ -1115,6 +1118,7 @@ static VOID APIENTRY BrQueryGetData(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, VOID
         }
     }
     if (InterlockedIncrement(&g_queryLogs) <= 10) Log("bridge: QueryGetData kind %u size %u -> 0x%08lX", o->Kind, size, (unsigned long)hr);
+    if (hr == S_FALSE && DevLostTell(d, "QueryGetData")) return;   /* 0.72.0: it would never be ready */
     if (hr == S_FALSE) d->Cb->pfnSetErrorCb(d->RtCore, DXGI_DDI_ERR_WASSTILLDRAWING);
     else if (FAILED(hr)) DevError(d, hr, "QueryGetData");
 }

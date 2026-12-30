@@ -343,6 +343,28 @@ static VOID F2SampleWait(F2_RUN *Run, LARGE_INTEGER Start, LONGLONG Frequency, U
     if (Polls > Run->MaxPolls) Run->MaxPolls = Polls;
 }
 
+/* 0.23.22, BlitGate held (so not during a stop): switch the nonstall line on again when the ISR
+ * masked it, at most ten times a second. A source that stays pending is masked again by the ISR,
+ * and that copy polls. The numbers go to the registry on the 1st, 2nd, 4th, 8th... time. */
+static VOID F2RearmIrq(PSWGPU_DEVICE Dev)
+{
+    static LONG64 next;
+    LONG64 now = (LONG64)KeQueryInterruptTime();
+    ULONG out[10], i;
+    LONG n;
+    if (!Dev->InterruptSourcesEnabled || InterlockedCompareExchange(&Dev->E3IsrActive, 0, 0) == 0 ||
+        (Rd(Dev->Bar0, PMC_INTR_EN_NONSTALL) & 1u) || now < next)
+        return;
+    next = now + 1000000ll;
+    Wr(Dev->Bar0, PMC_INTR_EN_NONSTALL, 1u);
+    (VOID)Rd(Dev->Bar0, PMC_INTR_EN_NONSTALL);
+    n = InterlockedIncrement(&g_NsRearms);
+    if (n & (n - 1)) return;
+    out[0] = (ULONG)n; out[1] = (ULONG)g_NsMasks; out[2] = (ULONG)g_NsSpurious; out[3] = (ULONG)g_NsPolled;
+    for (i = 0u; i < 6u; ++i) out[4u + i] = g_NsRegs[i];
+    TraceErrorBin(L"NsIrq", out, sizeof(out));
+}
+
 /* Sequence from clb0b5.h/clb06f.h and F1. Launch non-pipelined rectangles
  * in channel order, release the CE fence on the last, then acquire it in
  * the host stream. The host completion/IRQ is after that acquire. */
@@ -367,16 +389,18 @@ static NTSTATUS F2SubmitPlan(PSWGPU_DEVICE Dev, const SWGPU_BLIT_REQUEST *Req,
     ULONG put = Rd(Dev->Bar1Cpu, putOffset), next, n = 0u, i, polls = 0u, l2Polls;
     ULONG writes[3][3];
     LARGE_INTEGER start, freq, timeout;
-    BOOLEAN useIrq = Dev->InterruptSourcesEnabled &&
+    BOOLEAN useIrq;
+    NTSTATUS status = STATUS_IO_TIMEOUT;
+    F2RearmIrq(Dev);
+    useIrq = Dev->InterruptSourcesEnabled &&
         (Rd(Dev->Bar0, PMC_INTR_EN_NONSTALL) & 1u) &&
         (Rd(Dev->Bar0, FIFO_INTR_EN_1) & FIFO_INTR_0_CHANNEL_INTR);
-    NTSTATUS status = STATUS_IO_TIMEOUT;
     const BOOLEAN block = Req->DstLayout == SWGPU_BLIT_DST_BLOCK;
     if (Repeat == 0u || Repeat > F2_REPEATS || (SplitLines && Req->Count != 1u) ||
         (block && (Repeat != 1u || SplitLines)) ||
         launchCount > ((pushBytes - 32u) / sizeof(ULONG) - 21u) / (block ? 18u : 11u))
         return STATUS_INVALID_PARAMETER;
-    if (NeedIrq && !useIrq) return STATUS_DEVICE_NOT_READY;
+    if (NeedIrq && !useIrq) InterlockedIncrement(&g_NsPolled);   /* 0.23.22: polls below; was STATUS_DEVICE_NOT_READY */
     if (put >= ringEntries || Rd(Dev->Bar1Cpu, getOffset) != put) return STATUS_DEVICE_BUSY;
     if (Rd(Dev->Bar0, 0x0000259Cu) || (Rd(Dev->Bar0, FIFO_INTR_0) & 0x10000000u))
         return STATUS_DEVICE_HARDWARE_ERROR;
