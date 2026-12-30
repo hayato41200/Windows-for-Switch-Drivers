@@ -40,6 +40,14 @@
  * ms (one or two MAX77621 writes with 2 ms settle, PLLX relock ~100s of us).
  * While automatic, per-change registry traces are replaced by a summary every
  * 10 s.
+ *
+ * v7: the automatic mode also looks at the battery (swcpu-power.inc): plugged in
+ * but running down, or nearly empty, lowers the cap. The values come from the
+ * trace of switchbattery (LastPowerState, LastAvgCurrentMa, LastCapacity, every
+ * 10 s; TimerRuns counts up last). No new values for 60 s: no limit. A profile
+ * chosen by hand is not touched. Parameters\PowerGuard = 0 turns this off,
+ * PowerGuardPct (80) = no limit for a weak charger above this charge; both are
+ * read at start and when the automatic mode is set.
  */
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -80,6 +88,8 @@
 #define AUTO_RETRY_MS         1000   /* after a failed change */
 #define AUTO_TRACE_MS         10000
 #define AUTO_MAX_CPUS         8
+#define POWER_STALE_RUNS      60     /* guard runs (1 s) without a new battery reading */
+#define POWER_GUARD_PCT       80
 
 /* SystemProcessorPerformanceInformation (class 8), one entry per CPU. */
 typedef struct _SWCPU_PROC_TIMES {
@@ -110,6 +120,8 @@ static const CPU_PROFILE SwCpuProfiles[] = {
     { 92, 1227, 0 },                            /* 1766.4 MHz, ODN 1228 mV: no margin (v3: stable in use) */
 };
 #define PROFILE_COUNT RTL_NUMBER_OF(SwCpuProfiles)
+
+#include "swcpu-power.inc"
 
 typedef struct _SWCPU_DEVICE {
     volatile ULONG *Car;
@@ -149,6 +161,15 @@ typedef struct _SWCPU_DEVICE {
     LONGLONG PrevIdle[AUTO_MAX_CPUS];
     LONGLONG PrevTotal[AUTO_MAX_CPUS];
     ULONG TimerPeriod;      /* ms the timer was last armed with */
+    BOOLEAN PowerGuard;     /* v7 */
+    ULONG PowerGuardPct;
+    SWCPU_POWER Power;
+    BOOLEAN PowerSeen;      /* PowerRuns holds a value of this boot */
+    ULONG PowerRuns;
+    ULONG PowerStale;
+    ULONG PowerUsed;        /* highest profile since the last battery reading */
+    LONG PowerMa;
+    ULONG PowerChanges;
 } SWCPU_DEVICE, *PSWCPU_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWCPU_DEVICE, SwCpuGetDevice)
 
@@ -478,7 +499,75 @@ static BOOLEAN SwCpuScreenOffHold(PSWCPU_DEVICE Dev)
 /* v5: highest profile the governor may use now. */
 static ULONG SwCpuAutoCap(PSWCPU_DEVICE Dev)
 {
-    return (Dev->Throttled && Dev->AutoMax > DEFAULT_PROFILE) ? DEFAULT_PROFILE : Dev->AutoMax;
+    ULONG Cap = min(Dev->AutoMax, Dev->Power.Cap);  /* v7: the power guard's cap is never below the default */
+    return (Dev->Throttled && Cap > DEFAULT_PROFILE) ? DEFAULT_PROFILE : Cap;
+}
+
+/* v7: start without a limit and wait for a new battery reading. Caller holds Dev->Lock. */
+static VOID SwCpuPowerReset(PSWCPU_DEVICE Dev)
+{
+    ULONG Had = Dev->Power.Limit;
+
+    SwPowerReset(&Dev->Power, PROFILE_COUNT - 1);
+    Dev->PowerSeen = FALSE;
+    Dev->PowerStale = 0;
+    Dev->PowerUsed = 0;
+    Dev->PowerMa = 0;
+    if (Had != PWR_LIMIT_NONE) {
+        SwCpuTrace(L"PowerLimit", PWR_LIMIT_NONE);
+        SwCpuTrace(L"PowerCap", Dev->Power.Cap);
+    }
+}
+
+/* v7: once a second in automatic mode. Caller holds Dev->Lock, PASSIVE_LEVEL. */
+static VOID SwCpuPowerPoll(PSWCPU_DEVICE Dev)
+{
+    ULONG Runs = 0, State = 0, Avg = 0, Percent = 0, OldCap = Dev->Power.Cap, OldLimit = Dev->Power.Limit, Index;
+    RTL_QUERY_REGISTRY_TABLE Table[5];
+
+    if (!Dev->PowerGuard) {
+        return;
+    }
+    RtlZeroMemory(Table, sizeof(Table));
+    Table[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_REQUIRED | RTL_QUERY_REGISTRY_TYPECHECK;
+    Table[0].Name = L"TimerRuns";
+    Table[0].EntryContext = &Runs;
+    Table[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
+    for (Index = 1; Index < 4; ++Index) {
+        Table[Index] = Table[0];
+    }
+    Table[1].Name = L"LastPowerState";
+    Table[1].EntryContext = &State;
+    Table[2].Name = L"LastAvgCurrentMa";
+    Table[2].EntryContext = &Avg;
+    Table[3].Name = L"LastCapacity";
+    Table[3].EntryContext = &Percent;
+    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"switchbattery\\Parameters", Table, NULL, NULL)) ||
+        (Dev->PowerSeen && Runs == Dev->PowerRuns)) {
+        if (Dev->PowerStale < POWER_STALE_RUNS && ++Dev->PowerStale == POWER_STALE_RUNS) {
+            SwCpuPowerReset(Dev);
+            Dev->PowerStale = POWER_STALE_RUNS;
+        }
+        return;
+    }
+    Dev->PowerStale = 0;
+    Dev->PowerRuns = Runs;
+    if (!Dev->PowerSeen) {
+        Dev->PowerSeen = TRUE;                  /* may be left from an earlier boot: only a change counts */
+        return;
+    }
+    Dev->PowerMa = (LONG)Avg;
+    /* BATTERY_POWER_ON_LINE 1, BATTERY_CHARGING 4 */
+    SwPowerStep(&Dev->Power, Dev->AutoMax, Dev->PowerUsed, (State & 1) != 0, (State & 4) != 0,
+                (LONG)Avg, Percent, Dev->PowerGuardPct);
+    Dev->PowerUsed = 0;
+    if (Dev->Power.Cap != OldCap || Dev->Power.Limit != OldLimit) {
+        SwCpuTrace(L"PowerLimit", Dev->Power.Limit);
+        SwCpuTrace(L"PowerCap", Dev->Power.Cap);
+        SwCpuTrace(L"PowerMa", Avg);
+        SwCpuTrace(L"PowerPercent", Percent);
+        SwCpuTrace(L"PowerChanges", ++Dev->PowerChanges);
+    }
 }
 
 static ULONG SwCpuWanted(PSWCPU_DEVICE Dev)
@@ -580,6 +669,7 @@ static VOID SwCpuGovern(PSWCPU_DEVICE Dev, ULONG ElapsedMs)
     Current = (Active < 0) ? DEFAULT_PROFILE : (ULONG)Active;
     Khz = SwCpuProfileKhz(Current);
     Target = Current;
+    Dev->PowerUsed = max(Dev->PowerUsed, Current);  /* v7 */
     Dev->AutoHist[Dev->AutoHistCount % AUTO_WINDOW] = Load;
     ++Dev->AutoHistCount;
     if (Current > Cap) {
@@ -645,6 +735,13 @@ static ULONG SwCpuReadParam(PCWSTR Name, ULONG Default)
         Value = Default;
     }
     return Value;
+}
+
+/* v7: caller holds Dev->Lock or runs before the timer. */
+static VOID SwCpuPowerParams(PSWCPU_DEVICE Dev)
+{
+    Dev->PowerGuard = (SwCpuReadParam(L"PowerGuard", 1) != 0);
+    Dev->PowerGuardPct = min(SwCpuReadParam(L"PowerGuardPct", POWER_GUARD_PCT), 200);
 }
 
 /* v4: PASSIVE_LEVEL; called once right away at registration, then on every change. */
@@ -722,6 +819,11 @@ VOID SwCpuEvtTimer(WDFTIMER Timer)
         }
     }
     SwCpuTrace(L"Throttled", Dev->Throttled);
+    if (Dev->Auto && !SwCpuScreenOffHold(Dev)) {
+        SwCpuPowerPoll(Dev);                    /* v7 */
+    } else if (Dev->PowerSeen || Dev->Power.Limit != PWR_LIMIT_NONE) {
+        SwCpuPowerReset(Dev);
+    }
 
 Govern:
     if (Dev->Auto && !SwCpuScreenOffHold(Dev) && !Dev->Stopping && Dev->Car != NULL && Dev->Pmic != NULL) {
@@ -760,7 +862,7 @@ VOID SwCpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
         Status = WdfRequestRetrieveOutputBuffer(Request, SWCPU_STATUS_V1_SIZE, &Buffer, &Length);
         if (NT_SUCCESS(Status)) {
             RtlZeroMemory(Out, sizeof(*Out));
-            Out->Version = 2;
+            Out->Version = 3;
             Out->CurrentKhz = SwCpuPllxKhz(SwCpuReadCar(Dev, CAR_PLLX_BASE));
             Out->CurrentMv = SwCpuReadMv(Dev);
             Out->ActiveProfile = SwCpuActiveProfile(Dev);
@@ -776,6 +878,9 @@ VOID SwCpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
             Out->AutoMax = Dev->AutoMax;
             Out->LoadMax = Dev->LoadMax;
             Out->LoadAvg = Dev->LoadAvg;
+            Out->PowerLimit = Dev->Auto ? Dev->Power.Limit : 0;
+            Out->PowerCap = Dev->Power.Cap;
+            Out->BatteryMa = Dev->PowerMa;
             Info = min(Length, sizeof(*Out));
             RtlCopyMemory(Buffer, Out, Info);
         }
@@ -826,6 +931,12 @@ VOID SwCpuEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
         }
         if (NT_SUCCESS(Status) && In->Enable) {
             Dev->AutoMax = In->MaxProfile;
+            SwCpuPowerParams(Dev);              /* v7; a limit that is in force stays */
+            if (!Dev->PowerGuard) {
+                SwCpuPowerReset(Dev);
+            } else if (Dev->Power.Limit == PWR_LIMIT_NONE) {
+                Dev->Power.Cap = PROFILE_COUNT - 1;     /* the old cap must not hold a higher new one */
+            }
             SwCpuAutoReset(Dev);
             Dev->AutoPrevLoad = 0;
             Dev->AutoHoldMs = 0;
@@ -957,6 +1068,8 @@ NTSTATUS SwCpuEvtSelfManagedIoInit(WDFDEVICE Device)
         SwCpuGetTimer(Dev->Timer)->Device = Device;
     }
     Dev->Stopping = FALSE;
+    SwCpuPowerParams(Dev);
+    SwCpuPowerReset(Dev);
     Dev->TimerPeriod = GUARD_MS;
     WdfTimerStart(Dev->Timer, WDF_REL_TIMEOUT_IN_MS(GUARD_MS));
 
@@ -1032,6 +1145,7 @@ NTSTATUS SwCpuEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
     Dev = SwCpuGetDevice(Device);
     Dev->Requested = DEFAULT_PROFILE;
+    SwPowerReset(&Dev->Power, PROFILE_COUNT - 1);
     Status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &Dev->Lock);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -1057,7 +1171,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwCpuParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwCpuParamsPath);
     }
-    SwCpuTrace(L"DriverVersion", 6);
+    SwCpuTrace(L"DriverVersion", 7);
     WDF_DRIVER_CONFIG_INIT(&Config, SwCpuEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

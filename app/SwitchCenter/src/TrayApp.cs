@@ -377,8 +377,11 @@ namespace SwitchCenter
             string temp = s.TempValid ? $"SoC {s.TempSoC}℃" : T("温度不明", "temperature unknown");
             string status = $"{s.Khz / 1000.0:0.0} MHz / {s.Mv} mV / {temp}";
             if (s.Auto) status = T("自動 ", "Auto ") + status;
-            SetTip(s.Throttled ? status + T(" / 温度で制限中", " / thermal limit") : status);
-            header.Text = s.Throttled ? status + T("（温度で標準に制限中）", " (held at standard: too hot)") : status;
+            SetTip(s.Throttled ? status + T(" / 温度で制限中", " / thermal limit") :
+                   s.PowerLimit != 0 ? status + T(" / 電池で制限中", " / battery limit") : status);
+            header.Text = s.Throttled ? status + T("（温度で標準に制限中）", " (held at standard: too hot)") :
+                          s.WeakCharger ? status + T("（充電が追いつかないため制限中）", " (held down: the charger cannot keep up)") :
+                          s.BatteryLow ? status + T("（電池が残りわずかのため制限中）", " (held down: battery nearly empty)") : status;
             boldFont ??= new Font(menu.Font, FontStyle.Bold);
             autoItem.Visible = autoCapMenu.Visible = s.AutoSupported;
             autoItem.Checked = s.Auto;

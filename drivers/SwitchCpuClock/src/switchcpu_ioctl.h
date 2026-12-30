@@ -18,7 +18,7 @@
 #define SWCPU_PROFILE_DEFAULT      0x2      /* what UEFI R365+ boots with */
 
 typedef struct _SWCPU_STATUS {
-    ULONG Version;          /* 1; 2 (v5) adds the automatic mode fields */
+    ULONG Version;          /* 1; 2 (v5) adds the automatic mode, 3 (v7) the power fields */
     ULONG CurrentKhz;       /* from PLLX_BASE */
     ULONG CurrentMv;        /* from MAX77621 VOUT */
     LONG ActiveProfile;     /* -1 if PLLX matches no profile */
@@ -35,6 +35,10 @@ typedef struct _SWCPU_STATUS {
     ULONG AutoMax;          /* highest profile it may use (before the thermal guard) */
     ULONG LoadMax;          /* busiest core, percent, last 100 ms sample */
     ULONG LoadAvg;          /* all cores, percent, last 100 ms sample */
+    /* Version 3 (v7) */
+    ULONG PowerLimit;       /* automatic mode held down: 0 no, 1 the charger cannot keep up, 2 battery nearly empty */
+    ULONG PowerCap;         /* highest profile the power guard allows */
+    LONG BatteryMa;         /* average battery current at the last reading, + = charging */
 } SWCPU_STATUS;
 #define SWCPU_STATUS_V1_SIZE 48
 
