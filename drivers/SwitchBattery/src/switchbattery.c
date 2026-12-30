@@ -80,6 +80,10 @@
  * callback, before the framework owns the IRP, like Microsoft's simbatt sample: the
  * class completes these IRPs itself. Until v13 they came through a framework queue,
  * whose requests were then never completed for the framework. There is no queue now.
+ * v15: current, coulomb counter and remaining capacity follow the gauge's gain (CGAIN 0x2E).
+ * v9..v14 assumed 1.0, right only for a gauge that was reset: once the original system has set
+ * the gauge up (gain 2.0) they traced twice the real values, and switchcpu 1.0.0.7 lowers the
+ * clock by this current. The percentage does not depend on the gain. GgVEmpty now is 0x3A.
  */
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -103,6 +107,7 @@
 #define GAUGE_CURRENT  0x0A
 #define GAUGE_AVGCURRENT 0x0B
 #define GAUGE_REPCAP   0x05
+#define GAUGE_CGAIN    0x2E
 #define GAUGE_QH       0x4D
 #define CHARGER_SYSSTAT 0x08
 #define BATTERY_TAG    1
@@ -874,28 +879,30 @@ VOID SwBatEvtUsbcTimer(WDFTIMER Timer)
     }
 }
 
+#include "swbat-gain.inc"
+
 /* v9: gauge current for standby measurements. Caller holds Dev->Lock. */
 static VOID SwBatTraceCurrent(PSWBAT_DEVICE Dev, ULONG VoltageMv)
 {
-    USHORT Cur = 0, Avg = 0, Qh = 0, RepCap = 0;
+    USHORT Cur = 0, Avg = 0, Qh = 0, RepCap = 0, Gain = 0;
     LONG CurMa, AvgMa;
     ULONGLONG Tick;
 
-    if (!NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_CURRENT, &Cur)) ||
+    if (!NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_CGAIN, &Gain)) ||           /* v15 */
+        !NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_CURRENT, &Cur)) ||
         !NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_AVGCURRENT, &Avg))) {
         return;
     }
-    /* 1 LSB = 0.3125 mA = 5/16 mA */
-    CurMa = ((LONG)(SHORT)Cur * 5) / 16;
-    AvgMa = ((LONG)(SHORT)Avg * 5) / 16;
+    CurMa = SwBatMa(Cur, Gain);
+    AvgMa = SwBatMa(Avg, Gain);
     SwBatTrace(L"LastCurrentMa", (ULONG)CurMa);
     SwBatTrace(L"LastAvgCurrentMa", (ULONG)AvgMa);
     SwBatTrace(L"LastPowerMw", (ULONG)(LONG)(((LONGLONG)AvgMa * (LONGLONG)VoltageMv) / 1000));
-    /* v10: coulomb counter and remaining capacity, 1 mAh per LSB with 5 mOhm */
+    /* v10: coulomb counter (wraps at 65536 LSB) and remaining capacity, in mAh */
     if (NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_QH, &Qh)) && NT_SUCCESS(SwBatRead16(Dev->Gauge, GAUGE_REPCAP, &RepCap))) {
         Tick = KeQueryInterruptTime();
-        SwBatTrace(L"LastQh", (ULONG)(LONG)(SHORT)Qh);
-        SwBatTrace(L"LastRepCapMah", RepCap);
+        SwBatTrace(L"LastQh", (ULONG)SwBatQhMah(Qh, Gain));
+        SwBatTrace(L"LastRepCapMah", (ULONG)SwBatMah(RepCap, Gain));
         SwBatTrace(L"LastGaugeTickLo", (ULONG)Tick);
         SwBatTrace(L"LastGaugeTickHi", (ULONG)(Tick >> 32));
     }
@@ -937,14 +944,14 @@ static VOID SwBatCheckInputLimit(PSWBAT_DEVICE Dev)
     SwBatDisableBqWatchdog(Dev);
 }
 
-/* v11: read only. MAX17050 values are raw: capacity 1 mAh per LSB with 5 mOhm, VFOCV 0.078125 mV per LSB, SOC 1/256 %.
+/* v11: read only. MAX17050 values are raw: capacity 1 mAh per LSB with 5 mOhm at gain 1.0 (GgCGain 0x4000), VFOCV 0.078125 mV per LSB, SOC 1/256 %.
  * REG09 is read last: reading it clears a latched fault. Caller holds Dev->Lock. */
 static VOID SwBatTraceDiag(PSWBAT_DEVICE Dev)
 {
     static const struct { UCHAR Reg; PCWSTR Name; } G[] = {
         { 0x10, L"GgFullCap" }, { 0x23, L"GgFullCapNom" }, { 0x18, L"GgDesignCap" }, { 0x0F, L"GgRemCap" },
         { 0x0D, L"GgMixedSoc" }, { 0x0E, L"GgAvSoc" }, { 0xFB, L"GgVfOcv" }, { 0xFF, L"GgVfSoc" }, { 0x17, L"GgCycles" },
-        { 0x00, L"GgStatus" }, { 0x1D, L"GgConfig" }, { 0x2E, L"GgCGain" }, { 0x28, L"GgLearnCfg" }, { 0x12, L"GgVEmpty" },
+        { 0x00, L"GgStatus" }, { 0x1D, L"GgConfig" }, { 0x2E, L"GgCGain" }, { 0x28, L"GgLearnCfg" }, { 0x3A, L"GgVEmpty" },
         { 0x38, L"GgRComp0" }, { 0x39, L"GgTempCo" }, { 0x08, L"GgTemp" }
     };
     static const UCHAR B[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0A, 0x09 };
@@ -1443,7 +1450,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwBatParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwBatParamsPath);
     }
-    SwBatTrace(L"DriverVersion", 14);
+    SwBatTrace(L"DriverVersion", 15);
 
     WDF_DRIVER_CONFIG_INIT(&Config, SwBatEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);

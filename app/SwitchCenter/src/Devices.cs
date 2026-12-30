@@ -47,6 +47,10 @@ namespace SwitchCenter
             public bool Auto;
             public int AutoMax, LoadMax, LoadAvg;
             public bool AutoSupported => Version >= 2;
+            // switchcpu 1.0.0.7 (status version 3): the automatic mode is held down for the battery
+            public int PowerLimit, PowerCap, BatteryMa;      // 0 no, 1 the charger cannot keep up, 2 battery nearly empty
+            public bool WeakCharger => PowerLimit == 1;
+            public bool BatteryLow => PowerLimit == 2;
         }
 
         public sealed class Profile
@@ -58,7 +62,7 @@ namespace SwitchCenter
 
         public static Status GetStatus()
         {
-            byte[] b = Native.Ioctl(Device, GetStatusCode, null, 64);     // an older driver fills the first 48 bytes
+            byte[] b = Native.Ioctl(Device, GetStatusCode, null, 76);     // an older driver fills the first 48 or 64 bytes
             return new Status
             {
                 Version = Native.I32(b, 0),
@@ -66,6 +70,7 @@ namespace SwitchCenter
                 Throttled = Native.I32(b, 5) != 0, TempSoC = Native.I32(b, 6), TempBoard = Native.I32(b, 7),
                 TempValid = Native.I32(b, 8) != 0, Switches = Native.I32(b, 10),
                 Auto = Native.I32(b, 12) != 0, AutoMax = Native.I32(b, 13), LoadMax = Native.I32(b, 14), LoadAvg = Native.I32(b, 15),
+                PowerLimit = Native.I32(b, 16), PowerCap = Native.I32(b, 17), BatteryMa = Native.I32(b, 18),
             };
         }
 

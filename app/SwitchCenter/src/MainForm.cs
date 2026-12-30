@@ -1320,7 +1320,9 @@ namespace SwitchCenter
                 T("電源: ", "Power: ") + battery.PowerText +
                 T("    バッテリーの電圧: ", "    Battery voltage: ") + (battery.Millivolts is int mv ? mv + " mV" : "—") + "\n" +
                 "USB-C: " + battery.UsbcText + "\n" +
-                T("温度による制限: ", "Thermal limit: ") + limit;
+                T("温度による制限: ", "Thermal limit: ") + limit +
+                "\n" + T("電池による制限: ", "Battery limit: ") + (cpu == null ? "—" : cpu.WeakCharger ? T("制限中（充電が追いつかない）", "active (the charger cannot keep up)") :
+                    cpu.BatteryLow ? T("制限中（電池が残りわずか）", "active (battery nearly empty)") : T("なし", "none"));
 
             if (cpu != null)
             {
@@ -1342,7 +1344,9 @@ namespace SwitchCenter
                 }
                 perfStatus.Text = T("今: ", "Now: ") + $"{cpu.Khz / 1000.0:0.0} MHz / {cpu.Mv} mV" +
                                   (cpu.Auto ? T($"（自動、負荷 {cpu.LoadMax}%）", $" (automatic, load {cpu.LoadMax}%)") : "") +
-                                  (cpu.Throttled ? T("（温度で標準に制限中）", " (held at standard: too hot)") : "");
+                                  (cpu.Throttled ? T("（温度で標準に制限中）", " (held at standard: too hot)") :
+                                   cpu.WeakCharger ? T("（充電が追いつかないため制限中）", " (held down: the charger cannot keep up)") :
+                                   cpu.BatteryLow ? T("（電池が残りわずかのため制限中）", " (held down: battery nearly empty)") : "");
             }
             else
             {
