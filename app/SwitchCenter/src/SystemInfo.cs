@@ -1,10 +1,9 @@
 // Stage 3 data: power plan settings (PowrProf), the state of each Switch
-// driver (cfgmgr32 + the Enum / Class registry, no WMI) and the diagnostic
-// report.
+// driver (cfgmgr32 + the Enum / Class registry, no WMI) and the text of the
+// problem report (Report.cs).
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
@@ -161,52 +160,73 @@ namespace SwitchCenter
         }
     }
 
-    /// <summary>"Save information for troubleshooting": one ZIP with a text report.</summary>
+    /// <summary>The text of the report (Report.cs): the driver states always, the event logs on request (slower).</summary>
     static class DiagnosticReport
     {
         static readonly string[] Services =
             { "tegra210gpio", "tegra210i2c", "switchbattery", "switchfan", "switchtouch", "switchpwrbtn", "switchcpu", "switchrtc", "switchsensor",
-              "switchbt", "switchaudio", "switchwlan", "switchdisplay", "switchgpu" };
+              "switchbt", "switchaudio", "switchwlan", "switchdisplay", "switchgpu", "switchjoy" };
 
-        public static string BuildText(SystemUsage usage)
+        public static Redactor NewRedactor() => new Redactor(Environment.UserName, Environment.MachineName);
+
+        public static string BuildText(SystemUsage usage, bool events)
         {
+            Redactor redact = NewRedactor();
             var r = new StringBuilder();
             r.AppendLine($"Switch Control Center {Application.ProductVersion}  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-            r.AppendLine($"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.OSArchitecture}), runtime {RuntimeInformation.FrameworkDescription}");
+            r.AppendLine($"UEFI: {UefiUpdate.RunningVersion() ?? "unknown"}");
+            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                r.AppendLine($"Windows: {k?.GetValue("EditionID")} {k?.GetValue("DisplayVersion")} build {k?.GetValue("CurrentBuildNumber")}.{k?.GetValue("UBR")} ({RuntimeInformation.OSArchitecture}), " +
+                             $"up {TimeSpan.FromMilliseconds(Environment.TickCount64):d\\.hh\\:mm}, runtime {RuntimeInformation.FrameworkDescription}");
             r.AppendLine($"CPU usage: {usage.Total}%  per core: {string.Join(" ", usage.PerCore)}  memory: {usage.MemoryUsedMb}/{usage.MemoryTotalMb} MB");
             r.AppendLine(GpuUsage.Available ? $"GPU usage: {GpuUsage.Percent}%  running: {GpuUsage.Running}  clock: {GpuUsage.Khz} kHz" : "GPU usage: not available");
             PowerStatus ps = SystemInformation.PowerStatus;
             r.AppendLine($"Windows power status: {ps.PowerLineStatus}, {ps.BatteryChargeStatus}, {ps.BatteryLifePercent:P0}");
+            if (events)
+            {
+                Section(r, "Blue screens and unexpected stops, last 30 days", EventReport.Crashes().ConvertAll(c => c.ToString()));
+                Section(r, "Blue screen settings", DumpSettings());
+                Section(r, "Errors of devices, services and disks, last 14 days", EventReport.Errors());
+                Section(r, "Programs that crashed, last 14 days", EventReport.Programs());
+            }
             r.AppendLine();
             r.AppendLine("== Devices");
             foreach (DriverRow d in DriverStatus.Read())
                 r.AppendLine($"{d.Instance,-22} {d.Service,-14} state={d.State} installed={d.Installed} running={d.Running}");
             foreach (string s in Services)
             {
-                r.AppendLine();
-                r.AppendLine($"== {s} trace");
                 using RegistryKey k = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{s}\Parameters");
-                if (k == null) { r.AppendLine("(none)"); continue; }
-                foreach (string name in k.GetValueNames())
-                {
-                    object v = k.GetValue(name);
-                    r.AppendLine(v is int i ? $"{name} = 0x{i:X8} ({i})" : v is long l ? $"{name} = {l}" : $"{name} = {v}");
-                }
+                var lines = new List<string>();
+                if (k != null)
+                    foreach (string name in k.GetValueNames()) lines.Add(redact.Value(name, k.GetValue(name)));
+                Section(r, $"{s} trace", lines);
             }
-            return r.ToString();
+            return redact.Clean(r.ToString());
         }
 
-        /// <summary>Writes SwitchCenter-report-*.zip to the desktop and returns its path.</summary>
-        public static string Save(string text)
+        static void Section(StringBuilder r, string title, List<string> lines)
         {
-            string folder = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            string path = Path.Combine(folder, $"SwitchCenter-report-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
-            using ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create);
-            ZipArchiveEntry entry = zip.CreateEntry("report.txt");
-            using (var w = new StreamWriter(entry.Open(), new UTF8Encoding(true))) w.Write(text);
-            foreach (string log in new[] { @"C:\SwitchWOA-Battery.txt", @"C:\SwitchWOA-Touch.txt", @"C:\SwitchWOA-CpuClock.txt", @"C:\SwitchWOA-Rtc.txt", @"C:\SwitchWOA-UsbDiag.txt" })
-                if (File.Exists(log)) zip.CreateEntryFromFile(log, Path.GetFileName(log));
-            return path;
+            r.AppendLine();
+            r.AppendLine("== " + title);
+            if (lines.Count == 0) r.AppendLine("(none)");
+            foreach (string l in lines) r.AppendLine(l);
+        }
+
+        /// <summary>Why there may be no dump: the kind of dump, the page file and the free space.</summary>
+        static List<string> DumpSettings()
+        {
+            var lines = new List<string>();
+            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\CrashControl"))
+                lines.Add($"CrashDumpEnabled = {k?.GetValue("CrashDumpEnabled")} (0 none, 1 complete, 2 kernel, 3 small, 7 automatic), AutoReboot = {k?.GetValue("AutoReboot")}");
+            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"))
+                lines.Add("Page file: " + (k?.GetValue("ExistingPageFiles") is string[] f && f.Length > 0 ? string.Join(", ", f) : "none"));
+            try
+            {
+                var c = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
+                lines.Add($"System drive: {c.DriveType}, {c.AvailableFreeSpace >> 20} of {c.TotalSize >> 20} MB free");
+            }
+            catch (IOException) { }
+            return lines;
         }
     }
 }
