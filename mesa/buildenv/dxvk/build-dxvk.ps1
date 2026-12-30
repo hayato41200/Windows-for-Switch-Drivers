@@ -19,6 +19,7 @@ if (-not (Test-Path $src)) {
   git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-swgpu-share.patch')   # W8a: shared textures through switchgpu
   git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-nvk-descriptor-sets.patch')   # 1.13.57: constants through hardware constant buffers
   git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-out-of-memory.patch')   # 1.13.59: an error instead of a crash when memory runs out
+  git -C $src apply (Join-Path $PSScriptRoot 'dxvk-2.7.1-device-lost.patch')   # 1.13.72: a program does not wait for ever after the GPU was restarted
 }
 $lm = (Join-Path $H3 'tools\llvm-mingw-20261117-ucrt-x86_64\bin') -replace '\', '/'
 $cross = Join-Path $src 'build-winarm64.txt'

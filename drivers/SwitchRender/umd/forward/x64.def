@@ -1,4 +1,5 @@
 LIBRARY swrumd.dll
 EXPORTS
+ OpenAdapter=swrumd_x64.OpenAdapter
  OpenAdapter10=swrumd_x64.OpenAdapter10
  OpenAdapter10_2=swrumd_x64.OpenAdapter10_2

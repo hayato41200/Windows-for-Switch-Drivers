@@ -1,0 +1,21 @@
+LIBRARY swrgl.dll
+EXPORTS
+ DrvCopyContext=swrgl_x64.DrvCopyContext
+ DrvCreateContext=swrgl_x64.DrvCreateContext
+ DrvCreateLayerContext=swrgl_x64.DrvCreateLayerContext
+ DrvDeleteContext=swrgl_x64.DrvDeleteContext
+ DrvDescribeLayerPlane=swrgl_x64.DrvDescribeLayerPlane
+ DrvDescribePixelFormat=swrgl_x64.DrvDescribePixelFormat
+ DrvGetLayerPaletteEntries=swrgl_x64.DrvGetLayerPaletteEntries
+ DrvGetProcAddress=swrgl_x64.DrvGetProcAddress
+ DrvPresentBuffers=swrgl_x64.DrvPresentBuffers
+ DrvRealizeLayerPalette=swrgl_x64.DrvRealizeLayerPalette
+ DrvReleaseContext=swrgl_x64.DrvReleaseContext
+ DrvSetCallbackProcs=swrgl_x64.DrvSetCallbackProcs
+ DrvSetContext=swrgl_x64.DrvSetContext
+ DrvSetLayerPaletteEntries=swrgl_x64.DrvSetLayerPaletteEntries
+ DrvSetPixelFormat=swrgl_x64.DrvSetPixelFormat
+ DrvShareLists=swrgl_x64.DrvShareLists
+ DrvSwapBuffers=swrgl_x64.DrvSwapBuffers
+ DrvSwapLayerBuffers=swrgl_x64.DrvSwapLayerBuffers
+ DrvValidateVersion=swrgl_x64.DrvValidateVersion

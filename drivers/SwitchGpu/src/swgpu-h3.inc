@@ -47,12 +47,17 @@
 #define H3_BLK_GPFIFO     34u
 #define H3_BLK_TRAILER    35u
 #define H3_BLK_FENCE      36u
+#define H3_BLK_ZCULL      37u                 /* 0.23.21: Z cull save area, H3ZcullPages() pages */
+#define H3_ZCULL_OFF      0x28000u            /* in the context window */
+#define H3_ZCULL_MAX      24u
+#define H3_CTX_PTES       64u                 /* PTEs of one context window */
 #define H3_MAX_INFLIGHT   64u
 
 C_ASSERT(H3_HOLE2_END >= H1_META_IOVA + 0x400000u);
 C_ASSERT(H3_IOVA_BASE < H3_HOLE1 && H3_HOLE1_END < H3_HOLE2 && H3_HOLE2_END < H3_IOVA_END);
 C_ASSERT(((H3_IOVA_BASE | H3_HOLE1 | H3_HOLE1_END | H3_HOLE2 | H3_HOLE2_END | H3_IOVA_END) & 0x3FFFFFu) == 0u);
 C_ASSERT(H3_MAX_PAGES <= H3_IOVA_PAGES - (H3_HOLE1_END - H3_HOLE1 + H3_HOLE2_END - H3_HOLE2) / PAGE_SIZE);
+C_ASSERT(H3_ZCULL_OFF + H3_ZCULL_MAX * PAGE_SIZE <= H3_CTX_PTES * PAGE_SIZE && H3_CTX_VA(1) - H3_CTX_VA(0) == H3_CTX_PTES * PAGE_SIZE);
 C_ASSERT(H3_CTX_VA(H3_CTX_WINDOWS) <= GR_VM_GPU_VA + 0x8000000u);
 C_ASSERT(H2_CTL_VA + 3u * PAGE_SIZE <= H3_CTX_VA(0));
 C_ASSERT(H3_CHID_FIRST > H1_SLOTS);
@@ -769,6 +774,13 @@ static BOOLEAN H3CtxDetach(PSWGPU_DEVICE Dev, H3_CTX *C)
     return ok;
 }
 
+/* 0 = contexts run without Z cull switching (user mode is told not to use it). */
+static ULONG H3ZcullPages(VOID)
+{
+    const ULONG n = (g_GrVm.ZcullBytes + PAGE_SIZE - 1u) / PAGE_SIZE;
+    return g_ZcullOn != 0u && g_ZcullAliquots != 0u && n != 0u && n <= H3_ZCULL_MAX ? n : 0u;
+}
+
 /* Queue, BlitGate held. */
 static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3_ctx_create *A)
 {
@@ -776,6 +788,7 @@ static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3
     H3_VM *vm;
     H3_CTX *c = NULL;
     NTSTATUS status;
+    const ULONG zc = H3ZcullPages();
     ULONG i, w, slot, n = 0u, polls = 0u, l2[4] = { 0u };
     volatile ULONGLONG *pt3;
     PULONG inst, header;
@@ -794,7 +807,7 @@ static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3
     if (slot == H3_CHIDS || w == H3_CTX_WINDOWS) { status = STATUS_INSUFFICIENT_RESOURCES; goto out; }
     c = (H3_CTX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), 'h3wS');
     if (c == NULL) { status = STATUS_INSUFFICIENT_RESOURCES; goto out; }
-    status = H3ObjAlloc(&c->Blk, H3_BLK_PAGES, FALSE, FALSE);
+    status = H3ObjAlloc(&c->Blk, H3_BLK_PAGES + zc, FALSE, FALSE)   /* zeroed */;
     if (!NT_SUCCESS(status)) goto out;
     c->Chid = H3_CHID_FIRST + slot;
     c->Win = w;
@@ -810,6 +823,9 @@ static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3
     for (i = 0u; i < 3u; ++i)
         pt3[((H3_CTX_VA(w) + 0x21000u + i * PAGE_SIZE) >> 12) & 0x7FFFu] =
             H3Pte(c->Blk.Iova + (H3_BLK_GPFIFO + i) * PAGE_SIZE, 0u, FALSE);
+    for (i = 0u; i < zc; ++i)
+        pt3[((H3_CTX_VA(w) + H3_ZCULL_OFF + i * PAGE_SIZE) >> 12) & 0x7FFFu] =
+            H3Pte(c->Blk.Iova + (H3_BLK_ZCULL + i) * PAGE_SIZE, 0u, TRUE);
     ptes = TRUE;
 
     /* GR context: golden image + D4's header edits for this window. */
@@ -818,8 +834,8 @@ static NTSTATUS H3CtxCreate(PSWGPU_DEVICE Dev, PSWGPU_H1_FILE F, struct swgpu_h3
     header[0x10u / 4u] = 0u;
     header[0x14u / 4u] = H3_CTX_VA(w) + 0x20000u;
     header[0x18u / 4u] = 0u;
-    header[0x1Cu / 4u] = 1u;
-    header[0x20u / 4u] = 0u;
+    header[0x1Cu / 4u] = zc != 0u ? 2u : 1u;          /* ctxsw_prog_main_image_zcull: separate buffer / no ctxsw */
+    header[0x20u / 4u] = zc != 0u ? (ULONG)((H3_CTX_VA(w) + H3_ZCULL_OFF) >> 8) : 0u;
     header[0x28u / 4u] &= ~0x7u;
     header[0x2Cu / 4u] = 0u;
     header[0x3Cu / 4u] &= ~0x8u;
@@ -894,7 +910,7 @@ out:
         if (ptes) {
             /* Take this window's PTEs back out before the block can be reused. */
             pt3 = (volatile ULONGLONG *)vm->Pt[GR_VM_GPU_VA >> 27]->Kva;
-            for (i = 0u; i < 36u; ++i) pt3[((H3_CTX_VA(w) >> 12) + i) & 0x7FFFu] = 0u;
+            for (i = 0u; i < H3_CTX_PTES; ++i) pt3[((H3_CTX_VA(w) >> 12) + i) & 0x7FFFu] = 0u;
             KeMemoryBarrier();
             if (!H3FlushVm(Dev, vm)) keep = TRUE;
         }
@@ -939,7 +955,7 @@ static VOID H3CtxDestroyLocked(PSWGPU_DEVICE Dev, H3_VM *Vm, H3_CTX *C, BOOLEAN 
         return;
     }
     g_H3.ByChid[C->Chid - H3_CHID_FIRST] = NULL;
-    for (i = 0u; i < 36u; ++i) pt3[((H3_CTX_VA(C->Win) >> 12) + i) & 0x7FFFu] = 0u;
+    for (i = 0u; i < H3_CTX_PTES; ++i) pt3[((H3_CTX_VA(C->Win) >> 12) + i) & 0x7FFFu] = 0u;
     KeMemoryBarrier();
     if (HaveGate && !H3FlushVm(Dev, Vm)) {
         g_H1.Quarantined = TRUE;                      /* stale TLB may still name the block */
@@ -1240,6 +1256,7 @@ static VOID H3Info(PSWGPU_DEVICE Dev, struct swgpu_h3_info *I)
     I->page_size = PAGE_SIZE;
     I->va_start = H3_VA_START; I->va_end = H3_VA_END;
     I->mem_total = (ULONGLONG)H3_MAX_PAGES * PAGE_SIZE;
+    if (H3ZcullPages() != 0u) { I->zcull_aliquots = g_ZcullAliquots; I->zcull_ctx_bytes = g_GrVm.ZcullBytes; }
     I->cls_3d = 0xB197u; I->cls_compute = 0xB1C0u; I->cls_copy = 0xB0B5u; I->cls_2d = 0x902Du; I->cls_m2mf = 0xA140u;
     if (InterlockedCompareExchange(&Dev->BlitGate, 1, 0) == 0) {
         if (Dev->ResidentActive && !Dev->BlitReset && InterlockedCompareExchange(&Dev->BlitOnline, 0, 0)) {

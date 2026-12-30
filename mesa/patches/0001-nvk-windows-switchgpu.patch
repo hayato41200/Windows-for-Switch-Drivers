@@ -38,6 +38,98 @@ index 6b910ed..8a39bff 100644
     fwrite(final_spirv.data, final_spirv.size, 1, fp);
     fclose(fp);
  
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index d05df40..7b45dfe 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3479,6 +3479,62 @@ zink_cl_cts_version(struct pipe_screen *pscreen)
+    return "v2024-08-08-00";
+ }
+ 
++#ifdef _WIN32
++/* switchgpu: only while the instance is made: a child program that got these
++ * could not load the driver of its own architecture. */
++static char zink_swgpu_icd[MAX_PATH + 32];
++static void
++zink_swgpu_env(bool on)
++{
++   static char old[2][1024];
++   static bool had[2];
++   static const char *const name[2] = { "VK_DRIVER_FILES", "LOADER_USE_UNSAFE_FILE_SEARCH" };
++   if (!zink_swgpu_icd[0])
++      return;
++   for (unsigned i = 0; i < 2; i++) {
++      if (on) {
++         DWORD n = GetEnvironmentVariableA(name[i], old[i], sizeof(old[i]));
++         had[i] = n > 0 && n < sizeof(old[i]);
++         /* an elevated program ignores VK_DRIVER_FILES without the second one */
++         SetEnvironmentVariableA(name[i], i == 0 ? zink_swgpu_icd : "1");
++      } else {
++         SetEnvironmentVariableA(name[i], had[i] ? old[i] : NULL);
++      }
++   }
++}
++
++/* switchgpu: the driver package keeps its Vulkan loader and NVK in
++ * System32\\swrdxvk (swrdxvk-x64 for emulated x64 programs, SysWOW64\\swrdxvk
++ * for 32-bit ones, where GetSystemDirectory is redirected). Prefer them to a
++ * vulkan-1.dll of the program or of the system. */
++static struct util_dl_library *
++zink_swgpu_open_loader(void)
++{
++   char dir[MAX_PATH], path[MAX_PATH + 32];
++   UINT n = GetSystemDirectoryA(dir, sizeof(dir));
++   if (n == 0 || n >= sizeof(dir))
++      return NULL;
++#if defined(__x86_64__)
++   const char *sub = "swrdxvk-x64";
++#else
++   const char *sub = "swrdxvk";
++#endif
++   /* test: another folder with vulkan-1.dll and nouveau_icd.json */
++   if (GetEnvironmentVariableA("ZINK_SWGPU_DIR", path, MAX_PATH) - 1u < MAX_PATH - 1u &&
++       strrchr(path, '\\')) {
++      snprintf(dir, sizeof(dir), "%s", path);
++      sub = strrchr(dir, '\\') + 1;
++      dir[sub - dir - 1] = 0;
++   }
++   snprintf(path, sizeof(path), "%s\\%s\\nouveau_icd.json", dir, sub);
++   if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
++      return NULL;
++   snprintf(zink_swgpu_icd, sizeof(zink_swgpu_icd), "%s", path);
++   snprintf(path, sizeof(path), "%s\\%s\\vulkan-1.dll", dir, sub);
++   return (struct util_dl_library *)LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
++}
++#endif
++
+ static struct zink_screen *
+ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev_major, int64_t dev_minor, uint64_t adapter_luid)
+ {
+@@ -3513,6 +3569,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+ 
+    u_trace_state_init();
+ 
++#ifdef _WIN32
++   screen->loader_lib = zink_swgpu_open_loader();
++   if (!screen->loader_lib)
++#endif
+    screen->loader_lib = util_dl_open(VK_LIBNAME);
+    if (!screen->loader_lib) {
+       if (!screen->driver_name_is_inferred)
+@@ -3542,7 +3602,13 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+    if (++instance_refcount == 1) {
+       instance_info.loader_version = zink_get_loader_version(screen);
+       instance_info.no_device_select = zink_picks_device(dev_major, adapter_luid);
++#ifdef _WIN32
++      zink_swgpu_env(true);
++#endif
+       instance = zink_create_instance(screen, &instance_info);
++#ifdef _WIN32
++      zink_swgpu_env(false);
++#endif
+    }
+    if (!instance) {
+       /* We don't decrement instance_refcount here. This prevents us from trying
 diff --git a/src/nouveau/compiler/nak_bindings.h b/src/nouveau/compiler/nak_bindings.h
 index e766da1..4559c3f 100644
 --- a/src/nouveau/compiler/nak_bindings.h
@@ -197,7 +289,7 @@ index 58f01b0..e4f917f 100644
        goto unsupported;
     }
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 168e00a..2359995 100644
+index 168e00a..4312b84 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -1,3 +1,4 @@
@@ -244,7 +336,66 @@ index 168e00a..2359995 100644
           if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
              P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
                 .lines = LINES_ALL,
-@@ -1368,6 +1390,26 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
+@@ -863,15 +885,58 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+       P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
+ }
+ 
++/* SwitchWOA: tiled images have their own mapping with a tiled PTE kind on top
++ * of the memory's plain mapping. The L2 cache of GM20B does not keep the two
++ * views of one piece of memory in step: lines written through the plain one
++ * (DXVK fills block-compressed images with zeros that way; or a buffer that
++ * was in this memory before) hide or later overwrite what is written through
++ * the tiled one. So write back and drop the L2 when an image starts its life.
++ * NVK_SWGPU_L2ALIAS (test): 0 = off, 1 = write back only, 2 = write back and
++ * drop (default), 3 = drop only.
++ */
++static void
++nvk_cmd_l2_new_image(struct nvk_cmd_buffer *cmd)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *e = getenv("NVK_SWGPU_L2ALIAS");
++      mode = e && e[0] >= '0' && e[0] <= '3' ? e[0] - '0' : 2;
++   }
++   if (mode == 0)
++      return;
++
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
++   const uint32_t subc = nvk_cmd_buffer_last_subchannel(cmd);
++   __push_immd(p, subc, NV906F_SET_REFERENCE, 0);
++   if (mode != 3) {
++      __push_mthd(p, subc, NVC86F_MEM_OP_D);
++      P_INLINE_DATA(p, 0x10u << 27);   /* NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY */
++   }
++   if (mode >= 2) {
++      __push_mthd(p, subc, NVC86F_MEM_OP_D);
++      P_NVC86F_MEM_OP_D(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
++   }
++}
++
+ static void
+ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+                                 const VkDependencyInfo *dep)
+ {
++   const struct nvk_physical_device *pdev =
++      nvk_device_physical(nvk_cmd_buffer_device(cmd));
++   bool flushed = false;
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+       const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
+       if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+           bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+          VK_FROM_HANDLE(nvk_image, image, bar->image);
++
++         if (pdev->info.cls_eng3d == MAXWELL_B &&
++             image->planes[0].va != NULL && !flushed) {
++            nvk_cmd_l2_new_image(cmd);
++            flushed = true;
++         }
++
+          /*
+           * zcull hardware kills the context if we try to LOAD_ZCULL on garbage
+           * data. Handle this by initializing the zcull data to zero.
+@@ -1368,6 +1433,26 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
     }
  
     case NVK_CBUF_TYPE_UBO_DESC: {
@@ -293,7 +444,7 @@ index 2261c84..a655488 100644
  
  struct nvk_compute_state {
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 3fbd54f..9907763 100644
+index 3fbd54f..dcc7e3a 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -140,6 +140,34 @@ nvk_mme_select_cb0(struct mme_builder *b)
@@ -331,7 +482,7 @@ index 3fbd54f..9907763 100644
  VkResult
  nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
  {
-@@ -153,6 +181,20 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -153,6 +181,28 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
        .engine_id = 0,
     });
  
@@ -344,6 +495,14 @@ index 3fbd54f..9907763 100644
 +    */
 +   P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK_WITH_FILTER);
 +
++   /* switchgpu: NVK also expects every scratch value it does not set here to
++    * start as 0. STATISTICS_COUNTER_STATE held garbage, which went straight
++    * into SET_STATISTICS_COUNTER: GR stopped with DATA_ERROR on 0x0d68 at the
++    * first pipeline statistics or transform feedback query.
++    */
++   for (uint32_t i = 0; i < NVK_MME_NUM_SCRATCH; i++)
++      P_IMMD_WORD(p, NV9097, SET_MME_SHADOW_SCRATCH(i), 0);
++
 +#ifdef _WIN32
 +   if (pdev->info.cls_eng3d == MAXWELL_B && nvk_swr_tc_mode() == 1)
 +      __push_immd(p, SUBC_NV9097, SWR_TILED_CACHE_ENABLE, 0);
@@ -352,7 +511,7 @@ index 3fbd54f..9907763 100644
     for (uint32_t mme = 0, mme_pos = 0; mme < NVK_MME_COUNT; mme++) {
        size_t size;
        uint32_t *dw = nvk_build_mme(&pdev->info, mme, &size);
-@@ -426,6 +468,22 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -426,6 +476,22 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
        .vtg_primitives_out_enable = false,
     });
  
@@ -375,7 +534,7 @@ index 3fbd54f..9907763 100644
     P_IMMD(p, NV9097, SET_POINT_SIZE, fui(1.0));
     P_IMMD(p, NV9097, SET_ATTRIBUTE_POINT_SIZE, { .enable = ENABLE_TRUE });
  
-@@ -678,8 +736,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -678,8 +744,18 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     P_NV9097_SET_MME_SHADOW_SCRATCH(p, NVK_MME_SCRATCH_ZERO_ADDR_LO, zero_addr);
  
     /* We leave CB0 selected by default */
@@ -394,7 +553,7 @@ index 3fbd54f..9907763 100644
  
     /* Bind CB0 to all shader groups */
     for (uint32_t group = 0; group < 5; group++) {
-@@ -738,11 +806,129 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
+@@ -738,11 +814,129 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
     BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
  }
  
@@ -524,7 +683,7 @@ index 3fbd54f..9907763 100644
     const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
-@@ -812,6 +998,10 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
+@@ -812,6 +1006,10 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
     }
  
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -535,7 +694,7 @@ index 3fbd54f..9907763 100644
  
     if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
         (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
-@@ -884,6 +1074,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
+@@ -884,6 +1082,9 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
  
     /* We need to keep the flush_root callback */
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -545,7 +704,22 @@ index 3fbd54f..9907763 100644
  
     cmd->state.gfx.shaders_dirty = ~0;
  }
-@@ -1178,6 +1371,9 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1152,6 +1353,14 @@ nvk_get_zcull_plane(struct nvk_rendering_state *render) {
+    return NULL;
+ }
+ 
++/* switchgpu tests only: another Z direction or format from the environment. */
++static uint32_t
++nvk_swgpu_zcull_test(const char *name, uint32_t normal)
++{
++   const char *v = getenv(name);
++   return v && *v ? (uint32_t)atoi(v) : normal;
++}
++
+ static uint32_t
+ nvk_vk_format_to_zcull_format(VkFormat format) {
+    switch (format) {
+@@ -1178,6 +1387,9 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     struct nvk_rendering_state *render = &cmd->state.gfx.render;
  
     memset(render, 0, sizeof(*render));
@@ -555,7 +729,31 @@ index 3fbd54f..9907763 100644
  
     render->flags = pRenderingInfo->flags;
     render->area = pRenderingInfo->renderArea;
-@@ -4385,15 +4581,29 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -1564,12 +1776,19 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       });
+ 
+       VkFormat fmt = render->depth_att.iview->vk.format;
++      const uint32_t zdir =
++         zcull_plane == NULL &&
++         pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth < 0.5f ?
++         NV9097_SET_ZCULL_DIR_FORMAT_ZDIR_GREATER :
++         NV9097_SET_ZCULL_DIR_FORMAT_ZDIR_LESS;
+       P_IMMD(p, NV9097, SET_ZCULL_DIR_FORMAT, {
+-         /* I've tried a variety of depthCompareOp values and depth clear
+-          * values, but the blob seems to always use ZDIR_LESS
++         /* Measured on GM20B: with ZDIR_LESS nothing is culled when nearer is
++          * greater (reversed Z).  A region that starts with a clear in the
++          * near half of the range is such a pass.  Regions with storage are
++          * also loaded in passes without a clear value, so they keep LESS.
+           */
+-         .zdir = ZDIR_LESS,
+-         .zformat = nvk_vk_format_to_zcull_format(fmt),
++         .zdir = nvk_swgpu_zcull_test("NVK_SWGPU_ZCULL_DIR", zdir),
++         .zformat = nvk_swgpu_zcull_test("NVK_SWGPU_ZCULL_FMT", nvk_vk_format_to_zcull_format(fmt)),
+       });
+ 
+       P_0INC(p, NV9297, SET_ZCULL_SUBREGION_ALLOCATION);
+@@ -4385,15 +4604,29 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
        group->dirty &= ~rebind;
     }
  
@@ -585,7 +783,7 @@ index 3fbd54f..9907763 100644
     }
  }
  
-@@ -4404,6 +4614,10 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+@@ -4404,6 +4637,10 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
     nvk_cmd_flush_gfx_dynamic_state(cmd);
     nvk_cmd_flush_gfx_shaders(cmd);
     nvk_cmd_flush_gfx_cbufs(cmd);
@@ -596,7 +794,7 @@ index 3fbd54f..9907763 100644
  
     if (NAK_CAN_PRINTF)
        nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
-@@ -4904,6 +5118,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -4904,6 +5141,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
     if (unlikely(!vertexCount || !instanceCount))
        return;
  
@@ -606,7 +804,7 @@ index 3fbd54f..9907763 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-@@ -4931,6 +5148,13 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+@@ -4931,6 +5171,13 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
     nvk_cmd_flush_gfx_state(cmd);
  
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
@@ -620,7 +818,7 @@ index 3fbd54f..9907763 100644
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
        P_INLINE_DATA(p, draw_index);
-@@ -5082,6 +5306,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+@@ -5082,6 +5329,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
     if (unlikely(!indexCount || !instanceCount))
        return;
  
@@ -630,7 +828,7 @@ index 3fbd54f..9907763 100644
     nvk_cmd_flush_gfx_state(cmd);
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
-@@ -5113,6 +5340,12 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+@@ -5113,6 +5363,12 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
        const uint32_t vertex_offset =
           pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
@@ -643,6 +841,19 @@ index 3fbd54f..9907763 100644
  
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED));
+@@ -5550,6 +5806,12 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+ 
++   /* switchgpu: DXVK passes 0 for DrawAuto from a buffer that never was a
++    * stream output target. GR stops with DATA_ERROR on SET_DRAW_AUTO_STRIDE.
++    */
++   if (vertexStride == 0)
++      return;
++
+    if (unlikely(!instanceCount))
+       return;
+ 
 diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
 index 108b903..0d67c77 100644
 --- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
@@ -673,10 +884,19 @@ index 4bb5e1d..b05f5d9 100644
  static VkResult
  nvk_descriptor_table_grow_locked(struct nvk_device *dev,
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
-index 40decf9..4403840 100644
+index 40decf9..ac4b0e1 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
-@@ -261,7 +261,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -257,11 +257,18 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+       if (result != VK_SUCCESS)
+          goto fail_init;
+ 
++      {
++         const char *eng = pdev->vk.instance->app_info.engine_name;
++         dev->nvkmd->swgpu_dxvk = eng != NULL && strcmp(eng, "DXVK") == 0;
++      }
++
+       vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));
        dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
  
        dev->vk.get_timestamp = nvk_device_get_timestamp;
@@ -702,7 +922,7 @@ index 5359e66..67cdc51 100644
  
     struct nvk_upload_queue upload;
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
-index c035c47..3da430c 100644
+index c035c47..6f6ea85 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
 @@ -11,9 +11,12 @@
@@ -786,15 +1006,15 @@ index c035c47..3da430c 100644
 +   /* switchgpu W1/W2: only the WSI readback buffer gets a cacheable CPU
 +    * mapping. Zink read back stale pixels from cached staging memory in
 +    * about half of the runs (W2 soak), so other HOST_CACHED allocations
-+    * stay write-combined as before W1. SWGPU_CACHED=all caches them too
-+    * (diagnostics). */
++    * stay write-combined as before W1. SWGPU_CACHED=all caches them too,
++    * for DXVK's devices only (child programs inherit the variable). */
 +   if (flags & NVKMD_MEM_CLIENT_NONCOHERENT) {
 +      static int cache_all = -1;
 +      if (cache_all < 0) {
 +         const char *e = getenv("SWGPU_CACHED");
 +         cache_all = e != NULL && strcmp(e, "all") == 0;
 +      }
-+      if (!cache_all &&
++      if (!(cache_all && dev->nvkmd->swgpu_dxvk) &&
 +          vk_find_struct_const(pAllocateInfo->pNext,
 +                               WSI_MEMORY_ALLOCATE_INFO_MESA) == NULL)
 +         flags &= ~NVKMD_MEM_CLIENT_NONCOHERENT;
@@ -896,7 +1116,7 @@ index 7307884..1bc3578 100644
  nvk_format_supports_atomics(const struct nvk_physical_device *pdev,
                              enum pipe_format p_format)
 diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
-index 0288a08..2f512f0 100644
+index 0288a08..7cd02ad 100644
 --- a/src/nouveau/vulkan/nvk_image.c
 +++ b/src/nouveau/vulkan/nvk_image.c
 @@ -590,6 +590,14 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
@@ -927,6 +1147,27 @@ index 0288a08..2f512f0 100644
           return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
                            "unsupported VkExternalMemoryHandleTypeFlagBits: %s ",
                             vk_ExternalMemoryHandleTypeFlagBits_to_str(external_info->handleType));
+@@ -1208,6 +1222,20 @@ nvk_image_plane_alloc_va(struct nvk_device *dev,
+       enum nvkmd_va_flags va_flags = 0;
+       if (sparse_resident)
+          va_flags |= NVKMD_VA_SPARSE;
++#ifdef _WIN32
++      /* switchgpu: block-compressed textures that OpenGL (Zink) uploads show
++       * old data now and then when they go through GM20B's L2 cache; no flush
++       * helps. Other formats are fine. NVK_SWR_BC_L2=1 (test) lets them.
++       * DXVK's devices keep the L2: they were tested with it. */
++      static int bc_l2 = -1;
++      if (bc_l2 < 0) {
++         const char *e = getenv("NVK_SWR_BC_L2");
++         bc_l2 = e != NULL && e[0] == '1';
++      }
++      if (!bc_l2 && !dev->nvkmd->swgpu_dxvk &&
++          util_format_is_compressed(plane->nil.format.p_format))
++         va_flags |= NVKMD_VA_NO_L2;
++#endif
+ 
+       const uint64_t va_align_B = plane->plane_align_B;
+       const uint64_t va_size_B = align64(plane->nil.size_B, va_align_B);
 diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
 index ce217ce..8d6dc0e 100644
 --- a/src/nouveau/vulkan/nvk_instance.c
@@ -1209,7 +1450,7 @@ index 00b1f30..35a676d 100644
        ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
     }
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
-index c66a394..20b4671 100644
+index c66a394..26d71f9 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -20,6 +20,9 @@
@@ -1232,7 +1473,20 @@ index c66a394..20b4671 100644
  
  #include "nv_push.h"
  #include "cl90c0.h"
-@@ -145,6 +150,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -108,6 +113,12 @@ nvk_has_astc(const struct nv_device_info *info)
+    return info->type == NV_DEVICE_TYPE_SOC && info->cls_eng3d >= KEPLER_C;
+ }
+ 
++#ifdef _WIN32
++#define NVK_SWGPU_DB_MIN TURING_A
++#else
++#define NVK_SWGPU_DB_MIN MAXWELL_A
++#endif
++
+ static void
+ nvk_get_device_extensions(const struct nvk_instance *instance,
+                           const struct nv_device_info *info,
+@@ -145,6 +156,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .KHR_external_fence_fd = true,
        .KHR_external_memory = true,
        .KHR_external_memory_fd = true,
@@ -1242,7 +1496,7 @@ index c66a394..20b4671 100644
        .KHR_external_semaphore = true,
        .KHR_external_semaphore_fd = true,
        .KHR_format_feature_flags2 = true,
-@@ -177,7 +185,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -177,7 +191,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .KHR_pipeline_binary = true,
        .KHR_pipeline_executable_properties = true,
        .KHR_pipeline_library = true,
@@ -1251,7 +1505,18 @@ index c66a394..20b4671 100644
        .KHR_present_id = true,
        .KHR_present_id2 = true,
        .KHR_present_wait = true,
-@@ -285,7 +293,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -244,7 +258,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .EXT_depth_clip_control = true,
+       .EXT_depth_clip_enable = true,
+       .EXT_depth_range_unrestricted = info->cls_eng3d >= VOLTA_A,
+-      .EXT_descriptor_buffer = info->cls_eng3d >= MAXWELL_A,
++      /* switchgpu: descriptor buffers stop the GPU on GM20B (Zink's "db"
++       * mode): not offered before Turing */
++      .EXT_descriptor_buffer = info->cls_eng3d >= NVK_SWGPU_DB_MIN,
+       .EXT_descriptor_indexing = true,
+       .EXT_device_generated_commands = info->cls_eng3d >= MAXWELL_B,
+       .EXT_discard_rectangles = true,
+@@ -285,7 +301,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .EXT_pipeline_robustness = true,
        .EXT_physical_device_drm = true,
        .EXT_post_depth_coverage = info->cls_eng3d >= MAXWELL_B,
@@ -1260,7 +1525,7 @@ index c66a394..20b4671 100644
        .EXT_present_timing = true,
  #endif
        .EXT_primitive_restart_index = true,
-@@ -336,8 +344,10 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+@@ -336,8 +352,10 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
        .NV_shader_atomic_float16_vector = info->cls_eng3d >= TURING_A,
        .NV_shader_sm_builtins = true,
        .NVX_image_view_handle = info->cls_eng3d >= MAXWELL_A, /* needs true bindless descriptors */
@@ -1271,7 +1536,25 @@ index c66a394..20b4671 100644
        .VALVE_mutable_descriptor_type = true,
     };
  }
-@@ -714,7 +724,7 @@ nvk_get_device_features(const struct nv_device_info *info,
+@@ -640,14 +658,14 @@ nvk_get_device_features(const struct nv_device_info *info,
+       .depthClipEnable = true,
+ 
+       /* VK_EXT_descriptor_buffer */
+-      .descriptorBuffer = info->cls_eng3d >= MAXWELL_A,
++      .descriptorBuffer = info->cls_eng3d >= NVK_SWGPU_DB_MIN,
+       /*
+        * CaptureReplay is disabled until we fix
+        * https://gitlab.freedesktop.org/mesa/mesa/-/issues/14518
+        */
+       .descriptorBufferCaptureReplay = false, /* info->cls_eng3d >= MAXWELL_A, */
+-      .descriptorBufferImageLayoutIgnored = info->cls_eng3d >= MAXWELL_A,
+-      .descriptorBufferPushDescriptors = info->cls_eng3d >= MAXWELL_A,
++      .descriptorBufferImageLayoutIgnored = info->cls_eng3d >= NVK_SWGPU_DB_MIN,
++      .descriptorBufferPushDescriptors = info->cls_eng3d >= NVK_SWGPU_DB_MIN,
+ 
+       /* VK_EXT_device_generated_commands
+        *
+@@ -714,7 +732,7 @@ nvk_get_device_features(const struct nv_device_info *info,
        /* VK_EXT_image_sliced_view_of_3d */
        .imageSlicedViewOf3D = true,
  
@@ -1280,7 +1563,7 @@ index c66a394..20b4671 100644
        /* VK_KHR_swapchain_maintenance1 */
        .swapchainMaintenance1 = true,
  #endif
-@@ -831,7 +841,7 @@ nvk_get_device_features(const struct nv_device_info *info,
+@@ -831,7 +849,7 @@ nvk_get_device_features(const struct nv_device_info *info,
        /* VK_NV_shader_sm_builtins */
        .shaderSMBuiltins = true,
  
@@ -1289,7 +1572,20 @@ index c66a394..20b4671 100644
        /* VK_KHR_present_id2 */
        .presentId2 = true,
  
-@@ -1473,6 +1483,10 @@ nvk_physical_device_init_pipeline_cache(struct nvk_physical_device *pdev)
+@@ -984,7 +1002,12 @@ nvk_get_device_properties(const struct nvk_instance *instance,
+       .maxSampleMaskWords = 1,
+       .timestampComputeAndGraphics = true,
+       /* FIXME: Is timestamp period actually 1? */
++#ifdef _WIN32
++      /* Tegra's PTIMER runs from 19.2 MHz but counts as if it were 31.25 MHz */
++      .timestampPeriod = info->cls_eng3d == MAXWELL_B ? 31.25f / 19.2f : 1.0f,
++#else
+       .timestampPeriod = 1.0f,
++#endif
+       .maxClipDistances = 8,
+       .maxCullDistances = 8,
+       .maxCombinedClipAndCullDistances = 8,
+@@ -1473,6 +1496,10 @@ nvk_physical_device_init_pipeline_cache(struct nvk_physical_device *pdev)
     memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
     memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
  
@@ -1300,7 +1596,7 @@ index c66a394..20b4671 100644
  #ifdef ENABLE_SHADER_CACHE
     char renderer[10];
     ASSERTED int len = snprintf(renderer, sizeof(renderer), "nvk_%04x",
-@@ -1514,6 +1528,8 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
+@@ -1514,6 +1541,8 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
        vk_loge(VK_LOG_OBJS(pdev), "Failed to query available system memory");
        return 0;
     }
@@ -1309,7 +1605,7 @@ index c66a394..20b4671 100644
  
     return ROUND_DOWN_TO(sysmem_size_B, 1 << 20);
  }
-@@ -1548,7 +1564,16 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1548,7 +1577,16 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        goto fail_nvkmd;
     }
  
@@ -1327,7 +1623,7 @@ index c66a394..20b4671 100644
         !debug_get_bool_option("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", false)) {
  #ifdef NDEBUG
        result = VK_ERROR_INCOMPATIBLE_DRIVER;
-@@ -1588,10 +1613,22 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1588,10 +1626,22 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
     struct vk_features supported_features;
     nvk_get_device_features(&nvkmd->dev_info, &supported_extensions,
                             &supported_features);
@@ -1350,7 +1646,7 @@ index c66a394..20b4671 100644
     if (nvkmd->drm.render_dev) {
        properties.drmHasRender = true;
        properties.drmRenderMajor = major(nvkmd->drm.render_dev);
-@@ -1603,6 +1640,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1603,6 +1653,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        properties.drmPrimaryMajor = major(nvkmd->drm.primary_dev);
        properties.drmPrimaryMinor = minor(nvkmd->drm.primary_dev);
     }
@@ -1358,7 +1654,7 @@ index c66a394..20b4671 100644
  
     result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                      &supported_extensions,
-@@ -1632,6 +1670,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1632,6 +1683,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
                           "Failed to query total system memory");
        goto fail_disk_cache;
     }
@@ -1367,7 +1663,7 @@ index c66a394..20b4671 100644
  
     if (pdev->info.vram_size_B > 0) {
        uint32_t vram_heap_idx = pdev->mem_heap_count++;
-@@ -1717,7 +1757,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -1717,7 +1770,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
        .queue_flags = VK_QUEUE_GRAPHICS_BIT |
                       VK_QUEUE_COMPUTE_BIT |
                       VK_QUEUE_TRANSFER_BIT |
@@ -1391,10 +1687,10 @@ index 69cbe03..774729d 100644
  #endif
  
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 0b543a6..e70cb62 100644
+index 0b543a6..b804180 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
-@@ -13,8 +13,10 @@
+@@ -13,10 +13,15 @@
  #include "nv_push.h"
  
  #include "nv_push_cl9039.h"
@@ -1404,8 +1700,61 @@ index 0b543a6..e70cb62 100644
 +#include "nv_push_cla097.h"
  #include "nv_push_cla0c0.h"
  #include "cla1c0.h"
++#include "clb197.h"
++#include "nv_push_cl906f.h"
++#include "nv_push_clc86f.h"
  #include "nv_push_clc3c0.h"
-@@ -362,6 +364,48 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+ #include "nv_push_clc397.h"
+ 
+@@ -319,6 +324,47 @@ nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
+    return result;
+ }
+ 
++#ifdef _WIN32
++/* switchgpu: the GPU L2 does not snoop the CPU, nothing writes it back at the
++ * end of a submission, and it does not keep the plain and the tiled mapping of
++ * one piece of memory in step. So the CPU read old query results, and small
++ * textures showed what was in the memory before (seen with Zink). Write it
++ * back and drop it before the first command buffer, write it back after the
++ * last one. NVK_SWR_L2SYNC: bit 0 = after, bit 1 = before. The default is 3,
++ * and 0 for DXVK's devices, which do what they need with barriers and were
++ * tested that way. */
++static VkResult
++nvk_queue_l2_sync(struct nvk_queue *queue, bool before)
++{
++   struct nvk_device *dev = nvk_queue_device(queue);
++   static int env = -2;
++   if (env == -2) {
++      const char *e = getenv("NVK_SWR_L2SYNC");
++      env = e != NULL && e[0] >= '0' && e[0] <= '3' ? e[0] - '0' : -1;
++   }
++   const int mode = env >= 0 ? env : dev->nvkmd->swgpu_dxvk ? 0 : 3;
++   if (!(mode & (before ? 2 : 1)) ||
++       nvk_device_physical(dev)->info.cls_eng3d != MAXWELL_B)
++      return VK_SUCCESS;
++
++   uint32_t data[8];
++   struct nv_push push;
++   nv_push_init(&push, data, 8, nvk_queue_subchannels_from_engines(queue->engines));
++   struct nv_push *p = &push;
++   const uint32_t subc =
++      (queue->engines & NVKMD_ENGINE_3D) ? SUBC_NV9097 :
++      (queue->engines & NVKMD_ENGINE_COMPUTE) ? SUBC_NVA0C0 : SUBC_NV90B5;
++   __push_immd(p, subc, NV906F_SET_REFERENCE, 0);   /* wait for idle */
++   __push_mthd(p, subc, NVC86F_MEM_OP_D);
++   P_INLINE_DATA(p, 0x10u << 27);   /* NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY */
++   if (before) {
++      __push_mthd(p, subc, NVC86F_MEM_OP_D);
++      P_INLINE_DATA(p, 0x0eu << 27);   /* L2_SYSMEM_INVALIDATE */
++   }
++   return nvk_queue_push(queue, p);
++}
++#endif
++
+ static VkResult
+ nvk_queue_submit_exec(struct nvk_queue *queue,
+                       struct vk_queue_submit *submit)
+@@ -362,6 +408,57 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     if (result != VK_SUCCESS)
        return result;
  
@@ -1451,9 +1800,42 @@ index 0b543a6..e70cb62 100644
 +      }
 +   }
 +
++#ifdef _WIN32
++   const bool l2_sync = submit->command_buffer_count > 0;
++   if (l2_sync) {
++      result = nvk_queue_l2_sync(queue, true);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++#endif
++
     for (unsigned i = 0; i < submit->command_buffer_count; i++) {
        struct nvk_cmd_buffer *cmd =
           container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+@@ -370,6 +467,14 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+          return result;
+    }
+ 
++#ifdef _WIN32
++   if (l2_sync) {
++      result = nvk_queue_l2_sync(queue, false);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++#endif
++
+    result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
+                              submit->signal_count, submit->signals);
+    if (result != VK_SUCCESS)
+@@ -426,7 +531,7 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+    VkResult result;
+ 
+-   uint32_t push_data[4096 + 1024];
++   uint32_t push_data[4096 + 2048];
+    struct nv_push push;
+    nv_push_init(&push, push_data, ARRAY_SIZE(push_data),
+                 nvk_queue_subchannels_from_engines(queue->engines));
 diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
 index f0680fb..ad0a296 100644
 --- a/src/nouveau/vulkan/nvk_shader.c
@@ -1637,7 +2019,7 @@ index 3dacb0a..50c9863 100644
        util_flush_inval_range(map + offset_B, range_B);
     } else {
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 06f602f..6a4514a 100644
+index 06f602f..a9b48f2 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
 @@ -55,6 +55,11 @@ enum nvkmd_mem_flags {
@@ -1652,7 +2034,17 @@ index 06f602f..6a4514a 100644
  };
  
  #define NVKMD_MEM_PLACEMENT_FLAGS \
-@@ -150,6 +155,10 @@ struct nvkmd_pdev {
+@@ -93,6 +98,9 @@ enum nvkmd_va_flags {
+     * Alignment requirements for GART-only are lower.
+     */
+    NVKMD_VA_GART = 1 << 3,
++
++   /** switchgpu: GPU accesses through this VA bypass the L2 cache */
++   NVKMD_VA_NO_L2 = 1 << 4,
+ };
+ 
+ enum nvkmd_engines {
+@@ -150,6 +158,10 @@ struct nvkmd_pdev {
      */
     uint32_t bind_align_B;
  
@@ -1663,12 +2055,23 @@ index 06f602f..6a4514a 100644
     struct {
        dev_t render_dev;
        dev_t primary_dev;
+@@ -205,6 +217,10 @@ struct nvkmd_dev {
+ 
+    struct list_head mems;
+    simple_mtx_t mems_mutex;
++
++   /* switchgpu: made by DXVK, which gets the driver's Direct3D settings
++    * (GPU L2 on, cached readback memory). */
++   bool swgpu_dxvk;
+ };
+ 
+ struct nvkmd_mem_ops {
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
 new file mode 100644
-index 0000000..2b70dad
+index 0000000..dcc0167
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/nvkmd_swgpu.c
-@@ -0,0 +1,1848 @@
+@@ -0,0 +1,1873 @@
 +/*
 + * nvkmd backend for the Windows switchgpu driver (Nintendo Switch, GM20B).
 + * SPDX-License-Identifier: MIT
@@ -1683,6 +2086,7 @@ index 0000000..2b70dad
 + */
 +#include "nvkmd_swgpu.h"
 +#include "swgpu_shader_store.h"
++#include "util/u_debug.h"
 +#include "util/cache_ops.h"
 +
 +#include "util/os_misc.h"
@@ -2061,6 +2465,7 @@ index 0000000..2b70dad
 +         .sm_arch = 53, .resident = 1, .page_size = 4096, .va_start = 1ull << 32, .va_end = 1ull << 39,
 +         .mem_total = 1280ull << 20, .timestamp = GetTickCount64() * 1000000ull,
 +         .cls_3d = 0xb197, .cls_compute = 0xb1c0, .cls_copy = 0xb0b5, .cls_2d = 0x902d, .cls_m2mf = 0xa140,
++         .zcull_aliquots = 0x1000, .zcull_ctx_bytes = 0x10000,
 +      };
 +      return true;
 +   case SWGPU_IOCTL_H3_MEM_ALLOC: {
@@ -2640,7 +3045,22 @@ index 0000000..2b70dad
 +   di->max_smem_per_wg_kB = 48;
 +   di->sm_smem_sizes_kB[0] = 64;
 +   di->sm_smem_size_count = 1;
-+   di->has_zcull_info = false;
++   /* Z cull: numbers of nvgpu's gm20b_gr_get_zcull_info() for 1 GPC with 4 banks. NVK_SWGPU_ZCULL=0 = off. */
++   if (info.zcull_aliquots != 0 && debug_get_bool_option("NVK_SWGPU_ZCULL", true)) {
++      di->zcull_info = (struct nv_zcull_device_info) {
++         .width_align_pixels = info.tpc_count * 16,
++         .height_align_pixels = 32,
++         .pixel_squares_by_aliquots = 4 * 16 * 16,
++         .aliquot_total = info.zcull_aliquots,
++         .zcull_region_byte_multiplier = 0x20,
++         .zcull_region_header_size = 0x20,
++         .zcull_subregion_header_size = 0xc0,
++         .subregion_count = 16,
++         .subregion_width_align_pixels = info.tpc_count * 0x10,
++         .subregion_height_align_pixels = 0x40,
++      };
++      di->has_zcull_info = true;
++   }
 +
 +   pdev->base.sysmem_limit_B = info.mem_total;   /* the driver's IOVA window */
 +
@@ -2778,23 +3198,30 @@ index 0000000..2b70dad
 +
 +/* ---- VM_BIND ------------------------------------------------------------- */
 +
-+/* W8b3 flicker test: NVK_SWR_VOL=1 maps everything of this process volatile
-+ * (GPU L2 uncached). Older drivers mask the bit off. */
++/* Which mappings bypass the GPU's L2 cache. It does not snoop the CPU, and a
++ * flush at the end of a submission is not finished when the fence is, so the
++ * CPU now and then read old query results. Therefore plain (not tiled)
++ * mappings bypass it; that costs nothing measurable, bypassing it for the
++ * tiled images as well makes drawing up to 1.6 times slower. DXVK's devices
++ * keep the L2 for everything, they were tested that way.
++ * NVK_SWR_VOL (test): 0 = nothing, 1 = everything, 2 = plain mappings.
++ * Older drivers mask the bit off. */
 +static bool
-+swgpu_l2_volatile(void)
++swgpu_l2_volatile(struct nvkmd_swgpu_dev *dev, uint32_t kind)
 +{
-+   static int v = -1;
-+   if (v < 0) {
++   static int env = -2;
++   if (env == -2) {
 +      const char *e = getenv("NVK_SWR_VOL");
-+      v = e != NULL && e[0] == '1';
++      env = e != NULL && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : -1;
 +   }
-+   return v;
++   const int v = env >= 0 ? env : dev->base.swgpu_dxvk ? 0 : 2;
++   return v == 1 || (v == 2 && kind == 0);
 +}
 +
 +static VkResult
 +swgpu_vm_bind(struct nvkmd_swgpu_dev *dev, struct vk_object_base *log_obj,
 +              uint32_t op, uint32_t mem_handle, uint64_t va, uint64_t size,
-+              uint64_t mem_offset, uint32_t kind)
++              uint64_t mem_offset, uint32_t kind, bool no_l2)
 +{
 +   struct swgpu_h3_vm_bind *b = calloc(1, sizeof(*b));
 +   if (b == NULL)
@@ -2804,7 +3231,7 @@ index 0000000..2b70dad
 +   b->ops[0] = (struct swgpu_h3_bind_op) {
 +      .op = op, .mem_handle = mem_handle, .va = va, .size = size,
 +      .mem_offset = mem_offset,
-+      .pte_kind = kind | (swgpu_l2_volatile() ? SWGPU_H3_PTE_VOLATILE : 0),
++      .pte_kind = kind | (no_l2 || swgpu_l2_volatile(dev, kind) ? SWGPU_H3_PTE_VOLATILE : 0),
 +   };
 +   bool ok = false;
 +   DWORD err = 0;
@@ -2900,7 +3327,7 @@ index 0000000..2b70dad
 +{
 +   struct nvkmd_swgpu_dev *dev = nvkmd_swgpu_dev(_va->dev);
 +   struct nvkmd_swgpu_va *va = nvkmd_swgpu_va(_va);
-+   VkResult r = swgpu_vm_bind(dev, NULL, SWGPU_H3_BIND_UNMAP, 0, va->base.addr, va->base.size_B, 0, 0);
++   VkResult r = swgpu_vm_bind(dev, NULL, SWGPU_H3_BIND_UNMAP, 0, va->base.addr, va->base.size_B, 0, 0, false);
 +   if (r == VK_SUCCESS) {   /* if unbinding fails, leak the range */
 +      simple_mtx_lock(&dev->heap_mutex);
 +      if (va->base.flags & (NVKMD_VA_REPLAY | NVKMD_VA_ALLOC_FIXED))
@@ -2920,7 +3347,8 @@ index 0000000..2b70dad
 +   struct nvkmd_swgpu_dev *dev = nvkmd_swgpu_dev(_va->dev);
 +   struct nvkmd_swgpu_mem *mem = nvkmd_swgpu_mem(_mem);
 +   return swgpu_vm_bind(dev, log_obj, SWGPU_H3_BIND_MAP, mem->handle,
-+                        _va->addr + va_offset_B, range_B, mem_offset_B, _va->pte_kind);
++                        _va->addr + va_offset_B, range_B, mem_offset_B, _va->pte_kind,
++                        (_va->flags & NVKMD_VA_NO_L2) != 0);
 +}
 +
 +static VkResult
@@ -2928,7 +3356,7 @@ index 0000000..2b70dad
 +                      uint64_t va_offset_B, uint64_t range_B)
 +{
 +   struct nvkmd_swgpu_dev *dev = nvkmd_swgpu_dev(_va->dev);
-+   return swgpu_vm_bind(dev, log_obj, SWGPU_H3_BIND_UNMAP, 0, _va->addr + va_offset_B, range_B, 0, 0);
++   return swgpu_vm_bind(dev, log_obj, SWGPU_H3_BIND_UNMAP, 0, _va->addr + va_offset_B, range_B, 0, 0, false);
 +}
 +
 +/* ---- memory -------------------------------------------------------------- */
@@ -4250,10 +4678,10 @@ index 0000000..320db0d
 +#endif
 diff --git a/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h
 new file mode 100644
-index 0000000..c6882fb
+index 0000000..693fe03
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/swgpu/swgpu_uapi.h
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,188 @@
 +/* switchgpu user interface for H3 (0.19.0): the GM20B "kernel mode driver"
 + * calls that Mesa NVK's nvkmd backend (nvkmd/swgpu) needs.
 + *
@@ -4323,7 +4751,9 @@ index 0000000..c6882fb
 +   uint64_t mem_total;             /* bytes the driver may hand out */
 +   uint64_t timestamp;             /* PTIMER ns, or 0 if the GPU is off */
 +   uint32_t cls_3d, cls_compute, cls_copy, cls_2d, cls_m2mf;
-+   uint32_t reserved[7];
++   uint32_t zcull_aliquots;        /* driver 0.23.21: Z cull RAM size; 0 = do not use Z cull */
++   uint32_t zcull_ctx_bytes;
++   uint32_t reserved[5];
 +};
 +
 +struct swgpu_h3_mem_alloc {        /* in/out */
@@ -4733,10 +5163,66 @@ index cfb921d..d02adae 100644
  
  VkResult
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index 0622857..359ef01 100644
+index 0622857..9a7d423 100644
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
-@@ -823,6 +823,68 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+@@ -108,6 +108,13 @@ struct wsi_win32_swapchain {
+    VkResult                     status;
+    VkExtent2D                 extent;
+    HWND wnd;
++   /* switchgpu: a thread waits for the GPU and paints the window, so that the
++    * program can go on with its next image. queue[] holds image indices. */
++   HANDLE paint_thread;
++   struct u_cnd_monotonic paint_cond;
++   uint32_t queue[16];
++   uint32_t queue_head, queue_count;
++   bool paint_quit;
+    HDC chain_dc;
+    struct wsi_win32_image     images[0];
+ };
+@@ -403,6 +410,12 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+ static const VkPresentModeKHR present_modes_gdi[] = {
+    VK_PRESENT_MODE_FIFO_KHR,
+ };
++/* switchgpu: the paint thread shows every image in order and never waits for
++ * the screen, so a program may ask for "no vsync" too. */
++static const VkPresentModeKHR present_modes_paint[] = {
++   VK_PRESENT_MODE_FIFO_KHR,
++   VK_PRESENT_MODE_IMMEDIATE_KHR,
++};
+ static const VkPresentModeKHR present_modes_dxgi[] = {
+    VK_PRESENT_MODE_IMMEDIATE_KHR,
+    VK_PRESENT_MODE_MAILBOX_KHR,
+@@ -417,7 +430,10 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
+ {
+    const VkPresentModeKHR *array;
+    size_t array_size;
+-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
++   if (wsi_device->win32_no_dxgi) {
++      array = present_modes_paint;
++      array_size = ARRAY_SIZE(present_modes_paint);
++   } else if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
+       array = present_modes_gdi;
+       array_size = ARRAY_SIZE(present_modes_gdi);
+    } else {
+@@ -625,6 +641,16 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *) drv_chain;
+ 
++   if (chain->paint_thread) {
++      mtx_lock(&chain->acquire_mutex);
++      chain->paint_quit = true;   /* after what is queued */
++      u_cnd_monotonic_broadcast(&chain->paint_cond);
++      mtx_unlock(&chain->acquire_mutex);
++      WaitForSingleObject(chain->paint_thread, INFINITE);
++      CloseHandle(chain->paint_thread);
++      u_cnd_monotonic_destroy(&chain->paint_cond);
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+@@ -823,6 +849,185 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
     return VK_SUCCESS;
  }
  
@@ -4748,6 +5234,8 @@ index 0622857..359ef01 100644
 +   SWGPU_PRESENT_NOWAIT = 2,
 +   SWGPU_PRESENT_NOCOPY = 4,
 +   SWGPU_PRESENT_NOBLT  = 8,
++   SWGPU_PRESENT_SYNC   = 16,   /* in the program's thread */
++   SWGPU_PRESENT_COPY   = 32,   /* through a DIB section, as before */
 +};
 +
 +static unsigned
@@ -4762,6 +5250,8 @@ index 0622857..359ef01 100644
 +         if (strstr(e, "nowait")) v |= SWGPU_PRESENT_NOWAIT;
 +         if (strstr(e, "nocopy")) v |= SWGPU_PRESENT_NOCOPY;
 +         if (strstr(e, "noblt"))  v |= SWGPU_PRESENT_NOBLT;
++         if (strstr(e, "sync"))   v |= SWGPU_PRESENT_SYNC;
++         if (strstr(e, "dib"))    v |= SWGPU_PRESENT_COPY;
 +      }
 +   }
 +   return v;
@@ -4802,36 +5292,33 @@ index 0622857..359ef01 100644
 +   free(a); free(b);
 +}
 +
- static VkResult
- wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
-                         uint32_t image_index,
-@@ -838,17 +900,73 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
-    if (chain->dxgi)
-       return wsi_win32_queue_present_dxgi(chain, image, damage);
- 
++static VkResult
++wsi_win32_paint(struct wsi_win32_swapchain *chain, uint32_t image_index)
++{
++   struct wsi_win32_image *image = &chain->images[image_index];
++
 +   /* CPU present on a hardware device (no DXGI/D3D12 queue, e.g. NVK on
 +    * switchgpu): the GPU render and the blit into cpu_map must be finished
 +    * before we read it. wsi_common only waits for software devices.
 +    */
 +   const unsigned pf = swgpu_present_flags();
++   const bool direct = chain->wsi->wsi->win32_no_dxgi &&
++                       !(pf & (SWGPU_PRESENT_NOCOPY | SWGPU_PRESENT_NOBLT | SWGPU_PRESENT_COPY));
 +   double t_start = (pf & SWGPU_PRESENT_STATS) ? swgpu_now_ms() : 0;
 +   if (!chain->wsi->wsi->sw && !(pf & SWGPU_PRESENT_NOWAIT)) {
 +      VkResult wr = chain->wsi->wsi->WaitForFences(chain->base.device, 1,
 +                                                    &chain->base.fences[image_index],
 +                                                    true, UINT64_MAX);
 +      if (wr != VK_SUCCESS) {
++         chain->status = wr;
 +         wsi_win32_set_image_idle(chain, image);
 +         return wr;
 +      }
 +   }
 +
-    char *ptr = (char *)image->base.cpu_map;
-    char *dptr = (char *)image->sw.ppvBits;
- 
--   for (unsigned h = 0; h < chain->extent.height; h++) {
--      memcpy(dptr, ptr, chain->extent.width * 4);
--      dptr += image->sw.bmp_row_pitch;
--      ptr += image->base.row_pitches[0];
++   char *ptr = (char *)image->base.cpu_map;
++   char *dptr = (char *)image->sw.ppvBits;
++
 +   /* The blit buffer may be HOST_CACHED without HOST_COHERENT (switchgpu
 +    * cached memory, W1): drop stale CPU cache lines before reading what the
 +    * GPU wrote. A no-op for coherent memory. */
@@ -4845,19 +5332,31 @@ index 0622857..359ef01 100644
 +   double t_waited = (pf & SWGPU_PRESENT_STATS) ? swgpu_now_ms() : 0;
 +   if ((pf & SWGPU_PRESENT_STATS) && swgpu_ps.total == 10)
 +      swgpu_present_probe(ptr, (size_t)image->base.row_pitches[0] * chain->extent.height);
-+   if (!(pf & SWGPU_PRESENT_NOCOPY)) {
++   if (direct) {
++      /* the readback buffer is ordinary cached memory: no copy in between */
++      BITMAPINFO bi = { 0 };
++      bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
++      bi.bmiHeader.biWidth = image->base.row_pitches[0] / 4;
++      bi.bmiHeader.biHeight = -(LONG)chain->extent.height;
++      bi.bmiHeader.biPlanes = 1;
++      bi.bmiHeader.biBitCount = 32;
++      bi.bmiHeader.biCompression = BI_RGB;
++      if (!SetDIBitsToDevice(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height,
++                             0, 0, 0, chain->extent.height, ptr, &bi, DIB_RGB_COLORS) &&
++          !IsWindow(chain->wnd))
++         chain->status = VK_ERROR_SURFACE_LOST_KHR;
++   } else if (!(pf & SWGPU_PRESENT_NOCOPY)) {
 +      for (unsigned h = 0; h < chain->extent.height; h++) {
 +         memcpy(dptr, ptr, chain->extent.width * 4);
 +         dptr += image->sw.bmp_row_pitch;
 +         ptr += image->base.row_pitches[0];
 +      }
-    }
--   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
++   }
 +   double t_copied = (pf & SWGPU_PRESENT_STATS) ? swgpu_now_ms() : 0;
-+   if (!(pf & SWGPU_PRESENT_NOBLT) &&
++   if (!direct && !(pf & SWGPU_PRESENT_NOBLT) &&
 +       !StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
-       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
- 
++      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
++
 +   if (pf & SWGPU_PRESENT_STATS) {
 +      double t_end = swgpu_now_ms();
 +      if (swgpu_ps.total++ >= 10) {   /* skip start-up frames */
@@ -4881,10 +5380,80 @@ index 0622857..359ef01 100644
 +      swgpu_ps.last = t_start;
 +   }
 +
-    wsi_win32_set_image_idle(chain, image);
++   wsi_win32_set_image_idle(chain, image);
++
++   return chain->status;
++}
++
++static DWORD WINAPI
++wsi_win32_paint_thread(void *arg)
++{
++   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)arg;
++   for (;;) {
++      mtx_lock(&chain->acquire_mutex);
++      while (chain->queue_count == 0 && !chain->paint_quit)
++         u_cnd_monotonic_wait(&chain->paint_cond, &chain->acquire_mutex);
++      if (chain->queue_count == 0) {
++         mtx_unlock(&chain->acquire_mutex);
++         return 0;
++      }
++      const uint32_t index = chain->queue[chain->queue_head];
++      chain->queue_head = (chain->queue_head + 1) % ARRAY_SIZE(chain->queue);
++      chain->queue_count--;
++      mtx_unlock(&chain->acquire_mutex);
++      wsi_win32_paint(chain, index);   /* gives the image back */
++   }
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -838,20 +1043,32 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
  
-    return chain->status;
-@@ -983,10 +1101,15 @@ wsi_win32_surface_create_swapchain(
+-   char *ptr = (char *)image->base.cpu_map;
+-   char *dptr = (char *)image->sw.ppvBits;
+-
+-   for (unsigned h = 0; h < chain->extent.height; h++) {
+-      memcpy(dptr, ptr, chain->extent.width * 4);
+-      dptr += image->sw.bmp_row_pitch;
+-      ptr += image->base.row_pitches[0];
++   /* SWGPU_PRESENT=sync: paint here and now, as before */
++   if (chain->wsi->wsi->win32_no_dxgi && !(swgpu_present_flags() & SWGPU_PRESENT_SYNC) &&
++       chain->base.image_count <= ARRAY_SIZE(chain->queue)) {
++      if (!chain->paint_thread && !chain->paint_quit) {
++         if (u_cnd_monotonic_init(&chain->paint_cond) == thrd_success) {
++            chain->paint_thread = CreateThread(NULL, 0, wsi_win32_paint_thread, chain, 0, NULL);
++            if (!chain->paint_thread)
++               u_cnd_monotonic_destroy(&chain->paint_cond);
++            else
++               SetThreadPriority(chain->paint_thread, THREAD_PRIORITY_ABOVE_NORMAL);
++         }
++         if (!chain->paint_thread)
++            chain->paint_quit = true;   /* do not try again */
++      }
++      if (chain->paint_thread) {
++         mtx_lock(&chain->acquire_mutex);
++         image->state = WSI_IMAGE_QUEUED;
++         chain->queue[(chain->queue_head + chain->queue_count) % ARRAY_SIZE(chain->queue)] = image_index;
++         chain->queue_count++;
++         u_cnd_monotonic_broadcast(&chain->paint_cond);
++         mtx_unlock(&chain->acquire_mutex);
++         return chain->status;
++      }
+    }
+-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+-
+-   wsi_win32_set_image_idle(chain, image);
+ 
+-   return chain->status;
++   return wsi_win32_paint(chain, image_index);
+ }
+ 
+ static VkResult
+@@ -983,10 +1200,15 @@ wsi_win32_surface_create_swapchain(
     struct wsi_base_image_params *image_params = supports_dxgi ?
        &dxgi_image_params.base : &cpu_image_params.base;
  
@@ -4900,7 +5469,7 @@ index 0622857..359ef01 100644
        u_cnd_monotonic_destroy(&chain->acquire_cond);
        mtx_destroy(&chain->acquire_mutex);
        vk_free(allocator, chain);
-@@ -1016,8 +1139,10 @@ wsi_win32_surface_create_swapchain(
+@@ -1016,8 +1238,10 @@ wsi_win32_surface_create_swapchain(
        result = wsi_win32_image_init(device, chain,
                                      create_info, allocator,
                                      &chain->images[image]);
@@ -4912,7 +5481,7 @@ index 0622857..359ef01 100644
  
        chain->base.image_count++;
     }
-@@ -1109,7 +1234,12 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+@@ -1109,7 +1333,12 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
     wsi->alloc = alloc;
     wsi->wsi = wsi_device;
  

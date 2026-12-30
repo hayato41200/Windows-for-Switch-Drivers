@@ -40,7 +40,7 @@
 #include "swgpu-blit.h"
 #include "swgpu-uapi.h"
 
-#define SWGPU_VERSION      0x00001714u   /* 0.23.20: GPU memory for all programs 768 -> 1280 MB; 0.23.19: idle slowdown off as in nouveau; clock registers of a slow copy recorded; 0.23.18: the usage counters are put back 10 s after the last read; 0.23.17: after the first wake the panel copy polls, it does not sleep again; 0.23.16: panel copy waits 500 ms, not 45 ms, before the GPU is reset; 0.23.15: usage counters only while somebody reads them; 0.23.14: GPU usage (SWGPU_IOCTL_H3_USAGE); 0.23.13: statistics once a minute (StatsMs); 0.23.12: statistics go to the registry from the 1 s timer, not on the frame path; 0.23.11: H3Wait pauses 0.5 ms on a high-resolution timer (H3WaitUs); 0.23.10: wait / L2 flush / gate / clock statistics (H3Stats), no behaviour change; 0.23.9: bind pte_kind bit 8 = volatile (L2 uncached) PTE; 0.23.8: CE copies (panel present, H1) flush L2 after completion is seen */
+#define SWGPU_VERSION      0x00001716u   /* 0.23.22: the nonstall interrupt line is switched on again after the ISR masked it, and a panel copy without it polls instead of being refused; 0.23.21: Z cull (0x500914 fields were swapped, own Z cull save area per context); 0.23.20: GPU memory for all programs 768 -> 1280 MB; 0.23.19: idle slowdown off as in nouveau; clock registers of a slow copy recorded; 0.23.18: the usage counters are put back 10 s after the last read; 0.23.17: after the first wake the panel copy polls, it does not sleep again; 0.23.16: panel copy waits 500 ms, not 45 ms, before the GPU is reset; 0.23.15: usage counters only while somebody reads them; 0.23.14: GPU usage (SWGPU_IOCTL_H3_USAGE); 0.23.13: statistics once a minute (StatsMs); 0.23.12: statistics go to the registry from the 1 s timer, not on the frame path; 0.23.11: H3Wait pauses 0.5 ms on a high-resolution timer (H3WaitUs); 0.23.10: wait / L2 flush / gate / clock statistics (H3Stats), no behaviour change; 0.23.9: bind pte_kind bit 8 = volatile (L2 uncached) PTE; 0.23.8: CE copies (panel present, H1) flush L2 after completion is seen */
 
 #define CAR_PHYS           0x60006000ull
 #define CAR_LEN            0x1000u
@@ -416,6 +416,13 @@ static BOOLEAN B3eRecordMcInterrupt(PSWGPU_DEVICE Dev, ULONG Intr0, ULONG Intr1,
     return TRUE;
 }
 
+/* 0.23.22: the ISR masks the nonstall line when it finds nothing it may ack. Up to 0.23.21 nothing
+ * switched it on again: every panel copy was then refused and switchdisplay copied with the CPU
+ * (~20 ms a frame). F2RearmIrq (swgpu-blit.inc) switches it on again. [0..5] the last mask:
+ * PMC status, PFIFO INTR_0, GR nonstall, PFIFO EN_1, PMC mask, PMC stall status. */
+static volatile LONG g_NsMasks, g_NsSpurious, g_NsRearms, g_NsPolled;
+static ULONG g_NsRegs[6];
+
 static BOOLEAN B3eInterruptIsr(WDFINTERRUPT Interrupt, BOOLEAN Stall)
 {
     WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
@@ -463,8 +470,23 @@ static BOOLEAN B3eInterruptIsr(WDFINTERRUPT Interrupt, BOOLEAN Stall)
         /* Claude 0.7.0: a level line with a pending source we do not ack would
          * storm. Mask INTR_EN_1 (allowlisted write) and claim it; E3 then times
          * out and the recorded status shows which bit it was. */
+        ULONG again;
         if (intr1 == 0u) return FALSE;
         (VOID)B3eRecordMcInterrupt(Dev, intr0, intr1, FALSE);
+        /* Acked by a waiting copy (F2SubmitPlan) between the two reads: nothing is left to mask. */
+        again = Rd(B, PMC_INTR_STATUS_NONSTALL);
+        if (again == 0u) {
+            InterlockedIncrement(&g_NsSpurious);
+            (VOID)WdfInterruptQueueDpcForIsr(Interrupt);
+            return TRUE;
+        }
+        g_NsRegs[0] = again;
+        g_NsRegs[1] = Rd(B, FIFO_INTR_0);
+        g_NsRegs[2] = Rd(B, GR_INTR_NONSTALL);
+        g_NsRegs[3] = Rd(B, FIFO_INTR_EN_1);
+        g_NsRegs[4] = Rd(B, PMC_INTR_MASK_NONSTALL);
+        g_NsRegs[5] = intr0;
+        InterlockedIncrement(&g_NsMasks);
         Wr(B, PMC_INTR_EN_NONSTALL, 0u);
         (VOID)Rd(B, PMC_INTR_EN_NONSTALL);
         return TRUE;
@@ -888,6 +910,8 @@ typedef struct _GR_VM_STATE {
 } GR_VM_STATE;
 
 static GR_VM_STATE g_GrVm;
+/* 0.23.21: Z cull. RAM size in aliquots (0 = not read yet); ZcullOn 0 (parameter Zcull) = as before. */
+static ULONG g_ZcullAliquots, g_ZcullRamAddr, g_ZcullOn;
 
 #define B3C_PRIV_RING_LOG_CAPACITY 64u
 #define B3C_PRIV_RING_LOG_WORDS 16u
@@ -3173,7 +3197,7 @@ static ULONG B3cCreateGoldenContext(PSWGPU_DEVICE Dev)
     earlyZcullWrites[1][2] = 0x10u;
     earlyZcullWrites[2][0] = 0x00500914u;
     earlyZcullWrites[2][1] = Rd(B, earlyZcullWrites[2][0]);
-    earlyZcullWrites[2][2] = 0x00000201u;
+    earlyZcullWrites[2][2] = 0x00000102u; /* 0.23.21: tiles per row (2 TPCs) in bits 3:0, row offset 1 in bits 11:8; was 0x201 */
     earlyZcullWrites[3][0] = 0x00500910u;
     earlyZcullWrites[3][1] = Rd(B, earlyZcullWrites[3][0]);
     earlyZcullWrites[3][2] = 0x00040002u;
@@ -3203,6 +3227,10 @@ static ULONG B3cCreateGoldenContext(PSWGPU_DEVICE Dev)
          * stopping, and the priv ring reported no rejection, so a readback
          * difference here is recorded (earlyZcullWrites) but not fatal. */
     }
+    g_ZcullRamAddr = Rd(B, 0x00500914u);
+    g_ZcullAliquots = Rd(B, 0x00500920u) & 0xFFFFu;   /* gr_gpc0_zcull_total_ram_size */
+    Trace(L"ZcullAliquots", g_ZcullAliquots);
+    Trace(L"ZcullRamAddr", g_ZcullRamAddr);
     Step(102);
     fbpCountRaw = Rd(B, 0x00120074u);
     fbpCount = fbpCountRaw & 0xFu;
@@ -8131,6 +8159,7 @@ static NTSTATUS StartResident(PSWGPU_DEVICE Dev)
     }
     if (NT_SUCCESS(st) && Dev->ResidentActive) {
         ULONG gpcKhz = ReadParam(L"GpcKhz", 0u);
+        g_ZcullOn = ReadParam(L"Zcull", 1u);
         F2C_STEP clock = {0};
         clock.TargetKhz = gpcKhz;
         if (gpcKhz != 0u) {

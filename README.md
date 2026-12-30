@@ -6,7 +6,7 @@ English | [日本語](README-ja.md)
 
 Drivers, a control center (SwitchCenter) and a PC tool that prepares the SD (SwitchPatcher) for Windows on ARM (ARM64) on the Nintendo Switch (Tegra210 / Erista).
 
-The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R453H, started from hekate; it is attached to this repository's releases as `bl33-R453H.bin`.
+The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R456H, started from hekate; it is attached to this repository's releases as `bl33-R456H.bin`.
 
 ## Drivers
 
@@ -53,12 +53,14 @@ If Windows cannot start in GPU mode, the next start goes back to the usual drawi
 | | Drawn on |
 |---|---|
 | The desktop (built-in panel and TV) and File Explorer | GPU |
-| ARM64 Vulkan programs | GPU |
+| Vulkan programs (up to 1.3; Arm64, x64 and 32-bit x86) | GPU, checked with test programs only |
 | Direct3D 11 programs (feature level 11_0; Arm64, x64 and 32-bit x86), since drivers-2026.12.29 | GPU |
 | Steam's own windows and browsers such as Edge | CPU, as before |
-| Direct3D 9 and 12, OpenGL | CPU or not at all; not supported on the GPU |
+| OpenGL programs (up to 4.5; Arm64, x64 and 32-bit x86) | GPU |
+| Direct3D 9 and 10 programs (Arm64, x64 and 32-bit x86) | GPU, checked with test programs only |
+| Direct3D 12, and Direct3D 8 and older | CPU or not at all; not supported on the GPU |
 
-Direct3D 10 has not been checked. Games tried so far: Among Us (x64, about 21 fps in practice mode), Human: Fall Flat (32-bit, about 18 fps on the title screen with lowered graphics), osu! (menus and song selection), SHRED A BILLION (drawn correctly, about 3 fps, not playable). The console has 4 GB of memory, so games can take very long to load. Games with anti-cheat may not run.
+Please report programs that do not work, with the program's name, its kind (Arm64, x64 or 32-bit), what happens and the driver version. Known problem: old OpenGL programs that draw thousands of single polygons one by one are slow. Games tried so far: Among Us (x64, about 21 fps in practice mode), Human: Fall Flat (32-bit, about 18 fps on the title screen with lowered graphics), osu! (menus and song selection), SHRED A BILLION (drawn correctly, about 3 fps, not playable). The console has 4 GB of memory, so games can take very long to load. Games with anti-cheat may not run.
 
 **How it works:** `switchdisplay` runs as one WDDM driver for both display and rendering. The Direct3D 11 calls of DWM and of programs go through `swrumd` -> DXVK -> NVK (Mesa), and `switchgpu` runs them on the GM20B. All the parts are in `switchdisplay`; no separate zip is needed.
 

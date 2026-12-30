@@ -73,7 +73,7 @@
 #include <stdarg.h>
 #include "../../SwitchGpu/src/swgpu-blit.h"
 
-#define SWD_VERSION        0x00010D41u   /* 1.13.65: the blue screen names the process that ended (swd-stopinfo.inc). 1.13.64: RenderDebug = 2 logs only frame rates (swrumd 0.69.0). 1.13.63: NVK sends new work while another thread waits for the GPU (overlapped handle, swrumd 0.68.0). 1.13.62: windows of old-style swap chains painted by a thread, colors swapped by the GPU (swrumd 0.67.0). 1.13.61: shader textures in GPU memory only while they are used, values from vertex to geometry shaders, stream output (swrumd 0.66.0). 1.13.60: drawing into 3D, cube, 1D and buffer targets and into any array slice (swrumd 0.65.1). 1.13.59: big textures lose their largest mips when a program holds many (swrumd 0.65.0), DXVK reports out of memory instead of crashing. 1.13.58: 32-bit programs (SysWOW64 files in the INF); 1.13.57: faster shaders: constants through the hardware constant buffers, buffer reads without branches (NVK, DXVK). 1.13.56: the shared texture rotates with its buffer (swrumd 0.64.2). 1.13.55: longer waits, counted (swrumd 0.64.1). 1.13.54: a program's next frame is not copied while DWM composes from the shared texture (swrumd 0.64.0). 1.13.53: programs with frames up to 35 ms draw ahead, DWM waits for them up to 45 ms (swrumd 0.63.0). 1.13.51: programs with slow frames wait for them again (swrumd 0.61.2). 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
+#define SWD_VERSION        0x00010D4Au   /* 1.13.74: Vulkan programs of all three kinds run on the GPU (loader in the package, NVK registered in GPU mode); NVK keeps tiled images in the L2 cache for Vulkan and OpenGL and shows windows from a thread of its own: about twice as fast. 1.13.73: OpenGL programs run on the GPU (swrgl.dll = Mesa Zink, registered in GPU mode); programs started by explorer.exe no longer inherit the ARM64 Vulkan path. 1.13.72: programs and dwm.exe hear that the GPU was restarted and go on with a new device (swrumd 0.72.0 devlost.inc, DXVK releases lost command lists); the screens stood still before. 1.13.71: 2x/4x/8x MSAA for programs (swrumd 0.71.0); NVK clears the MME shadow scratch (statistics and stream output queries hung the GPU). 1.13.70: NVK writes back and drops the GPU L2 cache when a tiled image starts its life (block-compressed textures were black or old). 1.13.69: swrumd stays loaded for Direct3D 9 programs (0.70.1). 1.13.68: Direct3D 9 programs on the GPU (swrumd 0.70.0, DXVK d3d9). 1.13.67: Z cull also for reversed depth (NVK: direction from the clear value). 1.13.66: NVK uses Z cull (needs switchgpu 0.23.21). 1.13.65: the blue screen names the process that ended (swd-stopinfo.inc). 1.13.64: RenderDebug = 2 logs only frame rates (swrumd 0.69.0). 1.13.63: NVK sends new work while another thread waits for the GPU (overlapped handle, swrumd 0.68.0). 1.13.62: windows of old-style swap chains painted by a thread, colors swapped by the GPU (swrumd 0.67.0). 1.13.61: shader textures in GPU memory only while they are used, values from vertex to geometry shaders, stream output (swrumd 0.66.0). 1.13.60: drawing into 3D, cube, 1D and buffer targets and into any array slice (swrumd 0.65.1). 1.13.59: big textures lose their largest mips when a program holds many (swrumd 0.65.0), DXVK reports out of memory instead of crashing. 1.13.58: 32-bit programs (SysWOW64 files in the INF); 1.13.57: faster shaders: constants through the hardware constant buffers, buffer reads without branches (NVK, DXVK). 1.13.56: the shared texture rotates with its buffer (swrumd 0.64.2). 1.13.55: longer waits, counted (swrumd 0.64.1). 1.13.54: a program's next frame is not copied while DWM composes from the shared texture (swrumd 0.64.0). 1.13.53: programs with frames up to 35 ms draw ahead, DWM waits for them up to 45 ms (swrumd 0.63.0). 1.13.51: programs with slow frames wait for them again (swrumd 0.61.2). 1.13.50: programs do not wait for the GPU at each present (swrumd 0.61.1) */
 #define SWD_NOSRC          0xFFu         /* target not in the topology */
 #define SWD_TAG            'DwsS'
 
@@ -1744,6 +1744,9 @@ NTSTATUS SwdAddDevice(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT_PPVOID M
     {
         HANDLE dk = NULL;
         static const WCHAR umd[] = L"swrumd.dll\0swrumd.dll\0swrumd.dll\0swrumd.dll\0";
+        /* 1.13.73: Windows' opengl32.dll loads this one (Mesa's Zink on NVK) */
+        static const WCHAR gl[] = L"swrgl.dll\0";
+        static const PCWSTR glN[6] = { L"OpenGLDriverName", L"OpenGLDriverNameWow", L"OpenGLVersion", L"OpenGLVersionWow", L"OpenGLFlags", L"OpenGLFlagsWow" };
         UNICODE_STRING n1, n2;
         RtlInitUnicodeString(&n1, L"UserModeDriverName");
         RtlInitUnicodeString(&n2, L"UserModeDriverNameWow");
@@ -1754,6 +1757,37 @@ NTSTATUS SwdAddDevice(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT_PPVOID M
             } else {
                 (VOID)ZwDeleteValueKey(dk, &n1);
                 (VOID)ZwDeleteValueKey(dk, &n2);
+            }
+            for (ULONG gi = 0; gi < 6; gi++) {
+                ULONG gv = gi < 4 ? 1 : 3;
+                RtlInitUnicodeString(&n1, glN[gi]);
+                if (!gModeNow) (VOID)ZwDeleteValueKey(dk, &n1);
+                else if (gi < 2) (VOID)ZwSetValueKey(dk, &n1, 0, REG_MULTI_SZ, (PVOID)gl, sizeof(gl));
+                else (VOID)ZwSetValueKey(dk, &n1, 0, REG_DWORD, &gv, sizeof(gv));
+            }
+            /* 1.13.74: the Vulkan loader asks for these (full paths, a list; it skips the driver made for
+             * the other kind of program). Written as .NET's Environment.SystemDirectory writes the folder:
+             * SwitchCenter registers the ARM64 one under Khronos too, and the loader lists a driver
+             * only once when both strings are the same. */
+            {
+                static const PCWSTR vkN[2] = { L"VulkanDriverName", L"VulkanDriverNameWow" };
+                static const PCWSTR vkF[2][2] = { { L"system32\\swrdxvk", L"system32\\swrdxvk-x64" }, { L"SysWOW64\\swrdxvk", NULL } };
+                for (ULONG vi = 0; vi < 2; vi++) {
+                    WCHAR list[256];
+                    size_t used = 0;
+                    BOOLEAN good = TRUE;
+                    RtlInitUnicodeString(&n1, vkN[vi]);
+                    if (!gModeNow) { (VOID)ZwDeleteValueKey(dk, &n1); continue; }
+                    RtlZeroMemory(list, sizeof(list));
+                    for (ULONG vf = 0; vf < 2 && vkF[vi][vf] != NULL; vf++) {
+                        size_t left = 0;
+                        /* one character stays free for the end of the list */
+                        if (!NT_SUCCESS(RtlStringCchPrintfExW(list + used, RTL_NUMBER_OF(list) - 1 - used, NULL, &left, 0,
+                                                              L"%ws\\%ws\\nouveau_icd.json", SharedUserData->NtSystemRoot, vkF[vi][vf]))) { good = FALSE; break; }
+                        used = RTL_NUMBER_OF(list) - 1 - left + 1;
+                    }
+                    if (good) (VOID)ZwSetValueKey(dk, &n1, 0, REG_MULTI_SZ, list, (ULONG)((used + 1) * sizeof(WCHAR)));
+                }
             }
             ZwClose(dk);
         }
