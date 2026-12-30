@@ -47,6 +47,21 @@ namespace SwitchCenter
         public static int Number(string version) =>
             version != null && Regex.Match(version, @"^R(\d{3,4})") is { Success: true } m ? int.Parse(m.Groups[1].Value) : 0;
 
+        /// <summary>This program has made the file for the UEFI's settings (UefiSettingsFile) on this SD. The ESP itself needs administrator.</summary>
+        public static bool SettingsFileMade
+        {
+            get
+            {
+                using Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\SwitchWOA");
+                return k?.GetValue("UefiSettingsFile") is 1;
+            }
+            private set
+            {
+                using Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"SOFTWARE\SwitchWOA");
+                k.SetValue("UefiSettingsFile", value ? 1 : 0, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+        }
+
         public static bool IsHekate(string version) => version != null && version.EndsWith("H");
 
         /// <summary>Starts this program elevated to update bl33.bin from the release tag. null = UAC declined.</summary>
@@ -113,6 +128,8 @@ namespace SwitchCenter
                 log(T("RCM（coreboot）の UEFI は、PC の ROM を自分でビルドし直して更新してください。", "For the RCM (coreboot) UEFI, rebuild the ROM on your PC."));
                 return ExitNotHekate;
             }
+            // From R457H on the UEFI saves its settings in a file that Windows makes.
+            if (Number(version) >= UefiSettingsFile.FirstUefi && UefiSettingsFile.Ensure(esp, log)) SettingsFileMade = true;
             if (ReleaseClient.Sha256(cur) == sha)
             {
                 log(T($"UEFI はもう {version} です。", $"The UEFI is already {version}."));

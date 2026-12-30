@@ -1051,9 +1051,12 @@ namespace SwitchCenter
                 bool rcm = running != null && !UefiUpdate.IsHekate(running);
                 bool same = running != null && latest.Uefi != null && running == latest.Uefi.Version;
                 uefiButton.Visible = latest.Uefi != null && !rcm;
-                uefiButton.Enabled = !same;
+                // Updated by an older control center: the file for the UEFI's settings is still missing.
+                uefiFileOnly = same && UefiUpdate.Number(running) >= UefiSettingsFile.FirstUefi && !UefiUpdate.SettingsFileMade;
+                uefiButton.Enabled = !same || uefiFileOnly;
                 if (latest.Uefi != null)
-                    uefiButton.Text = same ? T($"UEFI は最新です（{running}）", $"UEFI is up to date ({running})")
+                    uefiButton.Text = uefiFileOnly ? T("UEFI の設定を保存できるようにする…", "Let the UEFI save its settings...")
+                                    : same ? T($"UEFI は最新です（{running}）", $"UEFI is up to date ({running})")
                                     : running != null ? T($"UEFI を {running} から {latest.Uefi.Version} にする…", $"Update the UEFI from {running} to {latest.Uefi.Version}...")
                                     : T($"UEFI を {latest.Uefi.Version} にする（hekate から起動のとき）…", $"UEFI {latest.Uefi.Version} (when booted from hekate)...");
                 // SD loader (EFI\Boot\bootaa64.efi): only on Switches that boot through one.
@@ -1121,11 +1124,20 @@ namespace SwitchCenter
                      $"UEFI: R{estimate} or later (estimated from the DSDT devices; UEFIs before R442 do not report a version)");
         }
 
+        bool uefiFileOnly;       // the UEFI is up to date, only the file for its settings is missing
+
         /// <summary>hekate chain only: bl33.bin on the ESP, replaced by the elevated --update-uefi process.</summary>
         async System.Threading.Tasks.Task UpdateUefi()
         {
             if (latest?.Uefi == null) return;
-            if (MessageBox.Show(this,
+            if (uefiFileOnly)
+            {
+                if (MessageBox.Show(this,
+                        T("UEFI の設定画面で変えた内容（向きや明るさ）を残すための小さなファイルを、ESP に作ります。UEFI は変えません。\n\n管理者の確認が出ます。",
+                          "Create a small file on the ESP where the UEFI keeps what you change in its settings screen (rotation, brightness)? The UEFI itself is not changed.\n\nWindows will ask for administrator approval."),
+                        T("UEFI の設定", "UEFI settings"), MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            }
+            else if (MessageBox.Show(this,
                     T($"ESP の UEFI（switchroot\\switchwoa\\bl33.bin）を、{latest.Tag} の {latest.Uefi.Version} にします。\n\n" +
                       "hekate から Windows を起動しているときだけ使えます（RCM の ROM は PC で更新してください）。\n" +
                       "今の UEFI は、hekate のメニューの「Windows (previous UEFI)」として残します。新しい UEFI で起動しなかったら、そちらを選んでください。\n\n" +
@@ -1136,12 +1148,14 @@ namespace SwitchCenter
                       "Windows will ask for administrator approval. The SHA-256 is checked first."),
                     T("UEFI の更新", "UEFI update"), MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             uefiButton.Enabled = checkButton.Enabled = false;
+            bool fileOnly = uefiFileOnly;
             int? code = await UefiUpdate.RunElevatedAsync(latest.Tag);
             updateStatus.ForeColor = code is UefiUpdate.ExitUpdated or UefiUpdate.ExitUpToDate ? Theme.Success : Theme.Danger;
             updateStatus.Text = code switch
             {
                 null => T("管理者の確認がキャンセルされました。", "Administrator approval was cancelled."),
                 UefiUpdate.ExitUpdated => T($"UEFI を {latest.Uefi.Version} にしました。次に hekate から起動したときに新しくなります。", $"UEFI {latest.Uefi.Version} is in place; it starts at the next boot from hekate."),
+                UefiUpdate.ExitUpToDate when fileOnly && UefiUpdate.SettingsFileMade => T("UEFI の設定を保存できるようになりました。", "The UEFI can save its settings now."),
                 UefiUpdate.ExitUpToDate => T($"UEFI はもう {latest.Uefi.Version} です。", $"The UEFI is already {latest.Uefi.Version}."),
                 UefiUpdate.ExitNotHekate => T("hekate から起動していないので、UEFI は変えていません。RCM の ROM は PC で更新してください。", "Not booted from hekate, so the UEFI was not changed. Update an RCM ROM on your PC."),
                 _ => T("UEFI を更新できませんでした。理由は、更新の画面に出ています。", "The UEFI update failed; the update window shows why."),
