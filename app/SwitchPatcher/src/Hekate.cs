@@ -141,6 +141,9 @@ namespace SwitchPatcher
             else
                 log(T("bl31.bin は ESP にあるものをそのまま使います。", "bl31.bin: the one already on the ESP is kept."));
 
+            // ---- where the UEFI (R457H and later) saves its settings; older ones do not look at it
+            SwitchCenter.UefiSettingsFile.Ensure(esp, log);
+
             // ---- the menu entry
             string ini = Path.Combine(esp, @"bootloader\hekate_ipl.ini");
             if (!File.Exists(ini))
