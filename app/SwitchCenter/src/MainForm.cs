@@ -1207,28 +1207,41 @@ namespace SwitchCenter
             }
         }
 
+        readonly Label crashText = new Label(), reportSaved = new Label();
+        readonly UiButton reportButton = new UiButton { Primary = true, AutoSize = true };
+        readonly UiButton reportFolder = new UiButton { Glyph = Glyphs.Folder, AutoSize = true, Visible = false };
+        readonly UiButton reportIssue = new UiButton { AutoSize = true, Visible = false };
+        readonly UiButton reportDumps = new UiButton { AutoSize = true, Visible = false };
+        string reportPath;
+        bool reportShown;                  // the box holds the saved report: do not replace it with the short state
         readonly TextBox reportBox = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false };
 
         PageView BuildLogs()
         {
             var page = new PageView(T("記録", "Logs"), Glyphs.Document) { Padding = new Padding(Theme.Px(16)) };
-            var save = new UiButton { Text = T("困ったときの情報を保存", "Save troubleshooting info"), Primary = true, AutoSize = true };
-            var saved = new Label();
-            save.Click += (_, _) =>
+            var top = new Card { Title = T("問題を報告", "Report a problem"), Dock = DockStyle.Top };
+            top.Controls.Add(new Label
             {
-                try
-                {
-                    string path = DiagnosticReport.Save(DiagnosticReport.BuildText(usage));
-                    saved.Text = T("デスクトップに保存しました: ", "Saved to the desktop: ") + System.IO.Path.GetFileName(path);
-                }
-                catch (Exception e) when (e is System.IO.IOException || e is UnauthorizedAccessException)
-                {
-                    saved.Text = T("保存できませんでした: ", "Could not save: ") + e.Message;
-                }
+                Text = T("ドライバーの状態、ブルースクリーン、エラー、止まったアプリの名前を 1 つの ZIP にまとめて、デスクトップに保存します。どこにも送信しません。" +
+                         "ユーザー名、パソコンの名前、Wi-Fi や Bluetooth のアドレス、Wi-Fi の名前は自動で消します。内容は下で確かめられます。",
+                         "Puts the driver states, blue screens, errors and the names of crashed programs into one ZIP on the desktop. Nothing is sent. " +
+                         "User name, computer name, Wi-Fi and Bluetooth addresses and Wi-Fi names are removed. Check the content below.")
+            });
+            crashText.Text = "";
+            top.Controls.Add(crashText);
+            reportButton.Text = T("報告を作る", "Create the report");
+            reportFolder.Text = T("保存した場所を開く", "Show the file");
+            reportIssue.Text = T("GitHub に書く", "Write on GitHub");
+            reportDumps.Text = T("メモリダンプを保存", "Save memory dumps");
+            reportButton.Click += async (_, _) => await MakeReport();
+            reportFolder.Click += (_, _) =>
+            {
+                if (reportPath != null) System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{reportPath}\"")?.Dispose();
             };
-            var top = new Card { Dock = DockStyle.Top };
-            top.Controls.Add(new Row(save));
-            top.Controls.Add(saved);
+            reportIssue.Click += (_, _) => OpenInBrowser(IssueUrl());
+            reportDumps.Click += async (_, _) => await SaveDumps();
+            top.Controls.Add(new Row(reportButton, reportFolder, reportIssue, reportDumps));
+            top.Controls.Add(reportSaved);
             Theme.StyleLog(reportBox);
             reportBox.Height = Theme.Px(200);
             var report = new Card { Title = T("今の状態", "Current state"), Dock = DockStyle.Fill, FillLast = true };
@@ -1241,7 +1254,80 @@ namespace SwitchCenter
             return page;
         }
 
-        void LoadReport() => reportBox.Text = DiagnosticReport.BuildText(usage).Replace("\n", Environment.NewLine).Replace("\r\r", "\r");
+        static string BoxText(string text) => text.Replace("\n", Environment.NewLine).Replace("\r\r", "\r");
+
+        async void LoadReport()
+        {
+            if (!reportShown) reportBox.Text = BoxText(DiagnosticReport.BuildText(usage, false));
+            List<Crash> crashes = await System.Threading.Tasks.Task.Run(() => EventReport.Crashes());
+            if (IsDisposed) return;
+            var blue = crashes.FindAll(c => c.Code != 0);
+            crashText.Text = blue.Count == 0
+                ? T("過去 30 日のブルースクリーン: なし", "Blue screens in the last 30 days: none")
+                : T("過去 30 日のブルースクリーン（新しい順）:", "Blue screens in the last 30 days, newest first:") + "\n" +
+                  string.Join("\n", blue.GetRange(0, Math.Min(3, blue.Count)).ConvertAll(c => $"{c.Time:yyyy-MM-dd HH:mm}  {c.Name} (0x{c.Code:X})")) +
+                  (blue.Count > 3 ? "\n" + T($"ほか {blue.Count - 3} 件", $"and {blue.Count - 3} more") : "");
+            reportDumps.Visible = blue.Count > 0;
+        }
+
+        async System.Threading.Tasks.Task MakeReport()
+        {
+            reportButton.Enabled = false;
+            reportSaved.ForeColor = Theme.Text;
+            reportSaved.Text = T("記録を集めています…", "Collecting...");
+            try
+            {
+                string folder = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                (string text, string path) = await System.Threading.Tasks.Task.Run(() =>
+                {
+                    string t = DiagnosticReport.BuildText(usage, true);
+                    return (t, ReportFiles.Save(folder, t, DiagnosticReport.NewRedactor()));
+                });
+                if (IsDisposed) return;
+                reportBox.Text = BoxText(text);
+                reportShown = true;
+                reportPath = path;
+                reportFolder.Visible = reportIssue.Visible = true;
+                reportSaved.Text = T("デスクトップに保存しました: ", "Saved to the desktop: ") + System.IO.Path.GetFileName(path) + "\n" +
+                                   T("GitHub に書くときは、この ZIP を本文の欄に入れてください。だれでも見られるので、先に下の内容を確かめてください。",
+                                     "To report on GitHub, drop this ZIP into the text field. Everybody can see it, so check the content below first.");
+            }
+            catch (Exception e) when (e is System.IO.IOException || e is UnauthorizedAccessException || e is System.Security.SecurityException)
+            {
+                reportSaved.ForeColor = Theme.Danger;
+                reportSaved.Text = T("保存できませんでした: ", "Could not save: ") + e.Message;
+            }
+            finally { reportButton.Enabled = true; }
+        }
+
+        async System.Threading.Tasks.Task SaveDumps()
+        {
+            if (MessageBox.Show(this, T("メモリダンプには、止まったときのメモリの一部がそのまま入ります。個人情報が含まれることがあるので、GitHub などの公開の場所には載せないでください。\n\n報告の ZIP とは別のファイルに保存しますか？",
+                                        "Memory dumps hold a part of the memory as it was at the blue screen. They can contain personal data: do not put them in public places such as GitHub.\n\nSave them to a file of their own?"),
+                                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            string path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), $"SwitchCenter-dumps-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+            reportDumps.Enabled = false;
+            int? result = await ReportFiles.CopyDumpsElevatedAsync(path);
+            if (IsDisposed) return;
+            reportDumps.Enabled = true;
+            reportSaved.ForeColor = result is 0 or 3 or null ? Theme.Text : Theme.Danger;
+            reportSaved.Text = result switch
+            {
+                0 => T("デスクトップに保存しました（公開しないでください）: ", "Saved to the desktop (do not publish): ") + System.IO.Path.GetFileName(path),
+                3 => T("メモリダンプはありませんでした。ブルースクリーンの種類は、報告の ZIP に入ります。", "There are no memory dumps. The report ZIP has the kinds of blue screens."),
+                null => T("取り消しました。", "Cancelled."),
+                _ => T("メモリダンプを保存できませんでした。", "Could not save the memory dumps."),
+            };
+        }
+
+        /// <summary>A new issue with headings to fill in. Only versions go into the address.</summary>
+        static string IssueUrl()
+        {
+            string body = T("## 何が起きましたか\n\n\n## どうすると起きますか\n\n\n## 最後に変えたもの（更新、機器など）\n\n\n## 報告のファイル\nデスクトップの SwitchCenter-report-….zip をここに入れてください。\n",
+                            "## What happened\n\n\n## How to make it happen\n\n\n## What you changed last (updates, devices)\n\n\n## Report file\nDrop SwitchCenter-report-….zip from the desktop here.\n") +
+                          $"\nSwitchCenter {AppVersion}, UEFI {UefiUpdate.RunningVersion() ?? "?"}\n";
+            return "https://github.com/hayato41200/Windows-for-Switch-Drivers/issues/new?body=" + Uri.EscapeDataString(body);
+        }
 
         void RefreshSensors()
         {

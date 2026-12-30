@@ -18,7 +18,8 @@ namespace SwitchCenter
         /// --gpu on|off: the elevated GPU drawing switch (applies at the next restart).
         /// --gpu-desktop on|off: the elevated GPU mode switch (switchdisplay FullWanted, 0.15.0).
         /// --joycon-auto on|off: the elevated switch for registering a Joy-Con that is put on the rail.
-        /// --restart-to windows|menu: the elevated choice of where hekate goes after a restart.</param>
+        /// --restart-to windows|menu: the elevated choice of where hekate goes after a restart.
+        /// --copy-dumps &lt;zip&gt;: the elevated copy of the newest memory dumps into a new ZIP.</param>
         [STAThread]
         static void Main(string[] args)
         {
@@ -87,6 +88,12 @@ namespace SwitchCenter
             {
                 // Elevated Joy-Con registration switch (JoyCons.RunElevatedAsync).
                 Environment.ExitCode = JoyCons.Apply(args[1] == "on");
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--copy-dumps")
+            {
+                // Elevated copy of the newest memory dumps (ReportFiles.CopyDumpsElevatedAsync).
+                Environment.ExitCode = ReportFiles.CopyDumps(args[1]);
                 return;
             }
             if (args.Length == 2 && args[0] == "--restart-to" && (args[1] == "windows" || args[1] == "menu"))
