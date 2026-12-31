@@ -6,7 +6,7 @@ English | [日本語](README-ja.md)
 
 Drivers, a control center (SwitchCenter) and a PC tool that prepares the SD (SwitchPatcher) for Windows on ARM (ARM64) on the Nintendo Switch (Tegra210 / Erista).
 
-The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R456H, started from hekate; it is attached to this repository's releases as `bl33-R456H.bin`.
+The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch). The drivers here use the devices that its UEFI (R367 or later) adds to the DSDT. The current UEFI is R457H, started from hekate; it is attached to this repository's releases as `bl33-R457H.bin`.
 
 ## Drivers
 
@@ -14,11 +14,11 @@ The UEFI and DSDT live in [Windows-for-Switch](https://github.com/hayato41200/Wi
 |---|---|---|---|
 | `tegra210gpio` | ACPI\SWOA0101 | R367 | GPIO controller (GpioClx) |
 | `tegra210i2c` | ACPI\SWOA0201 | R370 | I2C controller (SpbCx). I2C1 / I2C3 / I2C5 |
-| `switchbattery` | ACPI\SWOA0301 | R371 (USB-C: R378, TV: R440H, unpowered adapters: R444H) | Battery (battc); switches VBUS and charging when a USB-C device is plugged in or removed. Since 1.0.0.7 it enters DP Alt Mode when a DP Alt hub is plugged in and tells switchdisplay; since 1.0.0.8 also with unpowered adapters (the Switch powers VBUS). 1.0.0.10 logs battery current, power and remaining capacity every 10 s. 1.0.0.14 restores the charging limit when it drops while a charger is plugged in, takes the level from the voltage while the gauge is not set up, and can be removed while it runs (needs control center 0.19.1 or later to replace an older version) (for power measurements) |
+| `switchbattery` | ACPI\SWOA0301 | R371 (USB-C: R378, TV: R440H, unpowered adapters: R444H) | Battery (battc); switches VBUS and charging when a USB-C device is plugged in or removed. Since 1.0.0.7 it enters DP Alt Mode when a DP Alt hub is plugged in and tells switchdisplay; since 1.0.0.8 also with unpowered adapters (the Switch powers VBUS). 1.0.0.10 logs battery current, power and remaining capacity every 10 s. 1.0.0.14 restores the charging limit when it drops while a charger is plugged in, takes the level from the voltage while the gauge is not set up, and can be removed while it runs (needs control center 0.19.1 or later to replace an older version) (for power measurements). Since 1.0.0.15 the logged current and remaining capacity follow the gain of the meter chip |
 | `switchfan` | ACPI\SWOA0401 | R372 (brightness: R376) | Fan control by temperature, screen brightness, backlight off when the screen turns off. Since 1.0.0.3 the fan can be set by hand in the control center (back to automatic at every restart; 100 % at 68 °C or more even in manual) |
 | `switchtouch` | ACPI\SWOA0501 | R373 | Touch screen (VHF HID multi-touch). 1.0.0.9: a scroll no longer ends in an unwanted tap |
 | `switchpwrbtn` | ACPI\SWOA0601 | R374 | Power button (VHF HID). Since 1.0.2.0 a Windows restart returns to hekate (reboot-to-payload, Erista) and shut down powers the console off (MAX77620). Since 1.0.4.0 it keeps Windows fast startup off so Shut down is not a hybrid hibernate (`FastStartup` = 1 under `switchpwrbtn\Parameters` leaves it alone). Details: `drivers/SwitchPowerButton` ([English](drivers/SwitchPowerButton/README.md), [日本語](drivers/SwitchPowerButton/README-ja.md)) |
-| `switchcpu` | ACPI\SWOA0701 | R375 | CPU clock profiles (614–1766 MHz), thermal limits. Since 1.0.0.4 the CPU drops to 614.4 MHz while the screen is off (`ScreenOffLowPower` = 0 under `switchcpu\Parameters` turns this off) |
+| `switchcpu` | ACPI\SWOA0701 | R375 | CPU clock profiles (614–1766 MHz), thermal limits. Since 1.0.0.4 the CPU drops to 614.4 MHz while the screen is off (`ScreenOffLowPower` = 0 under `switchcpu\Parameters` turns this off). Since 1.0.0.7 the automatic mode lowers its highest clock when the battery runs down although a charger is connected (`PowerGuard` = 0 turns this off) |
 | `switchrtc` | ACPI\SWOA0801 | R377 | Clock (reads the MAX77620 RTC, remembers the offset and sets the time) |
 | `switchbt` | ACPI\SWOA0B01 | R390 | Bluetooth (the BCM4356A3 on UART-D, connected to the inbox BthMini). 3 Mbps. Bring your own firmware patch `BCM4356A3.hcd` (not distributed). The range is very short for now (under investigation) |
 | `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi. WPA2-Personal, DHCP, internet access, reconnects after a restart. Wi-Fi 5 (802.11ac). About 55 Mbit/s down, 39 Mbit/s up on fast.com. Uses the console's own MAC address. Bring your own firmware `brcmfmac4356(A3)-pcie.bin/.txt` (tested with 7.35.252.108) |
@@ -179,7 +179,7 @@ The app on the Switch (.NET 8, WinForms, ARM64). Since 0.11.0 it has a light loo
 - **Quick menu:** settings of the menu that holding HOME opens (its contents and so on; see "Joy-Con and the quick menu" above)
 - **Power:** battery and USB-C state, power settings
 - **Drivers:** installed drivers, over-the-air updates of the drivers, the control center and the UEFI, firmware import
-- **Log:** activity log
+- **Logs:** the current state, blue screens of the last 30 days, and "Report a problem" (one ZIP for an Issue, without addresses and names; nothing is sent)
 
 ## SwitchPatcher (PC tool for the SD)
 

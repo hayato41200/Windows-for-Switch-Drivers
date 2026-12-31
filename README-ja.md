@@ -6,7 +6,7 @@
 
 Windows on ARM (ARM64) で動く、Nintendo Switch（Tegra210 / Erista）用のドライバーと、コントロールセンター（SwitchCenter）、SD を作る PC 用の道具（SwitchPatcher）です。
 
-UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch) にあります。このリポジトリのドライバーは、そちらの UEFI（R367 以降）が DSDT に追加するデバイスを使います。今の UEFI は hekate から起動する R453H で、このリポジトリのリリースに `bl33-R453H.bin` として付けています。
+UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-for-Switch) にあります。このリポジトリのドライバーは、そちらの UEFI（R367 以降）が DSDT に追加するデバイスを使います。今の UEFI は hekate から起動する R457H で、このリポジトリのリリースに `bl33-R457H.bin` として付けています。
 
 ## ドライバー
 
@@ -14,11 +14,11 @@ UEFI と DSDT は [Windows-for-Switch](https://github.com/hayato41200/Windows-fo
 |---|---|---|---|
 | `tegra210gpio` | ACPI\SWOA0101 | R367 | GPIO コントローラー（GpioClx） |
 | `tegra210i2c` | ACPI\SWOA0201 | R370 | I2C コントローラー（SpbCx）。I2C1 / I2C3 / I2C5 |
-| `switchbattery` | ACPI\SWOA0301 | R371（USB-C は R378、テレビは R440H、電源なしのアダプターは R444H） | バッテリー（battc）、USB-C の抜き差しに合わせた VBUS・充電の切り替え。1.0.0.7 から、DP Alt に対応したハブをつなぐと DP Alt Mode に入り、switchdisplay に知らせる。1.0.0.8 から、電源なしのアダプター（Switch が電気を送る側）でも入る。1.0.0.10 で、電池の電流・消費電力・残り容量を 10 秒ごとに記録する（電力の測定用）。1.0.0.14 で、充電器をつないでいるのに充電の上限が下がったとき自動で戻し、残量計が設定されていないときは電圧から残量を出し、動いたまま外せるようにした（古い版からの入れ替えにはコントロールセンター 0.19.1 以降が必要） |
+| `switchbattery` | ACPI\SWOA0301 | R371（USB-C は R378、テレビは R440H、電源なしのアダプターは R444H） | バッテリー（battc）、USB-C の抜き差しに合わせた VBUS・充電の切り替え。1.0.0.7 から、DP Alt に対応したハブをつなぐと DP Alt Mode に入り、switchdisplay に知らせる。1.0.0.8 から、電源なしのアダプター（Switch が電気を送る側）でも入る。1.0.0.10 で、電池の電流・消費電力・残り容量を 10 秒ごとに記録する（電力の測定用）。1.0.0.14 で、充電器をつないでいるのに充電の上限が下がったとき自動で戻し、残量計が設定されていないときは電圧から残量を出し、動いたまま外せるようにした（古い版からの入れ替えにはコントロールセンター 0.19.1 以降が必要）。1.0.0.15 から、記録する電流と残り容量を計測チップの設定に合わせる |
 | `switchfan` | ACPI\SWOA0401 | R372（明るさは R376） | 温度によるファンの制御、画面の明るさ、画面オフでのバックライトの消灯。1.0.0.3 から、コントロールセンターで手動にできる（再起動すると自動に戻る。68 ℃ 以上では手動でも 100%） |
 | `switchtouch` | ACPI\SWOA0501 | R373 | タッチパネル（VHF の HID マルチタッチ）。1.0.0.9 で、スクロールのあとに勝手にタップになる問題を直した |
 | `switchpwrbtn` | ACPI\SWOA0601 | R374 | 電源ボタン（VHF の HID）。1.0.2.0 から、Windows の再起動で hekate に戻り（reboot-to-payload、Erista）、シャットダウンで電源が切れる（MAX77620）。1.0.4.0 から、Windows の高速スタートアップを切っておき、「シャットダウン」が休止状態にならないようにする（残したいときは `switchpwrbtn\Parameters` の `FastStartup` = 1）。説明は `drivers/SwitchPowerButton`（[日本語](drivers/SwitchPowerButton/README-ja.md)・[English](drivers/SwitchPowerButton/README.md)） |
-| `switchcpu` | ACPI\SWOA0701 | R375 | CPU のクロックのプロファイル（614〜1766 MHz）、温度による制限。1.0.0.4 から、画面が消えている間は 614.4 MHz に下げる（`switchcpu\Parameters` の `ScreenOffLowPower` = 0 で止める） |
+| `switchcpu` | ACPI\SWOA0701 | R375 | CPU のクロックのプロファイル（614〜1766 MHz）、温度による制限。1.0.0.4 から、画面が消えている間は 614.4 MHz に下げる（`switchcpu\Parameters` の `ScreenOffLowPower` = 0 で止める）。1.0.0.7 から、充電器をつないでいるのに電池が減り続けるとき、自動モードの上限のクロックを下げる（`PowerGuard` = 0 で止める） |
 | `switchrtc` | ACPI\SWOA0801 | R377 | 時計（MAX77620 の RTC を読み、ずれを覚えて時刻を合わせる） |
 | `switchbt` | ACPI\SWOA0B01 | R390 | Bluetooth（UART-D の BCM4356A3 を、Windows 標準の BthMini につなぐ）。3 Mbps。ファームウェアのパッチ `BCM4356A3.hcd` は各自で用意（配布しない）。今は電波がとても近くまでしか届かない（原因を調べている） |
 | `switchwlan` | `ACPI\SWOA0D01` | R405 | Wi-Fi。WPA2-Personal で接続、DHCP、インターネット接続、再起動後の自動接続。Wi-Fi 5（802.11ac）。速さは fast.com で下り約 55 Mbit/s・上り約 39 Mbit/s。本体の MAC アドレスを使う。ファームウェア `brcmfmac4356(A3)-pcie.bin/.txt` は各自で用意（動作確認済み 7.35.252.108） |
@@ -179,7 +179,7 @@ Switch の上で動くアプリ（.NET 8、WinForms、ARM64）。0.11.0 から�
 - **クイックメニュー:** HOME の長押しで開くメニューの設定（表示する項目など。上の「Joy-Con とクイックメニュー」）
 - **電源:** 電池と USB-C の状態、電源の設定
 - **ドライバー:** 入っているドライバーの一覧、ドライバー・コントロールセンター・UEFI の更新（OTA）、ファームウェアの取り込み
-- **記録:** 動作の記録
+- **記録:** 今の状態、過去 30 日のブルースクリーン、「問題を報告」（Issue に付ける ZIP を作る。アドレスや名前は取り除き、どこにも送信しない）
 
 ## SwitchPatcher（PC で SD に入れる道具）
 
